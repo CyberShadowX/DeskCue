@@ -1989,22 +1989,23 @@ index 0000000000000000000000000000000000000000..2c51f077d5f2122a8ab7f6c5279407ec
 +    }
 +}
 diff --git a/src/DeskCue/Platform/StorageMigrationNativeMethods.cs b/src/DeskCue/Platform/StorageMigrationNativeMethods.cs
-index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..7dcc0633d447196963f2c30ae5d45919b5dfac38 100644
+index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..36cab88d0fa0ec154dc10c5307f13e2d1a3e7306 100644
 --- a/src/DeskCue/Platform/StorageMigrationNativeMethods.cs
 +++ b/src/DeskCue/Platform/StorageMigrationNativeMethods.cs
-@@ -445,56 +445,20 @@ internal static partial class StorageMigrationNativeMethods
+@@ -445,56 +445,21 @@ internal static partial class StorageMigrationNativeMethods
          TryPruneEmptyMigrationWorkspace(temporaryDirectory);
      }
  
 -    internal static bool TryDeleteEmptyDirectory(string path)
-+    internal static bool TryDeleteEmptyDirectory(string path, bool allowTransactions = true)
++    internal static bool TryDeleteEmptyDirectory(string path, bool allowTransactions = true,
++        CancellationToken token = default)
      {
 -        if (string.IsNullOrWhiteSpace(path))
 -        {
 -            return false;
 -        }
 -
-+        if (string.IsNullOrWhiteSpace(path)) return false;
++        if (string.IsNullOrWhiteSpace(path) || token.IsCancellationRequested) return false;
          string extended = Extended(path);
 -        if (!Directory.Exists(extended))
 -        {
@@ -2048,9 +2049,9 @@ index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..7dcc0633d447196963f2c30ae5d45919
 -
 -            return false;
 +            if (!File.GetAttributes(extended).HasFlag(FileAttributes.Directory)) return false;
-+            return TryDeleteStorageItem(path, directory: true, _ =>
-+                !Directory.EnumerateFileSystemEntries(extended).Any() && ReadStreams(path).Count == 0,
-+                allowTransactions);
++            return TryDeleteStorageItem(path, directory: true, _ => !token.IsCancellationRequested &&
++                !Directory.EnumerateFileSystemEntries(extended).Any() && ReadStreams(path).Count == 0 &&
++                !token.IsCancellationRequested, allowTransactions);
          }
 +        catch (FileNotFoundException) { return true; }
 +        catch (DirectoryNotFoundException) { return true; }
@@ -2058,7 +2059,7 @@ index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..7dcc0633d447196963f2c30ae5d45919
      }
  
      private const uint FileReadAttributes = 0x0080u;
-@@ -533,8 +497,8 @@ internal static partial class StorageMigrationNativeMethods
+@@ -533,8 +498,8 @@ internal static partial class StorageMigrationNativeMethods
  
      /// <summary>
      /// Reads the monotonic NTFS/ReFS MFT Update Sequence Number (<c>FSCTL_READ_FILE_USN_DATA</c>)
@@ -2069,7 +2070,7 @@ index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..7dcc0633d447196963f2c30ae5d45919
      /// </summary>
      internal static unsafe bool TryReadFileUsn(string path, out long usn)
      {
-@@ -588,13 +552,13 @@ internal static partial class StorageMigrationNativeMethods
+@@ -588,13 +553,13 @@ internal static partial class StorageMigrationNativeMethods
              if (major == 2)
              {
                  usn = MemoryMarshal.Read<long>(span.Slice(24, 8));
@@ -2085,7 +2086,7 @@ index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..7dcc0633d447196963f2c30ae5d45919
              }
  
              return false;
-@@ -621,13 +585,7 @@ internal static partial class StorageMigrationNativeMethods
+@@ -621,13 +586,7 @@ internal static partial class StorageMigrationNativeMethods
          DateTime creationUtc = File.GetCreationTimeUtc(extendedSource);
          DateTime lastWriteUtc = File.GetLastWriteTimeUtc(extendedSource);
  
@@ -2100,7 +2101,7 @@ index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..7dcc0633d447196963f2c30ae5d45919
  
          // Exclusively reserve the base file first (matching COPY_FILE_FAIL_IF_EXISTS)
          // before opening any alternate stream that might sort lexically before "::$DATA".
-@@ -786,6 +744,14 @@ internal static partial class StorageMigrationNativeMethods
+@@ -786,6 +745,14 @@ internal static partial class StorageMigrationNativeMethods
      [return: MarshalAs(UnmanagedType.Bool)]
      private static partial bool FindClose(IntPtr find);
  
@@ -2115,7 +2116,7 @@ index 03fd78aafbddbe9b158ef1e85304ef60356c6a30..7dcc0633d447196963f2c30ae5d45919
      internal static IReadOnlyList<(string Name, long Length)> ReadStreams(string path)
      {
          var result = new List<(string, long)>();
-@@ -793,9 +759,10 @@ internal static partial class StorageMigrationNativeMethods
+@@ -793,9 +760,10 @@ internal static partial class StorageMigrationNativeMethods
          if (find == new IntPtr(-1))
          {
              int error = Marshal.GetLastWin32Error();
@@ -3124,10 +3125,10 @@ index 70444dab96bfc9279d11b1a5c10288386b7b90c6..64a1bd2181da3980a00d2c10ca5913d5
  }
  
 diff --git a/src/DeskCue/Services/ManagedStorageMigrationService.cs b/src/DeskCue/Services/ManagedStorageMigrationService.cs
-index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f7d488858 100644
+index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..91abe59017a937713238794986d1e888901e0a01 100644
 --- a/src/DeskCue/Services/ManagedStorageMigrationService.cs
 +++ b/src/DeskCue/Services/ManagedStorageMigrationService.cs
-@@ -22,8 +22,11 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -22,8 +22,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
      internal Action<ManagedStorageMigrationPhase>? PhaseObserver { get; set; }
      internal Func<string, long?> AvailableSpace { get; set; } = GetAvailableSpace;
      internal Func<string, ulong?> VolumeIdentity { get; set; } = ReadVolumeIdentity;
@@ -3136,10 +3137,12 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
      internal Func<string, string, bool>? SameVolumePredicate { get; set; }
      internal bool ForceCrossVolumeForTesting { get; set; }
 +    internal bool AllowTransactionalCleanup { get; set; } = true;
++    internal Func<string, bool, CancellationToken, bool> DeleteEmptyDirectory { get; set; } =
++        StorageMigrationNativeMethods.TryDeleteEmptyDirectory;
  
      internal string JournalDirectory { get; } = journalDirectory;
      private ManagedStorageMigrationDiagnostic? _diagnostic;
-@@ -507,8 +510,6 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -507,8 +512,6 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
              CheckSpace(newRoot, files.Except(existing).Sum(e => e.Length));
              int completed = 0;
              long copied = 0;
@@ -3148,7 +3151,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
              var rateTracker = new TransferRateTracker();
  
              if (existing.Count > 0)
-@@ -537,17 +538,18 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -537,17 +540,19 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                              copied + read / 2, existingBytes, source, rateTracker.BytesPerSecond, 1, totalSteps);
                      }
                      string hash = FileService.HashStorageFile(source, token, Checked);
@@ -3164,7 +3167,8 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
 +                    entry.SourceUsn = ReadFileUsn(source);
 +                    if (hash != FileService.HashStorageFile(destination, token, Checked, out var destinationIdentity) ||
 +                        (entry.DestinationIdentity is { FileId: not null } savedIdentity &&
-+                         (destinationIdentity is null || !FileService.SourceIdentityMatches(destinationIdentity, savedIdentity))))
++                         (destinationIdentity is not { } currentIdentity ||
++                          !FileService.SourceIdentityMatches(currentIdentity, savedIdentity))))
                          throw new StorageMigrationException(StorageMigrationProblem.DestinationConflict,
 -                            $"The existing destination differs from its source: '{destination}'.",
 +                            $"The existing destination differs from the verified copy: '{destination}'.",
@@ -3176,7 +3180,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                      copied += entry.Length;
                      Report(ManagedStorageMigrationPhase.CheckingExisting, ++completed, existing.Count, copied, existingBytes,
                          source, rateTracker.BytesPerSecond, 1, totalSteps);
-@@ -595,12 +597,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -595,12 +600,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                              verificationProgress: null,
                              verifyDestinationImmediately: false);
                          RequireUnchangedFile(entry, source);
@@ -3195,7 +3199,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                      }
                      catch
                      {
-@@ -608,8 +611,6 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -608,8 +614,6 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                          throw;
                      }
                  }
@@ -3204,7 +3208,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                  copied += entry.Length;
                  completed++;
                  copiedSincePersist++;
-@@ -636,11 +637,8 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -636,11 +640,8 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                  string source = Source(journal, entry);
                  string destination = Destination(journal, entry);
                  RequireUnchangedFile(entry, source);
@@ -3218,7 +3222,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                  long checkedBytes = 0;
                  long lastProgress = Environment.TickCount64;
                  void OnVerifiedBytes(long bytes)
-@@ -649,15 +647,15 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -649,15 +650,15 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                      rateTracker.RecordBytes(bytes);
                      if (Environment.TickCount64 - lastProgress < 150) return;
                      lastProgress = Environment.TickCount64;
@@ -3238,7 +3242,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                      throw new StorageMigrationException(StorageMigrationProblem.SourceChanged,
                          $"The source changed during verification: '{source}'.",
                          blockingPath: source);
-@@ -740,10 +738,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -740,10 +741,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                  {
                      removed = true;
                  }
@@ -3255,13 +3259,19 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                  }
  
                  if (removed)
-@@ -765,17 +766,16 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -765,17 +769,22 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                  }
              }
  
 -            PruneEmptySourceDirectories(journal);
 -
-+            int remaining = remainingEntries.Count + PruneEmptySourceDirectories(journal);
++            int remaining = remainingEntries.Count;
++            try { remaining += PruneEmptySourceDirectories(journal, token); }
++            catch (OperationCanceledException) when (token.IsCancellationRequested)
++            {
++                // Directory discovery was interrupted. Keep the previous pending count until a complete retry.
++                remaining = Math.Max(Math.Max(1, remaining), journal.RemainingSourceFiles - cleanedCount);
++            }
              journal.Entries = remainingEntries;
 -            journal.RemainingSourceFiles = remainingEntries.Count;
 -            journal.CleanupPending = remainingEntries.Count > 0;
@@ -3277,7 +3287,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                  freedBytes,
                  Directory.Exists(StorageMigrationNativeMethods.Extended(journal.OldRootPath)));
          }, CancellationToken.None);
-@@ -786,7 +786,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -786,7 +795,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
          CancellationToken token)
      {
          StorageMigrationJournal? journal = await ReadAsync(GetJournalPath(newRootPath), repair: false);
@@ -3286,7 +3296,15 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
          {
              bool exists = journal is not null && Directory.Exists(StorageMigrationNativeMethods.Extended(journal.OldRootPath));
              return new ManagedStorageMigrationCleanupResult(0, 0, 0, exists);
-@@ -847,27 +847,11 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -826,6 +835,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+ 
+             ValidateJournal(saved);
+             RequireDestinationVolume(saved);
++            token.ThrowIfCancellationRequested();
+             StorageMigrationNativeMethods.TryCleanTaskTemporaryFiles(saved.TemporaryDirectory);
+ 
+             int cleaned = 0;
+@@ -847,27 +857,11 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                      continue;
                  }
  
@@ -3319,18 +3337,31 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
  
                  if (deleted)
                  {
-@@ -889,8 +873,8 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -883,18 +877,21 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+             // Prune only empty subdirectories inside identity-verified destination folders.
+             for (int i = 0; i < saved.Folders.Count; i++)
+             {
++                token.ThrowIfCancellationRequested();
+                 if (i >= saved.DestinationIdentities.Count || !DestinationFolderMatchesIdentity(saved, i))
+                 {
+                     continue;
                  }
  
                  string destFolder = saved.Folders[i].DestinationFolder;
 -                PruneEmptySubdirectoriesBottomUp(destFolder);
 -                StorageMigrationNativeMethods.TryDeleteEmptyDirectory(destFolder);
-+                remaining += PruneEmptySubdirectoriesBottomUp(destFolder);
-+                remaining += PruneIfEmpty(destFolder);
++                remaining += PruneEmptySubdirectoriesBottomUp(destFolder, token);
++                remaining += PruneIfEmpty(destFolder, token);
              }
  
++            token.ThrowIfCancellationRequested();
              StorageMigrationNativeMethods.TryCleanTaskTemporaryFiles(saved.TemporaryDirectory);
-@@ -1116,7 +1100,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+ 
++            token.ThrowIfCancellationRequested();
+             if (remaining == 0)
+             {
+                 saved.LastOutcome = "Abandoned";
+@@ -1116,7 +1113,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                      FileAttributes attributes = File.GetAttributes(extendedEntry);
                      bool isDirectory = attributes.HasFlag(FileAttributes.Directory);
                      FileService.RequireStoragePath(path, isDirectory);
@@ -3339,7 +3370,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
                      var identity = FileService.TryCaptureSourceIdentity(path)
                          ?? throw new StorageMigrationException(
                              StorageMigrationProblem.InUse,
-@@ -1167,7 +1151,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -1167,7 +1164,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                  blockingPath: source);
      }
  
@@ -3348,7 +3379,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
      {
          try
          {
-@@ -1181,14 +1165,9 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -1181,14 +1178,9 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
                  return false;
              }
  
@@ -3366,19 +3397,20 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
  
              string extended = StorageMigrationNativeMethods.Extended(source);
              FileAttributes currentAttrs = File.GetAttributes(extended);
-@@ -1207,35 +1186,49 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+@@ -1207,63 +1199,77 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
          }
      }
  
 -    private static void PruneEmptySourceDirectories(StorageMigrationJournal journal)
-+    private int PruneEmptySourceDirectories(StorageMigrationJournal journal)
++    private int PruneEmptySourceDirectories(StorageMigrationJournal journal, CancellationToken token)
      {
 +        int remaining = 0;
          foreach (var folder in journal.Folders)
          {
++            token.ThrowIfCancellationRequested();
 +            if (!PathPresent(folder.SourceFolder)) continue;
-+            remaining += PruneEmptySubdirectoriesBottomUp(folder.SourceFolder);
-+            remaining += PruneIfEmpty(folder.SourceFolder);
++            remaining += PruneEmptySubdirectoriesBottomUp(folder.SourceFolder, token);
++            remaining += PruneIfEmpty(folder.SourceFolder, token);
              if (!PathPresent(folder.SourceFolder))
 -            {
 -                continue;
@@ -3395,32 +3427,37 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
 -            }
 +        // The ownership manifest can keep the old root nonempty until the final independent pruning pass.
 +        // Data attached to the directory itself must keep the journal available for retry.
++        token.ThrowIfCancellationRequested();
 +        try
 +        {
 +            if (PathPresent(journal.OldRootPath) && StorageMigrationNativeMethods.ReadStreams(journal.OldRootPath).Count != 0)
 +                remaining++;
-         }
++        }
 +        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { remaining++; }
 +        return remaining;
++    }
++
++    private int PruneIfEmpty(string path, CancellationToken token)
++    {
++        try
++        {
++            token.ThrowIfCancellationRequested();
++            string extended = StorageMigrationNativeMethods.Extended(path);
++            if (!PathPresent(path) || Directory.EnumerateFileSystemEntries(extended).Any()) return 0;
++            bool deleted = DeleteEmptyDirectory(path, AllowTransactionalCleanup, token);
++            token.ThrowIfCancellationRequested();
++            return deleted ? 0 : 1;
+         }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 1; }
      }
  
 -    private static void PruneEmptySubdirectoriesBottomUp(string rootDirectory)
-+    private int PruneIfEmpty(string path)
++    private int PruneEmptySubdirectoriesBottomUp(string rootDirectory, CancellationToken token)
      {
-+        try
-+        {
-+            string extended = StorageMigrationNativeMethods.Extended(path);
-+            if (!PathPresent(path) || Directory.EnumerateFileSystemEntries(extended).Any()) return 0;
-+            return StorageMigrationNativeMethods.TryDeleteEmptyDirectory(path, AllowTransactionalCleanup) ? 0 : 1;
-+        }
-+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 1; }
-+    }
-+
-+    private int PruneEmptySubdirectoriesBottomUp(string rootDirectory)
-+    {
 +        int remaining = 0;
          try
          {
++            token.ThrowIfCancellationRequested();
              string extendedRoot = StorageMigrationNativeMethods.Extended(rootDirectory);
              if (!Directory.Exists(extendedRoot) ||
                  (File.GetAttributes(extendedRoot) & FileAttributes.ReparsePoint) != 0)
@@ -3431,10 +3468,13 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
  
              var directories = new List<string>();
              var pending = new Stack<string>();
-@@ -1244,26 +1237,18 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+             pending.Push(rootDirectory);
+             while (pending.TryPop(out string? current))
              {
++                token.ThrowIfCancellationRequested();
                  foreach (string extendedChild in Directory.EnumerateDirectories(StorageMigrationNativeMethods.Extended(current)))
                  {
++                    token.ThrowIfCancellationRequested();
 +                    if ((File.GetAttributes(extendedChild) & FileAttributes.ReparsePoint) != 0) continue;
                      string child = DriveMediaInterop.StripExtendedPathPrefix(extendedChild);
 -                    if ((File.GetAttributes(extendedChild) & FileAttributes.ReparsePoint) != 0)
@@ -3455,7 +3495,7 @@ index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..99e2ee4be974eb2e5d6f91abae56243f
 -        catch
 -        {
 -            // Non-empty or locked subdirectories remain intact.
-+                remaining += PruneIfEmpty(directory);
++                remaining += PruneIfEmpty(directory, token);
          }
 +        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { remaining++; }
 +        return remaining;
@@ -6433,7 +6473,7 @@ index b40b8e70a50b465d330b4db478490abadf3a29bc..8d8a8ccbb4df5e2b2f3ba37202a747dc
  
      [Fact]
 diff --git a/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs b/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs
-index 35604d5bf5b79f32f12e94499f4d0672835ff0fc..ce5dc81348fe1258849e58ff6d82667ff3182915 100644
+index 35604d5bf5b79f32f12e94499f4d0672835ff0fc..88c731a67cfa9bef9e555c4f093a030bb13cbd34 100644
 --- a/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs
 +++ b/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs
 @@ -1,5 +1,7 @@
@@ -6547,7 +6587,7 @@ index 35604d5bf5b79f32f12e94499f4d0672835ff0fc..ce5dc81348fe1258849e58ff6d82667f
      [Fact]
      public async Task CleanupInterruptedCopies_RemovesOnlyJournalVerifiedCopiesAndUnblocksAfterSourceChange()
      {
-@@ -650,6 +715,165 @@ public sealed class ManagedStorageCopyMigrationTests : IDisposable
+@@ -650,6 +715,232 @@ public sealed class ManagedStorageCopyMigrationTests : IDisposable
          Assert.Equal("edited-after-stop", File.ReadAllText(Path.Combine(Destination, "one.txt")));
      }
  
@@ -6677,6 +6717,73 @@ index 35604d5bf5b79f32f12e94499f4d0672835ff0fc..ce5dc81348fe1258849e58ff6d82667f
 +        Assert.Equal(1, retry.CleanedFileCount);
 +        Assert.Equal(0, retry.RemainingFileCount);
 +        Assert.False(File.Exists(original));
++    }
++
++    [Fact]
++    public async Task CancelledDirectoryOnlyRetryRetainsJournalAndDirectory()
++    {
++        string pending = Directory.CreateDirectory(Path.Combine(Source, "pending")).FullName;
++        File.WriteAllText(Path.Combine(Source, "file.txt"), "copy");
++        _manager.PostManagedStorageMigrationCommitAsync = (_, _) =>
++        {
++            File.WriteAllText(pending + ":details", "preserve");
++            return Task.CompletedTask;
++        };
++        var initial = await _manager.UpdateDefaultManagedStorageRootAsync(New);
++        Assert.Equal(1, initial.RemainingSourceFileCount);
++        Assert.Empty(ReadJournal().Entries);
++        File.Delete(pending + ":details");
++
++        var cancelled = await _manager.StorageMigration.RetrySourceCleanupAsync(New, new CancellationToken(canceled: true));
++        Assert.Equal(1, cancelled.RemainingFileCount);
++        Assert.True(Directory.Exists(pending));
++        Assert.True(ReadJournal().CleanupPending);
++        var finished = await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(0, finished.RemainingFileCount);
++        Assert.False(Directory.Exists(pending));
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task CancellingDuringDirectoryCleanupLeavesRemainingDirectoryAndPermitsRetry(bool interruptedDestination)
++    {
++        Directory.CreateDirectory(Path.Combine(Source, "longer-first"));
++        Directory.CreateDirectory(Path.Combine(Source, "next"));
++        if (interruptedDestination) await StopAfterFirstCopyAsync();
++        else File.WriteAllText(Path.Combine(Source, "file.txt"), "copy");
++
++        string[] directories = ["longer-first", "next"];
++        string root = interruptedDestination ? Destination : Source;
++        using var cancellation = new CancellationTokenSource();
++        _manager.StorageMigration.DeleteEmptyDirectory = (path, allowTransactions, token) =>
++        {
++            if (path == Path.Combine(root, directories[1])) cancellation.Cancel();
++            return StorageMigrationNativeMethods.TryDeleteEmptyDirectory(path, allowTransactions, token);
++        };
++
++        if (interruptedDestination)
++            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
++                _manager.StorageMigration.CleanupInterruptedDestinationCopiesAsync(New, cancellation.Token));
++        else
++        {
++            var result = await _manager.UpdateDefaultManagedStorageRootAsync(New,
++                new ManagedStorageMigrationOptions(CancellationToken: cancellation.Token));
++            Assert.True(result.RemainingSourceFileCount > 0);
++            Assert.True(ReadJournal().CleanupPending);
++        }
++        Assert.True(cancellation.IsCancellationRequested);
++        Assert.False(Directory.Exists(Path.Combine(root, directories[0])));
++        Assert.True(Directory.Exists(Path.Combine(root, directories[1])));
++        Assert.NotNull(ReadJournal());
++
++        var retry = interruptedDestination
++            ? await _manager.CleanupInterruptedMigrationCopiesAsync(New)
++            : await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(0, retry.RemainingFileCount);
++        Assert.False(Directory.Exists(Path.Combine(root, directories[1])));
++        string retained = interruptedDestination ? Path.Combine(Source, "one.txt") : Path.Combine(Destination, "file.txt");
++        Assert.Equal(interruptedDestination ? "one" : "copy", File.ReadAllText(retained));
 +    }
 +
 +    [Theory]
