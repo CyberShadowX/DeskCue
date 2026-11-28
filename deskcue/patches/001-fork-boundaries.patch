@@ -45,21 +45,42 @@ index 678c192f10b727eec8e25a71a2924385da19216c..c766a089c924931701ba7ab00cdff412
 +are available in the [DeskBox 1.6.2 image archive](https://github.com/Tianyu199509/DeskBox/tree/v1.6.2/docs/images/brand).
 +DeskCue acceptance evidence is recorded in [HANDOFF.md](../HANDOFF.md).
 diff --git a/native/deskcue-native/src/shortcut.rs b/native/deskcue-native/src/shortcut.rs
-index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f352da81339 100644
+index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..46d12db2a6de561dc781ef78a1520094cf39f920 100644
 --- a/native/deskcue-native/src/shortcut.rs
 +++ b/native/deskcue-native/src/shortcut.rs
-@@ -8,7 +8,10 @@ use windows::{
+@@ -2,15 +2,19 @@ use std::slice;
+ 
+ use windows::{
+     Win32::{
+-        Foundation::{HWND, RPC_E_CHANGED_MODE},
+-        Storage::FileSystem::{GetShortPathNameW, WIN32_FIND_DATAW},
++        Foundation::{ERROR_INVALID_DATA, HWND, RPC_E_CHANGED_MODE},
++        Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, GetShortPathNameW, WIN32_FIND_DATAW},
+         System::Com::{
              CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-             CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+-            CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
++            CoTaskMemFree, CoUninitialize, IPersistFile, IPersistStream, IStream, LOCK_WRITE,
++            STGM_READ, STGM_SHARE_DENY_NONE, STREAM_SEEK_CUR, STREAM_SEEK_SET,
++        },
++        UI::Shell::{
++            Common::ITEMIDLIST, ILFree, IShellLinkW, SHCreateStreamOnFileEx, SHGetNameFromIDList,
++            SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING, ShellLink,
          },
 -        UI::Shell::{Common::ITEMIDLIST, ILFree, IShellLinkW, SHParseDisplayName, ShellLink},
-+        UI::Shell::{
-+            Common::ITEMIDLIST, ILFree, IShellLinkW, SHGetNameFromIDList, SHParseDisplayName,
-+            SIGDN_DESKTOPABSOLUTEPARSING, ShellLink,
-+        },
      },
-     core::{GUID, Interface, PCWSTR, PWSTR},
+-    core::{GUID, Interface, PCWSTR, PWSTR},
++    core::{GUID, HRESULT, Interface, PCWSTR, PWSTR, Result as WinResult},
  };
+ 
+ use crate::{
+@@ -33,7 +37,6 @@ use crate::{
+ 
+ const STORED_FIELD_CAPACITY: usize = 260;
+ const ARGUMENT_FIELD_CAPACITY: usize = 4096;
+-const DIAGNOSTIC_ARGUMENT_CAPACITY: usize = ARGUMENT_FIELD_CAPACITY;
+ const SLGP_RAWPATH: u32 = 0x0004;
+ const SLR_NO_UI: u32 = 0x0001;
+ const SLR_UPDATE: u32 = 0x0004;
 @@ -79,6 +82,13 @@ impl Drop for ComRawGuard {
      }
  }
@@ -117,7 +138,7 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
      let raw_link = Interface::as_raw(shell_link);
      let mut prop_store: *mut core::ffi::c_void = core::ptr::null_mut();
      // SAFETY: Vtable slot 0 is IUnknown::QueryInterface on IShellLinkW.
-@@ -265,33 +290,41 @@ unsafe fn try_read_long_target_parsing_property(shell_link: &IShellLinkW) -> Opt
+@@ -265,47 +290,51 @@ unsafe fn try_read_long_target_parsing_property(shell_link: &IShellLinkW) -> Opt
          return None;
      }
  
@@ -179,8 +200,29 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
 +
  unsafe fn try_get_short_path(path: &[u16]) -> Option<Vec<u16>> {
      let extended = to_extended_dos_path(path);
-     let query_ptr = extended
-@@ -318,7 +351,7 @@ struct ItemIdListGuard(*mut ITEMIDLIST);
+-    let query_ptr = extended
+-        .as_ref()
+-        .map_or(path.as_ptr(), |buf| buf.as_ptr());
+-    let mut short_buf = [0_u16; 320];
+-    // SAFETY: Both input and output buffers are NUL-terminated / sized accurately.
+-    let written = unsafe { GetShortPathNameW(PCWSTR(query_ptr), Some(&mut short_buf)) };
+-    if written > 0 && (written as usize) < short_buf.len() {
+-        let mut out = short_buf[..written as usize].to_vec();
+-        out.push(0);
+-        return Some(out);
++    for spelling in std::iter::once(path).chain(extended.as_deref()) {
++        let mut buffer = [0_u16; STORED_FIELD_CAPACITY + 1];
++        // SAFETY: The input is NUL-terminated, and the output length includes space for a NUL.
++        let written = unsafe { GetShortPathNameW(PCWSTR(spelling.as_ptr()), Some(&mut buffer)) };
++        if written > 0 && (written as usize) < buffer.len() {
++            return Some(buffer[..=written as usize].to_vec());
++        }
+     }
+-
+     None
+ }
+ 
+@@ -318,7 +347,7 @@ struct ItemIdListGuard(*mut ITEMIDLIST);
  impl Drop for ItemIdListGuard {
      fn drop(&mut self) {
          if !self.0.is_null() {
@@ -189,7 +231,305 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
              unsafe { ILFree(Some(self.0)) };
          }
      }
-@@ -996,10 +1029,43 @@ pub(crate) const fn resolve_with_ui_flags() -> u32 {
+@@ -732,8 +761,16 @@ pub(crate) unsafe fn write_shortcut(
+         let working_directory_hresult = if working_directory.len().saturating_sub(1)
+             >= SHELL_LINK_LONG_PATH_THRESHOLD
+         {
+-            let short_dir = unsafe { try_get_short_path(&working_directory) };
+-            let candidate = short_dir.as_ref().unwrap_or(&working_directory);
++            // MS-SHLLINK 2.4 limits WORKING_DIR to 260 UTF-16 code units.
++            // Windows can save a longer value, then read its tail as the arguments.
++            let short_dir;
++            let candidate = if working_directory.len() - 1 <= STORED_FIELD_CAPACITY {
++                working_directory.as_slice()
++            } else {
++                short_dir = unsafe { try_get_short_path(&working_directory) };
++                // Without an equivalent short spelling, use the Shell's default directory.
++                short_dir.as_deref().unwrap_or(&[0])
++            };
+             let hr = unsafe {
+                 (Interface::vtable(&shell_link).SetWorkingDirectory)(
+                     Interface::as_raw(&shell_link),
+@@ -868,6 +905,211 @@ fn finish_ui_resolve(
+     status
+ }
+ 
++// Earlier Unicode links can contain a WORKING_DIR larger than the MS-SHLLINK
++// 2.4 limit. Shell loads at most 260 units, then interprets subsequent units
++// of that directory as COMMAND_LINE_ARGUMENTS and ICON_LOCATION.
++struct LockedLinkStream(IStream, u64);
++
++impl LockedLinkStream {
++    const LOCK_LENGTH: u64 = i64::MAX as u64;
++
++    unsafe fn open(path: &[u16]) -> WinResult<Self> {
++        unsafe { Self::open_range(path, Self::LOCK_LENGTH) }
++    }
++
++    unsafe fn open_range(path: &[u16], length: u64) -> WinResult<Self> {
++        let open = |name: &[u16]| unsafe {
++            SHCreateStreamOnFileEx(
++                PCWSTR(name.as_ptr()),
++                STGM_READ.0 | STGM_SHARE_DENY_NONE.0,
++                FILE_ATTRIBUTE_NORMAL.0,
++                false,
++                None,
++            )
++        };
++        // SAFETY: Both names are NUL-terminated. The stream opens an existing file for reading.
++        let stream = open(path).or_else(|error| {
++            let extended = to_extended_dos_path(path).ok_or(error)?;
++            open(&extended)
++        })?;
++        // A shared range lock admits other readers and an idle editor, but prevents
++        // writes until both the counted fields and the Shell object have been loaded.
++        unsafe { stream.LockRegion(0, length, LOCK_WRITE) }?;
++        Ok(Self(stream, length))
++    }
++
++    fn read_exact(&self, bytes: &mut [u8]) -> WinResult<()> {
++        let mut read = 0;
++        // SAFETY: All reads are bounded by the header or a 16-bit StringData count.
++        unsafe {
++            self.0.Read(
++                bytes.as_mut_ptr().cast(),
++                bytes.len() as u32,
++                Some(&mut read),
++            )
++        }
++        .ok()?;
++        if read as usize != bytes.len() {
++            return Err(HRESULT::from_win32(ERROR_INVALID_DATA.0).into());
++        }
++        Ok(())
++    }
++
++    fn seek_relative(&self, distance: i64) -> WinResult<()> {
++        unsafe { self.0.Seek(distance, STREAM_SEEK_CUR, None) }
++    }
++}
++
++impl Drop for LockedLinkStream {
++    fn drop(&mut self) {
++        // SAFETY: This guard owns exactly this lock on the stream.
++        let _ = unsafe { self.0.UnlockRegion(0, self.1, LOCK_WRITE.0 as u32) };
++    }
++}
++
++struct LegacyWorkingDirectoryFields {
++    working_directory: Vec<u16>,
++    arguments: Vec<u16>,
++    icon: Option<Vec<u16>>,
++    icon_index: i32,
++}
++
++struct StreamShellLink {
++    link: IShellLinkW,
++    legacy_fields: Option<LegacyWorkingDirectoryFields>,
++}
++
++impl LegacyWorkingDirectoryFields {
++    fn read(file: &LockedLinkStream) -> WinResult<(bool, Option<Self>)> {
++        const SHELL_LINK_CLSID: [u8; 16] =
++            [1, 0x14, 2, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
++        const HAS_ID_LIST: u32 = 0x01;
++        const HAS_LINK_INFO: u32 = 0x02;
++        const HAS_NAME: u32 = 0x04;
++        const HAS_RELATIVE_PATH: u32 = 0x08;
++        const HAS_WORKING_DIR: u32 = 0x10;
++        const HAS_ARGUMENTS: u32 = 0x20;
++        const HAS_ICON: u32 = 0x40;
++        const IS_UNICODE: u32 = 0x80;
++
++        fn read_count(file: &LockedLinkStream) -> WinResult<usize> {
++            let mut bytes = [0; 2];
++            file.read_exact(&mut bytes)?;
++            Ok(u16::from_le_bytes(bytes) as usize)
++        }
++
++        fn read_text(file: &LockedLinkStream, count: usize) -> WinResult<Vec<u16>> {
++            // Each count came from the 16-bit StringData field.
++            let mut bytes = vec![0; count * 2];
++            file.read_exact(&mut bytes)?;
++            let mut text: Vec<u16> = bytes
++                .chunks_exact(2)
++                .map(|b| u16::from_le_bytes([b[0], b[1]]))
++                .collect();
++            if text.contains(&0) {
++                return Err(HRESULT::from_win32(ERROR_INVALID_DATA.0).into());
++            }
++            // capture_field uses a spare NUL to recognize a complete source.
++            text.extend_from_slice(&[0, 0]);
++            Ok(text)
++        }
++
++        let mut header = [0; 76];
++        file.read_exact(&mut header)?;
++        if header[..4] != 76u32.to_le_bytes() || header[4..20] != SHELL_LINK_CLSID {
++            return Err(HRESULT::from_win32(ERROR_INVALID_DATA.0).into());
++        }
++        let flags = u32::from_le_bytes(header[20..24].try_into().unwrap());
++        let has_relative_path = flags & HAS_RELATIVE_PATH != 0;
++        if flags & (HAS_WORKING_DIR | IS_UNICODE) != (HAS_WORKING_DIR | IS_UNICODE) {
++            return Ok((has_relative_path, None));
++        }
++        if flags & HAS_ID_LIST != 0 {
++            let size = read_count(file)?;
++            file.seek_relative(size as i64)?;
++        }
++        if flags & HAS_LINK_INFO != 0 {
++            let mut bytes = [0; 4];
++            file.read_exact(&mut bytes)?;
++            let size = u32::from_le_bytes(bytes);
++            if size < 0x1c {
++                return Err(HRESULT::from_win32(ERROR_INVALID_DATA.0).into());
++            }
++            file.seek_relative(i64::from(size - 4))?;
++        }
++        for field in [HAS_NAME, HAS_RELATIVE_PATH] {
++            if flags & field != 0 {
++                let count = read_count(file)?;
++                file.seek_relative((count * 2) as i64)?;
++            }
++        }
++        let count = read_count(file)?;
++        if count <= STORED_FIELD_CAPACITY {
++            return Ok((has_relative_path, None));
++        }
++        let working_directory = read_text(file, count)?;
++        let arguments = if flags & HAS_ARGUMENTS != 0 {
++            let count = read_count(file)?;
++            read_text(file, count)?
++        } else {
++            vec![0, 0]
++        };
++        let icon = if flags & HAS_ICON != 0 {
++            let count = read_count(file)?;
++            Some(read_text(file, count)?)
++        } else {
++            None
++        };
++        let icon_index = i32::from_le_bytes(header[56..60].try_into().unwrap());
++        Ok((
++            has_relative_path,
++            Some(Self {
++                working_directory,
++                arguments,
++                icon,
++                icon_index,
++            }),
++        ))
++    }
++}
++
++unsafe fn load_legacy_working_directory(
++    shell_link: &IShellLinkW,
++    path: &[u16],
++) -> WinResult<Option<StreamShellLink>> {
++    let mut directory = [0_u16; STORED_FIELD_CAPACITY + 1];
++    // SAFETY: The interface is live and the generated binding supplies the buffer length.
++    if unsafe { shell_link.GetWorkingDirectory(&mut directory) }.is_err()
++        || directory[STORED_FIELD_CAPACITY - 1] == 0
++    {
++        return Ok(None);
++    }
++    let stream = unsafe { LockedLinkStream::open(path) }?;
++    unsafe { load_legacy_link_from_stream(&stream, path) }.map(Some)
++}
++
++unsafe fn load_legacy_link_from_stream(
++    stream: &LockedLinkStream,
++    link_location: &[u16],
++) -> WinResult<StreamShellLink> {
++    let (has_relative_path, legacy_fields) = LegacyWorkingDirectoryFields::read(stream)?;
++    // Both the literal StringData and Shell's target come from this same locked
++    // stream, including when the original path goes through a directory junction.
++    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }?;
++    let persist: IPersistStream = link.cast()?;
++    unsafe {
++        stream.0.Seek(0, STREAM_SEEK_SET, None)?;
++        persist.Load(&stream.0)?;
++        if has_relative_path {
++            link.SetRelativePath(PCWSTR(link_location.as_ptr()), 0)?;
++        }
++    }
++    Ok(StreamShellLink {
++        link,
++        legacy_fields,
++    })
++}
++
+ unsafe fn execute_shortcut(
+     request: &DeskCueShortcutReadRequestV2,
+     result: &mut DeskCueShortcutReadResultV2,
+@@ -945,13 +1187,22 @@ unsafe fn execute_shortcut(
+         return finish(result, DESKCUE_NATIVE_STATUS_LOAD_FAILED, load_hresult.0);
+     }
+ 
++    // SAFETY: The link has been loaded and the path is NUL-terminated.
++    let legacy = match unsafe { load_legacy_working_directory(&shell_link, &nul_terminated_path) } {
++        Ok(legacy) => legacy,
++        Err(error) => return unreadable_command_line(result, error.code().0),
++    };
++    let (shell_link, legacy_fields) = match legacy.as_ref() {
++        Some(reloaded) => (&reloaded.link, reloaded.legacy_fields.as_ref()),
++        None => (&shell_link, None),
++    };
+     if let Some(timeout_ms) = resolve_timeout_ms {
+         result.attempted_phases |= DESKCUE_SHORTCUT_PHASE_RESOLVE;
+         // SAFETY: Resolve is synchronous, uses no owner window, and the caller
+         // validated the timeout as a 16-bit value before this function.
+         let resolve_hresult = unsafe {
+-            (Interface::vtable(&shell_link).Resolve)(
+-                Interface::as_raw(&shell_link),
++            (Interface::vtable(shell_link).Resolve)(
++                Interface::as_raw(shell_link),
+                 HWND::default(),
+                 resolve_flags(timeout_ms),
+             )
+@@ -964,15 +1215,26 @@ unsafe fn execute_shortcut(
+     let read_result = match request.mode {
+         DESKCUE_SHORTCUT_READ_MODE_STORED_RAW => {
+             // SAFETY: The COM object and all caller buffers are valid for this synchronous call.
+-            unsafe { read_stored_raw(&shell_link, request, result) }
++            unsafe { read_stored_raw(shell_link, request, result, legacy_fields) }
+         }
+         DESKCUE_SHORTCUT_READ_MODE_EFFECTIVE_DIAGNOSTIC => {
+             // SAFETY: The COM object and all caller buffers are valid for this synchronous call.
+-            unsafe { read_effective_diagnostic(&shell_link, request, result) }
++            unsafe { read_effective_diagnostic(shell_link, request, result, legacy_fields) }
+         }
+         _ => Err(DESKCUE_NATIVE_E_INVALIDARG),
+     };
+ 
++    // Shell can return S_OK and an entirely blank link when its header is locked.
++    // A clean empty link remains a valid result. An active lock is retryable.
++    if result.present_fields == 0
++        && let Err(error) = unsafe { LockedLinkStream::open_range(&nul_terminated_path, 76) }
++        && matches!(
++            error.code().0 as u32,
++            0x8007_0020 | 0x8007_0021 | 0x8003_0020 | 0x8003_0021
++        )
++    {
++        return unreadable_command_line(result, error.code().0);
++    }
+     if let Err(hresult) = read_result {
+         return finish(result, DESKCUE_NATIVE_STATUS_OPERATION_FAILED, hresult);
+     }
+@@ -988,6 +1250,12 @@ unsafe fn execute_shortcut(
+     }
+ }
+ 
++fn unreadable_command_line(result: &mut DeskCueShortcutReadResultV2, hresult: i32) -> u32 {
++    attempt_field(result, ShortcutField::Arguments);
++    result.arguments_hresult = hresult;
++    finish(result, DESKCUE_NATIVE_STATUS_OPERATION_FAILED, hresult)
++}
++
+ pub(crate) const fn resolve_flags(timeout_ms: u32) -> u32 {
+     SLR_NO_UI | SLR_NOSEARCH | (timeout_ms << 16)
+ }
+@@ -996,10 +1264,43 @@ pub(crate) const fn resolve_with_ui_flags() -> u32 {
      SLR_UPDATE | SLR_NOSEARCH | SLR_OFFER_DELETE_WITHOUT_FILE
  }
  
@@ -234,7 +574,7 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
  ) -> Result<(), i32> {
      let mut target = [0_u16; STORED_FIELD_CAPACITY];
      let mut find_data = WIN32_FIND_DATAW::default();
-@@ -1011,38 +1077,41 @@ unsafe fn read_stored_raw(
+@@ -1011,38 +1312,42 @@ unsafe fn read_stored_raw(
              PWSTR(target.as_mut_ptr()),
              target.len() as i32,
              &mut find_data,
@@ -300,14 +640,120 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
 +    shell_link: &IShellLinkW,
 +    request: &DeskCueShortcutReadRequestV2,
 +    result: &mut DeskCueShortcutReadResultV2,
++    legacy: Option<&LegacyWorkingDirectoryFields>,
 +) -> Result<(), i32> {
 +    unsafe { read_shell_target(shell_link, request, result, SLGP_RAWPATH) }?;
  
      let mut description = [0_u16; STORED_FIELD_CAPACITY];
      attempt_field(result, ShortcutField::Description);
-@@ -1143,48 +1212,7 @@ unsafe fn read_effective_diagnostic(
+@@ -1066,37 +1371,23 @@ unsafe fn read_stored_raw(
+         )
+     }?;
+ 
+-    let mut arguments = [0_u16; ARGUMENT_FIELD_CAPACITY];
+-    attempt_field(result, ShortcutField::Arguments);
+-    // SAFETY: The generated vtable signature matches IShellLinkW::GetArguments.
+-    let arguments_hresult = unsafe {
+-        (Interface::vtable(shell_link).GetArguments)(
+-            Interface::as_raw(shell_link),
+-            PWSTR(arguments.as_mut_ptr()),
+-            arguments.len() as i32,
+-        )
+-    };
+-    // SAFETY: The caller-owned output buffer passed ABI validation.
+-    unsafe {
+-        capture_field(
+-            ShortcutField::Arguments,
+-            request,
+-            result,
+-            &arguments,
+-            arguments_hresult.0,
+-            false,
+-        )
+-    }?;
++    unsafe { read_arguments(shell_link, request, result, legacy, false) }?;
+ 
+-    let mut working_directory = [0_u16; STORED_FIELD_CAPACITY];
++    // WORKING_DIR may legally contain exactly 260 units plus its terminator.
++    let mut working_directory = [0_u16; STORED_FIELD_CAPACITY + 2];
+     attempt_field(result, ShortcutField::WorkingDirectory);
+     // SAFETY: The generated vtable signature matches IShellLinkW::GetWorkingDirectory.
+-    let working_directory_hresult = unsafe {
+-        (Interface::vtable(shell_link).GetWorkingDirectory)(
+-            Interface::as_raw(shell_link),
+-            PWSTR(working_directory.as_mut_ptr()),
+-            working_directory.len() as i32,
+-        )
++    let (directory_value, directory_hr) = if let Some(fields) = legacy {
++        (fields.working_directory.as_slice(), DESKCUE_NATIVE_S_OK)
++    } else {
++        let hr = unsafe {
++            (Interface::vtable(shell_link).GetWorkingDirectory)(
++                Interface::as_raw(shell_link),
++                PWSTR(working_directory.as_mut_ptr()),
++                working_directory.len() as i32,
++            )
++        };
++        (&working_directory[..], hr.0)
+     };
+     // SAFETY: The caller-owned output buffer passed ABI validation.
+     unsafe {
+@@ -1104,8 +1395,8 @@ unsafe fn read_stored_raw(
+             ShortcutField::WorkingDirectory,
+             request,
+             result,
+-            &working_directory,
+-            working_directory_hresult.0,
++            directory_value,
++            directory_hr,
+             false,
+         )
+     }?;
+@@ -1114,13 +1405,21 @@ unsafe fn read_stored_raw(
+     let mut icon_index = 0_i32;
+     attempt_field(result, ShortcutField::Icon);
+     // SAFETY: The generated vtable signature matches IShellLinkW::GetIconLocation.
+-    let icon_hresult = unsafe {
+-        (Interface::vtable(shell_link).GetIconLocation)(
+-            Interface::as_raw(shell_link),
+-            PWSTR(icon_path.as_mut_ptr()),
+-            icon_path.len() as i32,
+-            &mut icon_index,
+-        )
++    let (icon_value, icon_hr) = if let Some((value, index)) =
++        legacy.and_then(|fields| fields.icon.as_deref().map(|icon| (icon, fields.icon_index)))
++    {
++        icon_index = index;
++        (value, DESKCUE_NATIVE_S_OK)
++    } else {
++        let hr = unsafe {
++            (Interface::vtable(shell_link).GetIconLocation)(
++                Interface::as_raw(shell_link),
++                PWSTR(icon_path.as_mut_ptr()),
++                icon_path.len() as i32,
++                &mut icon_index,
++            )
++        };
++        (&icon_path[..], hr.0)
+     };
+     // SAFETY: The caller-owned output buffer passed ABI validation.
+     unsafe {
+@@ -1128,8 +1427,8 @@ unsafe fn read_stored_raw(
+             ShortcutField::Icon,
+             request,
+             result,
+-            &icon_path,
+-            icon_hresult.0,
++            icon_value,
++            icon_hr,
+             false,
+         )
+     }?;
+@@ -1142,79 +1441,43 @@ unsafe fn read_effective_diagnostic(
+     shell_link: &IShellLinkW,
      request: &DeskCueShortcutReadRequestV2,
      result: &mut DeskCueShortcutReadResultV2,
++    legacy: Option<&LegacyWorkingDirectoryFields>,
  ) -> Result<(), i32> {
 -    let mut target = [0_u16; STORED_FIELD_CAPACITY];
 -    let mut find_data = WIN32_FIND_DATAW::default();
@@ -351,11 +797,68 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
 -            )
 -        }?;
 -    }
+-
+-    let mut arguments = [0_u16; DIAGNOSTIC_ARGUMENT_CAPACITY];
+-    attempt_field(result, ShortcutField::Arguments);
+-    // SAFETY: The generated vtable signature matches IShellLinkW::GetArguments.
+-    let arguments_hresult = unsafe {
+-        (Interface::vtable(shell_link).GetArguments)(
+-            Interface::as_raw(shell_link),
+-            PWSTR(arguments.as_mut_ptr()),
+-            arguments.len() as i32,
+-        )
+-    };
+-    // SAFETY: The caller-owned output buffer passed ABI validation.
+-    unsafe {
+-        capture_field(
+-            ShortcutField::Arguments,
+-            request,
+-            result,
+-            &arguments,
+-            arguments_hresult.0,
+-            true,
+-        )
+-    }?;
 +    unsafe { read_shell_target(shell_link, request, result, 0) }?;
++    unsafe { read_arguments(shell_link, request, result, legacy, true) }?;
  
-     let mut arguments = [0_u16; DIAGNOSTIC_ARGUMENT_CAPACITY];
-     attempt_field(result, ShortcutField::Arguments);
-@@ -1297,3 +1325,159 @@ const fn is_dotnet_whitespace(value: u16) -> bool {
+     if result.present_fields & DESKCUE_SHORTCUT_FIELD_TARGET_PATH == 0 {
+         return Err(DESKCUE_NATIVE_S_FALSE);
+     }
+-
+     Ok(())
+ }
+ 
++unsafe fn read_arguments(
++    shell_link: &IShellLinkW,
++    request: &DeskCueShortcutReadRequestV2,
++    result: &mut DeskCueShortcutReadResultV2,
++    legacy: Option<&LegacyWorkingDirectoryFields>,
++    trim: bool,
++) -> Result<(), i32> {
++    let mut arguments = [0_u16; ARGUMENT_FIELD_CAPACITY];
++    attempt_field(result, ShortcutField::Arguments);
++    let (value, hr) = if let Some(fields) = legacy {
++        (fields.arguments.as_slice(), DESKCUE_NATIVE_S_OK)
++    } else {
++        // SAFETY: The generated vtable signature matches IShellLinkW::GetArguments.
++        let hr = unsafe {
++            (Interface::vtable(shell_link).GetArguments)(
++                Interface::as_raw(shell_link),
++                PWSTR(arguments.as_mut_ptr()),
++                arguments.len() as i32,
++            )
++        };
++        (&arguments[..], hr.0)
++    };
++    // SAFETY: The caller-owned output buffer passed ABI validation.
++    unsafe { capture_field(ShortcutField::Arguments, request, result, value, hr, trim) }
++}
++
+ fn attempt_field(result: &mut DeskCueShortcutReadResultV2, field: ShortcutField) {
+     result.attempted_fields |= field.mask();
+ }
+@@ -1297,3 +1560,234 @@ const fn is_dotnet_whitespace(value: u16) -> bool {
              | 0x3000
      )
  }
@@ -363,6 +866,28 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
 +#[cfg(test)]
 +mod target_source_tests {
 +    use super::*;
++    use std::{fs, path::PathBuf, time::SystemTime};
++
++    struct FixtureRoot(PathBuf);
++
++    impl FixtureRoot {
++        fn new(label: &str) -> Self {
++            let unique = SystemTime::now()
++                .duration_since(SystemTime::UNIX_EPOCH)
++                .unwrap()
++                .as_nanos();
++            let root = std::env::temp_dir()
++                .join(format!("deskcue-{label}-{}-{unique}", std::process::id()));
++            fs::create_dir(&root).unwrap();
++            Self(root)
++        }
++    }
++
++    impl Drop for FixtureRoot {
++        fn drop(&mut self) {
++            let _ = fs::remove_dir_all(&self.0);
++        }
++    }
 +
 +    fn complete(path: &str) -> Vec<u16> {
 +        path.encode_utf16().chain([0, 0]).collect()
@@ -408,26 +933,10 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
 +    fn stored_pidl_recovers_the_real_file_even_when_the_259_unit_prefix_exists() {
 +        use std::{
 +            ffi::OsString,
-+            fs,
 +            os::windows::ffi::{OsStrExt, OsStringExt},
-+            path::PathBuf,
-+            time::SystemTime,
 +        };
 +
-+        struct FixtureRoot(PathBuf);
-+        impl Drop for FixtureRoot {
-+            fn drop(&mut self) {
-+                let _ = fs::remove_dir_all(&self.0);
-+            }
-+        }
-+        let unique = SystemTime::now()
-+            .duration_since(SystemTime::UNIX_EPOCH)
-+            .unwrap()
-+            .as_nanos();
-+        let root =
-+            std::env::temp_dir().join(format!("deskcue-pidl-{}-{unique}", std::process::id()));
-+        fs::create_dir(&root).unwrap();
-+        let root = FixtureRoot(root);
++        let root = FixtureRoot::new("pidl");
 +        let mut folder = root.0.clone();
 +        while folder.as_os_str().encode_wide().count() < 185 {
 +            folder.push("segment");
@@ -495,6 +1004,75 @@ index 6548258c6bbc9bc6ac5ba31ec98df357259bf589..00d38e62d9209d157ac3dc84d2cc3f35
 +            );
 +            assert_eq!(fs::read(&sibling).unwrap(), b"truncated sibling");
 +        }
++    }
++
++    #[test]
++    fn legacy_stream_keeps_args_and_target_together_when_link_location_points_elsewhere() {
++        use std::os::windows::ffi::OsStrExt;
++        let root = FixtureRoot::new("legacy");
++        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
++        assert!(hresult_succeeded(hr.0) || hr == RPC_E_CHANGED_MODE);
++        let _com = ComUninitializeGuard {
++            active: hresult_succeeded(hr.0),
++        };
++        let wide = |path: &std::path::Path| {
++            path.as_os_str()
++                .encode_wide()
++                .chain([0])
++                .collect::<Vec<_>>()
++        };
++        let mut working_directory = root.0.clone();
++        while working_directory.as_os_str().encode_wide().count() <= 300 {
++            working_directory.push("segment");
++        }
++        fs::create_dir_all(&working_directory).unwrap();
++        let work = wide(&working_directory);
++        let write = |label: &str, work: &[u16]| {
++            let target = root.0.join(format!("{label}.txt"));
++            fs::write(&target, label).unwrap();
++            let filename = wide(&root.0.join(format!("{label}.lnk")));
++            let arguments = complete(label);
++            unsafe {
++                let link: IShellLinkW =
++                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
++                link.SetPath(PCWSTR(wide(&target).as_ptr())).unwrap();
++                link.SetArguments(PCWSTR(arguments.as_ptr())).unwrap();
++                link.SetWorkingDirectory(PCWSTR(work.as_ptr())).unwrap();
++                link.cast::<IPersistFile>()
++                    .unwrap()
++                    .Save(PCWSTR(filename.as_ptr()), true)
++                    .unwrap();
++            }
++            filename
++        };
++        let first = write("first", &work);
++        let second = write("second", &work);
++        // An already-open stream still denotes the first file after a junction or
++        // path lookup points at a different existing link and target.
++        let stream = unsafe { LockedLinkStream::open(&first) }.unwrap();
++        let first_link = unsafe { load_legacy_link_from_stream(&stream, &second) }.unwrap();
++        assert_eq!(
++            first_link.legacy_fields.unwrap().arguments,
++            complete("first")
++        );
++        let target_bytes = |link: &IShellLinkW| {
++            let name = unsafe { try_read_pidl_target(link) }.unwrap();
++            let end = name.iter().position(|&c| c == 0).unwrap();
++            fs::read(PathBuf::from(String::from_utf16(&name[..end]).unwrap())).unwrap()
++        };
++        assert_eq!(target_bytes(&first_link.link), b"first");
++
++        // A previously loaded legacy object may now lead to a completely normal file.
++        // Its standard COM fields and target must still come from the new stream.
++        let normal_name = write("normal", &wide(&root.0));
++        let normal = unsafe { load_legacy_working_directory(&first_link.link, &normal_name) }
++            .unwrap()
++            .unwrap();
++        assert!(normal.legacy_fields.is_none());
++        let mut arguments = [0; 16];
++        unsafe { normal.link.GetArguments(&mut arguments) }.unwrap();
++        assert_eq!(&arguments[..6], &complete("normal")[..6]);
++        assert_eq!(target_bytes(&normal.link), b"normal");
 +    }
 +
 +    #[test]
@@ -1888,10 +2466,36 @@ index 31a57972b611dbc3101fb37d7e06540b50ae629a..393427493abbeb484408853e802b11ab
  
    <PropertyGroup Condition="'$(DeskCueAotAudit)' == 'true'">
 diff --git a/src/DeskCue/Helpers/ShortcutHelper.cs b/src/DeskCue/Helpers/ShortcutHelper.cs
-index d265c6c2d45a524484a89b95232da0410031d719..d2339074a63d7f540b03219bc8eb894d84e8ccfd 100644
+index d265c6c2d45a524484a89b95232da0410031d719..a9dab10026398c4fcada36a6517f8c6c7eaefa25 100644
 --- a/src/DeskCue/Helpers/ShortcutHelper.cs
 +++ b/src/DeskCue/Helpers/ShortcutHelper.cs
-@@ -298,19 +298,28 @@ public static class ShortcutHelper
+@@ -147,10 +147,7 @@ public static class ShortcutHelper
+             LogNativeFailure("resolve", shortcutPath, native);
+         }
+ 
+-        return RecoverLongTargetMetadata(
+-            shortcutPath,
+-            native.Metadata,
+-            native.SourceTruncatedFields);
++        return RecoverLongTargetMetadata(shortcutPath, native);
+     }
+ 
+     /// <summary>
+@@ -205,7 +202,12 @@ public static class ShortcutHelper
+                 }
+             }
+ 
+-            ShortcutInfo? metadata = ReadStoredMetadataUncached(normalizedPath);
++            ShortcutInfo? metadata = ReadStoredMetadataUncached(normalizedPath, out bool locked);
++            if (locked)
++            {
++                return metadata;
++            }
++
+             bool preserveEffectiveEvaluated = cached is not null &&
+                 cached.Length == length &&
+                 cached.LastWriteTimeUtcTicks == lastWriteTimeUtcTicks &&
+@@ -298,19 +300,28 @@ public static class ShortcutHelper
          }
      }
  
@@ -1926,7 +2530,7 @@ index d265c6c2d45a524484a89b95232da0410031d719..d2339074a63d7f540b03219bc8eb894d
              !string.IsNullOrWhiteSpace(candidateTarget))
          {
              string expanded = Environment.ExpandEnvironmentVariables(candidateTarget);
-@@ -329,14 +338,12 @@ public static class ShortcutHelper
+@@ -329,14 +340,12 @@ public static class ShortcutHelper
                  out string? longTargetPath) &&
              !string.IsNullOrWhiteSpace(longTargetPath))
          {
@@ -1943,7 +2547,7 @@ index d265c6c2d45a524484a89b95232da0410031d719..d2339074a63d7f540b03219bc8eb894d
                  string.IsNullOrWhiteSpace(candidateTarget) ||
                  longTargetPath.Length > candidateTarget.Length ||
                  File.Exists(StorageMigrationNativeMethods.Extended(longTargetPath)) ||
-@@ -346,9 +353,33 @@ public static class ShortcutHelper
+@@ -346,18 +355,50 @@ public static class ShortcutHelper
              }
          }
  
@@ -1976,8 +2580,28 @@ index d265c6c2d45a524484a89b95232da0410031d719..d2339074a63d7f540b03219bc8eb894d
 +
      private static ShortcutInfo? RecoverLongTargetMetadata(
          string shortcutPath,
-         ShortcutInfo? metadata,
-@@ -374,10 +405,10 @@ public static class ShortcutHelper
+-        ShortcutInfo? metadata,
+-        uint truncatedFields = 0)
++        ShortcutNativeCallResult native)
+     {
++        const uint argumentsField = 1u << 2;
++        if (IsFileLockFailure(native) ||
++            (!native.Success && (native.AttemptedFields & argumentsField) != 0 && native.ArgumentsHResult < 0))
++        {
++            // A target alone cannot reconstruct an unreadable command line.
++            return null;
++        }
++
++        ShortcutInfo? metadata = native.Metadata;
+         string? recoveredTarget = TryRecoverLongTargetPath(
+             shortcutPath,
+             metadata?.TargetPath,
+-            truncatedFields);
++            native.SourceTruncatedFields);
+         if (metadata is null)
+         {
+             if (string.IsNullOrWhiteSpace(recoveredTarget))
+@@ -374,14 +415,20 @@ public static class ShortcutHelper
                  0);
          }
  
@@ -1990,8 +2614,71 @@ index d265c6c2d45a524484a89b95232da0410031d719..d2339074a63d7f540b03219bc8eb894d
 +            : metadata with { TargetPath = target };
      }
  
-     private static ShortcutInfo? ReadStoredMetadataUncached(string shortcutPath)
-@@ -676,7 +707,8 @@ public static class ShortcutHelper
+-    private static ShortcutInfo? ReadStoredMetadataUncached(string shortcutPath)
++    // Win32 and Structured Storage report sharing and byte-range lock violations separately.
++    private static bool IsFileLockFailure(ShortcutNativeCallResult native) =>
++        !native.Success && unchecked((uint)native.OperationHResult) is
++            0x80070020u or 0x80070021u or 0x80030020u or 0x80030021u;
++
++    private static ShortcutInfo? ReadStoredMetadataUncached(string shortcutPath, out bool locked)
+     {
++        locked = false;
+         if (Path.GetExtension(shortcutPath).Equals(".url", StringComparison.OrdinalIgnoreCase))
+         {
+             return ResolveInternetShortcut(shortcutPath);
+@@ -393,15 +440,13 @@ public static class ShortcutHelper
+         }
+ 
+         ShortcutNativeCallResult native = ShortcutNativeBackend.ReadStoredRaw(shortcutPath);
++        locked = IsFileLockFailure(native);
+         if (!native.Success)
+         {
+             LogNativeFailure("stored read", shortcutPath, native);
+         }
+ 
+-        return RecoverLongTargetMetadata(
+-            shortcutPath,
+-            native.Metadata,
+-            native.SourceTruncatedFields);
++        return RecoverLongTargetMetadata(shortcutPath, native);
+     }
+ 
+     /// <summary>
+@@ -439,7 +484,12 @@ public static class ShortcutHelper
+                 return cached.EffectiveTargetPath;
+             }
+ 
+-            string? resolved = TryReadEffectiveTargetPathUncached(normalizedPath);
++            string? resolved = TryReadEffectiveTargetPathUncached(normalizedPath, out bool locked);
++            if (locked)
++            {
++                return resolved;
++            }
++
+             bool preserveMetadata = cached is not null &&
+                 cached.Length == length &&
+                 cached.LastWriteTimeUtcTicks == lastWriteTimeUtcTicks &&
+@@ -462,11 +512,18 @@ public static class ShortcutHelper
+         }
+     }
+ 
+-    private static string? TryReadEffectiveTargetPathUncached(string shortcutPath)
++    private static string? TryReadEffectiveTargetPathUncached(string shortcutPath, out bool locked)
+     {
++        locked = false;
+         try
+         {
+             ShortcutNativeCallResult native = ShortcutNativeBackend.ReadEffectiveDiagnostic(shortcutPath);
++            locked = IsFileLockFailure(native);
++            if (locked)
++            {
++                return null;
++            }
++
+             string? target = native.Success ? native.Metadata?.TargetPath : null;
+             return TryRecoverLongTargetPath(shortcutPath, target, native.SourceTruncatedFields);
+         }
+@@ -676,7 +733,8 @@ public static class ShortcutHelper
          string description)
      {
          string normalizedShortcutPath = Path.GetFullPath(shortcutPath);
@@ -7562,7 +8249,7 @@ index 5b72cbb7b04ade349648bd6dc884af327593cc86..d6968a20311c71d0b57fb14799df641b
              // the constructor primes it asynchronously, so bounded-poll for it.
              await UntilAsync(() => remote.GetRuntimeState() is not null);
 diff --git a/tests/DeskCue.Tests/ShortcutNativeDifferentialTests.cs b/tests/DeskCue.Tests/ShortcutNativeDifferentialTests.cs
-index bf830902bb45dcbf12813aea09d6d35d7a405452..819b18857a41a7786e8a5cc6f7f34c6388e00668 100644
+index bf830902bb45dcbf12813aea09d6d35d7a405452..0d3cc2f3a822f336362009179bf8722770552cbb 100644
 --- a/tests/DeskCue.Tests/ShortcutNativeDifferentialTests.cs
 +++ b/tests/DeskCue.Tests/ShortcutNativeDifferentialTests.cs
 @@ -57,7 +57,8 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
@@ -7613,7 +8300,7 @@ index bf830902bb45dcbf12813aea09d6d35d7a405452..819b18857a41a7786e8a5cc6f7f34c63
  
          string rustFileShortcut = Path.Combine(_tempRoot, "long-rust-file.lnk");
          ShortcutNativeWriteCallResult writeResult = Native.WriteShortcut(
-@@ -957,20 +965,153 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
+@@ -957,20 +965,358 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
          Assert.NotNull(rustStored.Metadata);
          Assert.NotNull(rustDiagnostic.Metadata);
          Assert.NotNull(rustResolved.Metadata);
@@ -7623,8 +8310,12 @@ index bf830902bb45dcbf12813aea09d6d35d7a405452..819b18857a41a7786e8a5cc6f7f34c63
 +        AssertSameTarget(expectedFileTarget, rustStored.Metadata!.TargetPath);
 +        AssertSameTarget(expectedFileTarget, rustDiagnostic.Metadata!.TargetPath);
 +        AssertSameTarget(expectedFileTarget, rustResolved.Metadata!.TargetPath);
++        Assert.Equal("--mode long-path", rustStored.Metadata.Arguments);
++        Assert.Equal("--mode long-path", rustDiagnostic.Metadata.Arguments);
++        Assert.Equal("--mode long-path", rustResolved.Metadata.Arguments);
          Assert.NotNull(unifiedStored);
          Assert.Equal(expectedFileTarget, unifiedStored!.TargetPath, ignoreCase: true);
++        Assert.Equal("--mode long-path", unifiedStored.Arguments);
          Assert.Equal(expectedFileTarget, unifiedEffective, ignoreCase: true);
          Assert.NotNull(unifiedResolved);
          Assert.Equal(expectedFileTarget, unifiedResolved!.TargetPath, ignoreCase: true);
@@ -7664,6 +8355,211 @@ index bf830902bb45dcbf12813aea09d6d35d7a405452..819b18857a41a7786e8a5cc6f7f34c63
 +    public void ShortcutTargets_PreserveNamespacesAndVerbatimNames(string path)
 +    {
 +        Assert.Equal(path, ShellLinkVtableInterop.NormalizeExtendedLocalTargetPath(path));
++    }
++
++    [Theory]
++    [InlineData("--mode long-path")]
++    [InlineData("")]
++    [InlineData("  p1234567\\p1234567 --label=\"值  a\" \"\" \"file. \"  ")]
++    public void LongWorkingDirectory_NewLinksKeepTheCallersArgumentsInWindowsShell(string arguments)
++    {
++        string workingDirectory = CreateWorkingDirectoryWithoutShortAlias();
++        string target = CreateTarget("application.exe");
++        string link = Path.Combine(_tempRoot, "new.lnk");
++        var info = new ShortcutInfo(target, "new application", arguments, workingDirectory, "", 0);
++        ShortcutNativeWriteCallResult written = Native.WriteShortcut(link, info);
++        Assert.True(written.Success, written.Detail);
++
++        ShortcutInfo shell = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
++        Assert.Equal(arguments, shell.Arguments);
++        Assert.Equal(string.Empty, shell.WorkingDirectory);
++        AssertArgumentReadModes(link, arguments);
++    }
++
++    [Theory]
++    [InlineData("--mode long-path")]
++    [InlineData("")]
++    [InlineData("  p1234567\\p1234567 --label=\"值  a\" \"\" \"file. \"  ")]
++    public void LongWorkingDirectory_ExistingLinksRecoverTheOriginalStringData(string arguments)
++    {
++        string workingDirectory = CreateWorkingDirectoryWithoutShortAlias();
++        string target = CreateTarget("application.exe");
++        string icon = CreateTarget("distinct.ico");
++        // This independent Windows writer reproduces links created by older versions.
++        string link = CreatePathShortcut(
++            "legacy.lnk", target, "legacy", arguments, workingDirectory, icon, -3);
++        byte[] original = File.ReadAllBytes(link);
++        AssertArgumentReadModes(link, arguments);
++        ShortcutInfo? stored = ShortcutHelper.ReadStoredMetadata(link);
++        Assert.NotNull(stored);
++        Assert.Equal(workingDirectory, stored.WorkingDirectory);
++        Assert.Equal(icon, stored.IconLocation);
++        Assert.Equal(-3, stored.IconIndex);
++        Assert.Equal(target, stored.TargetPath);
++        Assert.Equal(original, File.ReadAllBytes(link));
++    }
++
++    private string CreateWorkingDirectoryWithoutShortAlias()
++    {
++        // Every component already has an 8.3 name. Even its shortest spelling exceeds MAX_PATH.
++        string directory = _tempRoot;
++        for (int i = 0; i < 46; i++)
++        {
++            directory = Path.Combine(directory, "p1234567");
++        }
++
++        Directory.CreateDirectory(directory);
++        return directory;
++    }
++
++    [Fact]
++    public void LongWorkingDirectory_MovedLinkKeepsItsRelativeTarget()
++    {
++        string directory = CreateWorkingDirectoryWithoutShortAlias();
++        string target = CreateTarget(Path.Combine("before", "target.exe"));
++        string before = Path.GetDirectoryName(target)!;
++        string link = CreatePathShortcut(
++            Path.Combine("before", "relative.lnk"), target, arguments: "--saved", workingDirectory: directory);
++        string moved = Path.Combine(_tempRoot, "after");
++        Directory.Move(before, moved);
++        string movedLink = Path.Combine(moved, Path.GetFileName(link));
++        ShortcutNativeCallResult resolved = Native.ResolveNoUi(movedLink);
++        Assert.True(resolved.Success, resolved.Detail);
++        Assert.Equal("--saved", resolved.Metadata!.Arguments);
++        Assert.True(Win32Helper.TryGetFinalPath(Path.Combine(moved, "target.exe"), out string expected));
++        Assert.True(Win32Helper.TryGetFinalPath(resolved.Metadata.TargetPath, out string actual));
++        Assert.Equal(expected, actual);
++    }
++
++    [Fact]
++    public void LongWorkingDirectory_SharedEditorHandleKeepsTheSavedArguments()
++    {
++        string directory = CreateWorkingDirectoryWithoutShortAlias();
++        string link = CreatePathShortcut(
++            "shared.lnk", CreateTarget("shared.exe"), arguments: "--saved", workingDirectory: directory);
++        using var editor = new FileStream(link, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
++        AssertArgumentReadModes(link, "--saved");
++    }
+ 
+-        static string ExpandShortTargetIfCompressed(string path) =>
+-            StorageMigrationNativeMethods.TryExpandShortPathExceedingMaxPath(path, out string expanded)
+-                ? expanded
+-                : path;
++    [Fact]
++    public void LongWorkingDirectory_ActiveWriteLockReturnsNoInventedCommandLine()
++    {
++        string directory = CreateWorkingDirectoryWithoutShortAlias();
++        string link = CreatePathShortcut(
++            "locked.lnk", CreateTarget("locked.exe"), arguments: "--saved", workingDirectory: directory);
++        using (var editor = new FileStream(link, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
++        {
++            // Shell can still load the existing bytes. The conflicting range prevents
++            // a stable read of all StringData while an editor is extending this file.
++            long offset = editor.Length + 4096;
++            editor.Lock(offset, 1);
++            try
++            {
++                Assert.False(Native.ReadStoredRaw(link).Success);
++                Assert.False(Native.ResolveNoUi(link).Success);
++                Assert.Null(ShortcutHelper.ReadStoredMetadata(link));
++                Assert.Null(ShortcutHelper.Resolve(link));
++            }
++            finally
++            {
++                editor.Unlock(offset, 1);
++            }
++        }
++
++        AssertArgumentReadModes(link, "--saved");
++    }
++
++    [Fact]
++    public void LongWorkingDirectory_EffectiveTargetRetriesAfterTheLinkHeaderIsUnlocked()
++    {
++        string target = CreateTarget("retry.exe");
++        string link = CreatePathShortcut(
++            "retry.lnk", target, arguments: "--saved", workingDirectory: CreateWorkingDirectoryWithoutShortAlias());
++        using (var editor = new FileStream(link, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
++        {
++            editor.Lock(0, 76);
++            try
++            {
++                Assert.Null(ShortcutHelper.TryReadEffectiveTargetPath(link));
++                Assert.Null(ShortcutHelper.ReadStoredMetadata(link));
++                Assert.Null(ShortcutHelper.Resolve(link));
++            }
++            finally
++            {
++                editor.Unlock(0, 76);
++            }
++        }
++
++        Assert.Equal(target, ShortcutHelper.TryReadEffectiveTargetPath(link));
++        Assert.Equal("--saved", ShortcutHelper.ReadStoredMetadata(link)?.Arguments);
++        Assert.Equal("--saved", ShortcutHelper.Resolve(link)?.Arguments);
++    }
++
++    [Fact]
++    public void LongWorkingDirectory_ExistingVerbatimNameKeepsItsDistinctDirectory()
++    {
++        string ordinary = Path.Combine(CreateWorkingDirectoryWithoutShortAlias(), "folder");
++        string literal = StorageMigrationNativeMethods.Extended(ordinary) + ". ";
++        string marker = Path.Combine(literal, "identity.txt");
++        Directory.CreateDirectory(ordinary);
++        Directory.CreateDirectory(literal);
++        File.WriteAllText(Path.Combine(ordinary, "identity.txt"), "ordinary");
++        File.WriteAllText(marker, "literal");
++        try
++        {
++            string link = CreatePathShortcut(
++                "verbatim-work.lnk", CreateTarget("app.exe"), arguments: "\"name. \"", workingDirectory: literal);
++            AssertArgumentReadModes(link, "\"name. \"");
++            string recovered = Native.ReadStoredRaw(link).Metadata!.WorkingDirectory;
++            Assert.Equal(literal, recovered);
++            Assert.Equal("literal", File.ReadAllText(Path.Combine(recovered, "identity.txt")));
++        }
++        finally
++        {
++            File.Delete(marker);
++            Directory.Delete(literal);
++        }
++    }
++
++    [Theory]
++    [InlineData(259)]
++    [InlineData(260)]
++    [InlineData(261)]
++    public void LongWorkingDirectory_TheStringDataBoundaryKeepsTheExactDirectory(int length)
++    {
++        string directory = _tempRoot;
++        while (directory.Length + 12 < length)
++        {
++            directory = Path.Combine(directory, "p1234567");
++        }
++
++        directory = Path.Combine(directory, new string('z', length - directory.Length - 1));
++        Directory.CreateDirectory(directory);
++        string target = CreateTarget("application.exe");
++        string link = CreatePathShortcut(
++            "boundary.lnk", target, arguments: "--keep", workingDirectory: directory);
++
++        AssertArgumentReadModes(link, "--keep");
++        Assert.Equal(directory, Native.ReadStoredRaw(link).Metadata!.WorkingDirectory);
++    }
++
++    private void AssertArgumentReadModes(string link, string arguments)
++    {
++        ShortcutNativeCallResult stored = Native.ReadStoredRaw(link);
++        ShortcutNativeCallResult diagnostic = Native.ReadEffectiveDiagnostic(link);
++        ShortcutNativeCallResult resolved = Native.ResolveNoUi(link);
++        Assert.True(stored.Success, stored.Detail);
++        Assert.True(diagnostic.Success, diagnostic.Detail);
++        Assert.True(resolved.Success, resolved.Detail);
++        Assert.Equal(arguments, stored.Metadata!.Arguments);
++        Assert.Equal(arguments.Trim(), diagnostic.Metadata!.Arguments);
++        Assert.Equal(arguments, resolved.Metadata!.Arguments);
++        Assert.Equal(arguments, ShortcutHelper.ReadStoredMetadata(link)?.Arguments);
++        Assert.Equal(arguments, ShortcutHelper.Resolve(link)?.Arguments);
 +    }
 +
 +    [Fact]
@@ -7756,11 +8652,7 @@ index bf830902bb45dcbf12813aea09d6d35d7a405452..819b18857a41a7786e8a5cc6f7f34c63
 +                Assert.Equal(verbatim, recovered);
 +                Assert.Equal("verbatim", File.ReadAllText(recovered!));
 +            }
- 
--        static string ExpandShortTargetIfCompressed(string path) =>
--            StorageMigrationNativeMethods.TryExpandShortPathExceedingMaxPath(path, out string expanded)
--                ? expanded
--                : path;
++
 +            // If the target itself was truncated, the link supplies the ordinary file.
 +            string? fromLink = ShortcutHelper.TryRecoverLongTargetPath(link, verbatim, otherTruncatedFields | targetPathField);
 +            Assert.NotNull(fromLink);
