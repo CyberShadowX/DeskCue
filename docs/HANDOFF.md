@@ -1,6 +1,21 @@
 # DeskCue migration handoff
 
-## Current checkpoint (2026-10-31): startup elevation repair1.5.9.7
+## 2026-11-28 · DeskCue 1.6.2.7 source delivery
+
+GitHub Actions runs 73–82 stopped in candidate preparation. DeskBox 1.6 moved
+the four MSBuild version properties to `src/Directory.Build.props`. DeskCue now
+checks both supported layouts and verifies that a single file declares all four
+properties for the selected upstream release. The fork patch was reconciled
+against DeskBox v1.6.2, commit `e7d35931ea1071b825fd057aed0e5cae6486e6c0`.
+[Last failure before the repair](https://github.com/CyberShadowX/DeskCue/actions/runs/46122802991)
+
+The locked x64 restore and Release compilation passed with .NET SDK 10.0.404.
+The local tool bootstrap verified the Microsoft SDK archive, Rust 1.96.0 and
+Inno Setup 6.7.3. The template contract and localization checks covered 13
+languages. The fork uses its own application artwork and GitHub catalog endpoints.
+The retail contract checks the QuickJS engine, its license and its native ABI.
+
+## 2026-10-31 · DeskCue 1.5.9.7 startup elevation repair
 
 Approved with `方案确认，开始执行`. Product source
 `0cdb78b959928aae51abe989ecf776987cc76193`, branding revision7, DeskBox v1.5.9/

@@ -116,6 +116,8 @@ class BrandingTests(unittest.TestCase):
         filename = "catalog/deskbox-sample.json"
         payload = b'{"id":"deskbox.example","name":"DeskBox example"}\n'
         self.write(filename, payload)
+        notice = "Widgets in this catalog belong to DeskBox.\n".encode()
+        self.write("catalog/README.md", notice)
         self.write("docs/images/brand/readme-hero-example.png", b"upstream promotional artwork")
         self.write("src/DeskBox/Assets/widget/logic.js", b"const cli = 'DeskBox.exe';\n")
         self.write("scripts/check_widget.py", b"project = 'src/DeskBox'\n")
@@ -123,6 +125,7 @@ class BrandingTests(unittest.TestCase):
         self.commit()
         self.run_recipe()
         self.assertEqual((self.root / filename).read_bytes(), payload)
+        self.assertEqual((self.root / "catalog/README.md").read_bytes(), notice)
         self.assertFalse((self.root / "docs/images/brand/readme-hero-example.png").exists())
         self.assertIn("DeskCue.exe", self.read("src/DeskCue/Assets/widget/logic.js"))
         self.assertIn("src/DeskCue", self.read("scripts/check_widget.py"))
@@ -135,6 +138,42 @@ class BrandingTests(unittest.TestCase):
         self.assertIn("F90973DE-39B2-508A-8DEC-088C53758F37", self.read("installer/DeskCue.iss"))
         self.assertIn('"0F10D29D"', self.read("src/DeskCue/Services/DeskCueDataPathService.cs"))
         self.assertIn("00000000-0000-0000-C000-000000000046", self.read("src/DeskCue/Interop.cs"))
+
+    def test_template_hash_updates_only_the_changed_base_translation(self):
+        locales = "src/DeskBox/Assets/CustomWidgets/Templates/sample/locales/"
+        self.write(locales + "fr-FR.json", json.dumps({
+            "card": {"caption": "Ligne DeskBox\r\n中文"}, "unchanged": "Salut",
+            "_comment": "DeskBox translator notes",
+        }, ensure_ascii=False).encode())
+        self.write(locales + "zh-CN.json", '{"unchanged":"DeskBox"}'.encode())
+        # Same hash and property name outside hashes must survive. Keep the unrelated
+        # stale entry, original layout, encoding and upstream ownership metadata.
+        meta = codecs.BOM_UTF8 + (
+            b'{\r\n "baseLocale":"fr-FR", "extra":{"card.caption":"e05df23e","owner":"DeskBox"},'
+            b'\r\n "hashes" : {"unchanged":"1234abcd","card.caption" : "e05df23e"}\r\n}\r\n'
+        )
+        self.write(locales + "_meta.json", meta)
+        self.git("add", ".")
+        self.commit()
+        self.run_recipe()
+        branded = self.root / locales.replace("DeskBox", "DeskCue")
+        self.assertEqual(json.loads((branded / "fr-FR.json").read_bytes())["card"]["caption"], "Ligne DeskCue\r\n中文")
+        self.assertEqual(json.loads((branded / "zh-CN.json").read_bytes())["unchanged"], "DeskCue")
+        expected = meta.replace(b'"card.caption" : "e05df23e"', b'"card.caption" : "1d8bf429"')
+        self.assertEqual((branded / "_meta.json").read_bytes(), expected)
+
+    def test_changed_template_translation_requires_a_matching_upstream_hash_before_writes(self):
+        locales = "src/DeskBox/Assets/CustomWidgets/Templates/sample/locales/"
+        self.write(locales + "zh-CN.json", b'{"caption":"DeskBox"}')
+        for hashes in ({"caption": "1234abcd"}, {}):
+            with self.subTest(hashes=hashes):
+                self.write(locales + "_meta.json", json.dumps({"baseLocale": "zh-CN", "hashes": hashes}).encode())
+                self.git("add", ".")
+                self.commit()
+                before = self.snapshot()
+                result = self.run_recipe(expected=2)
+                self.assertIn("caption", result.stderr)
+                self.assertEqual(self.snapshot(), before)
 
     def test_own_product_links_never_invent_a_host_or_relabel_owner_services(self):
         self.run_recipe()

@@ -38,6 +38,7 @@ NAMES = (("DeskBox", "DeskCue"), ("Deskbox", "DeskCue"), ("deskBox", "deskCue"),
 MAIN_PROJECT = "src/DeskBox/DeskBox.csproj"
 SHARED_PROPS = "src/Directory.Build.props"
 VERSION_FIELDS = ("Version", "AssemblyVersion", "FileVersion", "InformationalVersion")
+TEMPLATE_LOCALE_META = re.compile(r"src/DeskBox/Assets/CustomWidgets/Templates/[^/]+/locales/_meta\.json")
 CRITICAL = {
     "DeskBox.sln": "src\\DeskBox\\DeskBox.csproj",
     MAIN_PROJECT: "<Project",
@@ -274,6 +275,81 @@ def transform_text(name: str, text: str, config: dict, version_source: str = MAI
     return text
 
 
+def locale_entries(data: bytes, name: str) -> dict[str, str]:
+    """Read dotted translation keys as CustomWidgetLocaleCatalog.FlattenLocaleObject does."""
+    entries = {}
+
+    def flatten(obj: dict, prefix: str, depth: int) -> None:
+        for key, value in obj.items():
+            if not key.strip() or key.startswith("_"):
+                continue
+            full_key = prefix + key
+            if isinstance(value, str):
+                entries[full_key] = value
+            elif isinstance(value, dict) and depth < 3:
+                flatten(value, full_key + ".", depth + 1)
+
+    obj = json.loads(data)
+    if not isinstance(obj, dict):
+        raise BrandingError(f"invalid template base locale: {name}")
+    flatten(obj, "", 0)
+    return entries
+
+
+def json_value_spans(text: str, start: int) -> dict[str, tuple[int, int]]:
+    """Locate direct members of a parsed JSON object without reformatting its source."""
+    read = json.JSONDecoder().raw_decode
+    member = re.compile(r"\s*[{,]\s*")
+    colon = re.compile(r"\s*:\s*")
+    spans = {}
+    while (separator := member.match(text, start)) and text[separator.end()] != "}":
+        key, key_end = read(text, separator.end())
+        value_start = colon.match(text, key_end).end()
+        _, start = read(text, value_start)
+        spans[key] = (value_start, start)
+    return spans
+
+
+def branded_template_metadata(name: str, originals: dict[str, bytes], outputs: dict[str, bytes]) -> bytes:
+    data = originals[name]
+    meta = json.loads(data)
+    if not isinstance(meta, dict):
+        raise BrandingError(f"invalid template locale metadata: {name}")
+    base = meta.get("baseLocale", "zh-CN")
+    if not isinstance(base, str) or not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", base):
+        raise BrandingError(f"invalid template base locale in {name}")
+    base_name = name.removesuffix("_meta.json") + base + ".json"
+    if base_name not in originals:
+        raise BrandingError(f"missing template base locale: {base_name}")
+    branded_base = outputs[rename(base_name)]
+    if originals[base_name] == branded_base:
+        return data
+    before = locale_entries(originals[base_name], base_name)
+    after = locale_entries(branded_base, base_name)
+    if before.keys() != after.keys():
+        raise BrandingError(f"branding changed translation keys in {base_name}")
+
+    def text_hash(value: str) -> str:
+        return hashlib.sha256(value.replace("\r\n", "\n").encode("utf-8")).hexdigest()[:8]
+
+    updates = {}
+    hashes = meta.get("hashes")
+    for key, value in before.items():
+        if value != after[key]:
+            if not isinstance(hashes, dict) or hashes.get(key) != text_hash(value):
+                raise BrandingError(f"upstream translation hash mismatch in {name}: {key}")
+            updates[key] = text_hash(after[key])
+    if not updates:
+        return data
+    text, encoding, bom = decode_text(name, data)
+    hashes_start, _ = json_value_spans(text, 0)["hashes"]
+    spans = json_value_spans(text, hashes_start)
+    for key, (start, end) in reversed(spans.items()):
+        if key in updates:
+            text = text[:start] + json.dumps(updates[key]) + text[end:]
+    return bom + text.encode(encoding)
+
+
 def brand(root: Path, config: dict, config_bytes: bytes) -> dict:
     if not root.is_absolute() or root == Path(root.anchor) or ".." in root.parts:
         raise BrandingError("root must be an absolute, controlled repository directory")
@@ -315,23 +391,29 @@ def brand(root: Path, config: dict, config_bytes: bytes) -> dict:
         raise BrandingError("fresh source required; tracked product files have local changes")
     outputs: dict[str, bytes] = {}
     destination_keys: set[str] = set()
+    template_metadata = []
     for name, data in originals.items():
         if name.startswith("docs/images/brand/readme-hero-"):
             continue
-        # Downloaded catalog data is signed over its original schema, IDs and bytes.
-        signed_catalog = name.startswith("catalog/") and not name.endswith(".md")
-        destination = name if signed_catalog else rename(name)
+        # Mirror the signed catalog and its upstream ownership notices byte for byte.
+        catalog_file = name.startswith("catalog/")
+        destination = name if catalog_file else rename(name)
         key = destination.casefold()
         if key in destination_keys:
             raise BrandingError(f"branding path collision: {destination}")
         destination_keys.add(key)
         if destination != name and (root / destination).exists():
             raise BrandingError(f"branding destination already exists: {destination}")
-        decoded = None if signed_catalog or protected(name) else decode_text(name, data)
+        if TEMPLATE_LOCALE_META.fullmatch(name):
+            template_metadata.append(name)
+            continue
+        decoded = None if catalog_file or protected(name) else decode_text(name, data)
         if decoded is not None:
             text, encoding, bom = decoded
             data = bom + transform_text(name, text, config, version_source).encode(encoding)
         outputs[destination] = data
+    for name in template_metadata:
+        outputs[rename(name)] = branded_template_metadata(name, originals, outputs)
     current_notes = f'docs/releases/v{config["productVersion"]}.md'
     upstream_notes = f'docs/releases/v{config["upstreamVersion"]}.md'
     if upstream_notes not in outputs or (root / current_notes).exists():
