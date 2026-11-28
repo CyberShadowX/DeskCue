@@ -1,40 +1,41 @@
 # DeskCue migration handoff
 
-## 2026-11-28 · DeskCue 1.6.2.7 source delivery
+## 2026-11-28–29 · DeskCue 1.6.2.7
 
-GitHub Actions runs 73–82 stopped in candidate preparation. DeskBox 1.6 moved
-the four MSBuild version properties to `src/Directory.Build.props`. DeskCue now
-checks both supported layouts and verifies that a single file declares all four
-properties for the selected upstream release. The fork patch was reconciled
-against DeskBox v1.6.2, commit `e7d35931ea1071b825fd057aed0e5cae6486e6c0`.
-[Last failure before the repair](https://github.com/CyberShadowX/DeskCue/actions/runs/46122802991)
+GitHub scheduled runs 73 through 82 failed during candidate preparation. DeskBox 1.6 moved the four MSBuild version fields from the main project into `src/Directory.Build.props`. The fork now accepts both layouts and checks that one unconditional declaration supplies each expected value. Duplicate, missing, split, conditional and mismatched declarations stop the build. The scheduled check still runs on the existing six-hour cron. [Last scheduled failure](https://github.com/CyberShadowX/DeskCue/actions/runs/46122802991)
 
-The locked x64 restore and Release compilation passed with .NET SDK 10.0.404.
-The local tool bootstrap verified the Microsoft SDK archive, Rust 1.96.0 and
-Inno Setup 6.7.3. The template contract and localization checks covered 13
-languages. The fork uses its own application artwork and GitHub catalog endpoints.
-The retail contract checks the QuickJS engine, its license and its native ABI.
-An isolated x64 pass ran all 7,825 application tests. A separate run exposed
-a test that read the live keyboard during a synthetic file drop. The copy test
-now supplies its intended operation explicitly. Retail builds check out source
-with LF so that the files shipped as licenses match the bytes in Git.
+The reviewed source is `4d1e7e117f92e7640b7d173f30ed005bcfc980e9`, tree `e67aa5739f99f90b4d60e8959294e13bf885324d`. Its parents are the reviewed fork changes at `afd1af6ed6a0f07c64ddfa029d4313d7cf761965` and DeskBox v1.6.2 at `e7d35931ea1071b825fd057aed0e5cae6486e6c0`. The 106-file fork patch has SHA-256 `99d23e1d250186832230737bea0779ab58f3cba91a3e8ad128a08154ae78de25`. Two source preparations with different Git line-ending settings produced the same commit and tree. All 106 patched files matched their Git object IDs. The upstream license files and signed catalog tree matched upstream byte for byte.
 
-A Windows x64 and ARM64 rehearsal reached both native builds. On x64 the
-storage tests reproduced a source edit with the same size, write time and USN.
-The cross-volume migration now records a content digest and checks every data
-stream. When the volume supports named streams, automatic removal requires a
-file-wide transaction. If the required protection is unavailable, DeskCue
-retains the file for the user. These checks also cover interrupted copies and
-directories that acquire a stream after the original scan.
+The release includes the fork's application identity, independent artwork, GitHub catalog destinations and the full offline QuickJS runtime with its license. Template checks cover 13 languages. Cross-volume cleanup verifies file identity and hashes the default and named data streams on both copies. Filesystems that support named streams must provide a file-wide transaction before the original can be removed. Cancellation or unavailable protection preserves the original and the pending cleanup record.
 
-Shortcut tests cover two real files distinguished by a trailing dot. The
-application preserves verbatim names, including when only a shortcut argument
-was truncated. ARM64 exposed tests that assumed a second local drive and a fixed
-UTC+8 offset. The tests now use the actual Windows system drive and the local
-calendar date. The five original date failures reproduced under Pacific time.
-All seven related tests passed under both local and Pacific time.
-The startup repair helper accepts the two verified empty lock-file layouts and
-performs a locked restore for the selected native architecture.
+On Windows Server 2022, the Shell returned only 259 characters of some shortcut targets. The native reader now obtains the saved target's full identity. Tests include a separate real file at the truncated path. Windows also misreads arguments when a saved working directory exceeds 260 UTF-16 units. New shortcuts use the equivalent 8.3 directory when available, then the Windows default if the directory has no representable spelling. DeskCue reads affected older Unicode shortcuts using one locked stream and preserves their bytes. Other applications can use the corrected format after the shortcut is recreated. The final targeted suite passed 297 C# tests and 96 Rust tests, including argument quoting, concurrent access and retry. [Windows Shell Link format](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-shllink/17b69472-0f34-4bcf-b290-eccdb8de224b)
+
+ARM64 exposed assumptions about drive letters and UTC+8 in test fixtures. The fixtures now use the Windows system directory and local calendar, with the date cases also checked in Pacific time. The retail build gives the Rust thumbnail proxy a short, per-architecture Cargo output path. Both native builds completed after shortening the failing 260-character linker path.
+
+Local x64 retail run `r-0db602a0e3bb4769` used .NET SDK 10.0.404 and Rust 1.96.0. All 7,883 application tests and 181 delivery tests passed with zero skips. The local Inno Setup 6.7.3 installer contains the complete 419-file runtime. It is 37,157,566 bytes with SHA-256 `06f036a71e70a622d26002f537c4092b04aaa65699c408ad111ad3c56378887c`. The local executable has SHA-256 `9ce73017c4fc630e2bc5928f0d5b9145941b5bc3b0ac67a1b9d0e35a651143ff`.
+
+### Public release
+
+The main workflow completed candidate preparation, both native builds and delivery. The separate source CI passed all 7,883 application tests. [Stable delivery run 89](https://github.com/CyberShadowX/DeskCue/actions/runs/46168050535) · [Source CI](https://github.com/CyberShadowX/DeskCue/actions/runs/46168044334)
+
+GitHub published release 461737767 on November 29 at 01:39:27 China Standard Time. Each architecture's receipt records 8,064 passing tests with zero failures or skips. All nine public files were downloaded anonymously and verified. The checks included the source bundle head, tag commit, both installers and sidecars, frozen archive entries, checksum inventory and the stable feed reached through the latest-release URL. The cloud builders used Inno Setup 6.7.1. [Public release and downloads](https://github.com/CyberShadowX/DeskCue/releases/tag/v1.6.2.7)
+
+| Cloud installer | Bytes | SHA-256 |
+| --- | ---: | --- |
+| x64 | 37,151,693 | `0199591b409211bf18c1766baff3473ce53b57036e9d1058bc386ecb4a560c4f` |
+| ARM64 | 36,207,970 | `12781522eede61814f180a112022ab8bd2fc834924733e9ac3218914e1688f35` |
+
+A second run on the published commit reported `already-published`. Candidate detection succeeded, both downstream jobs were skipped, and the workflow finished successfully. [Post-release check 90](https://github.com/CyberShadowX/DeskCue/actions/runs/46171747983)
+
+### Local installation and review
+
+The user closed 1.5.9.7 through its Exit command. A process observer recorded exit code zero and a fresh `clean-exit` ledger entry. The closed profile was backed up privately and every file was verified against its SHA-256 before installation. The local publish wrapper installed the verified x64 runtime and retained the previous 1.5.9.7 directory for rollback. The previous executable still has SHA-256 `12d1b1ff8e2e0c469fb840f88013e74bda749ec85d80b23b17f08f22f111a089`.
+
+All 419 installed runtime files matched the verified build by size and SHA-256. The installer, its checksum sidecar and the build receipt also matched. The existing scheduled startup task launched the installed 1.6.2.7 executable. Its startup completed all 50 steps with zero degraded or failed steps. The saved Todo files matched their pre-upgrade paths and bytes after restart.
+
+An isolated run of the same retail executable opened a synthetic version 3 Todo. Windows UI Automation found both the widget title and item text, and the persisted item and notes survived startup. All 49 startup steps completed with zero degraded or failed steps. The application's graceful-exit event closed the test instance with exit code zero and a fresh `clean-exit` ledger entry.
+
+Independent review passed the source, public release and local upgrade with zero Critical or Important findings. One Minor finding applies to some long-path test fixtures when an unusually deep custom temporary directory prevents sample creation. The local build and both hosted builders used supported paths. Physical ARM64 graphical interaction and Microsoft Store installation were outside this verification.
 
 ## 2026-10-31 · DeskCue 1.5.9.7 startup elevation repair
 
