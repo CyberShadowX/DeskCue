@@ -306,6 +306,20 @@ class CandidateTests(SourceCase):
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), plan["baseCommit"])
         self.assertFalse((self.output / "candidate.json").exists())
 
+    def test_patch_replay_produces_identical_git_objects_with_windows_and_unix_line_endings(self):
+        plan = self.next_upstream()
+        candidates = []
+        for setting in ("true", "false"):
+            with self.subTest(autocrlf=setting):
+                git(self.root, "config", "core.autocrlf", setting)
+                dest = self.home / ("source-" + setting)
+                output = self.home / ("output-" + setting)
+                metadata = delivery.prepare(self.root, plan, dest, output, upstream_url=str(self.upstream))
+                self.assertEqual(subprocess.check_output(["git", "-C", str(dest), "show", "HEAD:source.txt"]),
+                                 b"own replayed fix\n")
+                candidates.append((metadata["sourceTree"], metadata["sourceCommit"]))
+        self.assertEqual(candidates[0], candidates[1])
+
     def test_upstream_contacts_and_signing_cannot_replace_owned_policy(self):
         upstream_policies = {
             ".github/workflows/arm64-runtime.yml": "name: Upstream ARM64 runtime workflow\n",

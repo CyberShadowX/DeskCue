@@ -520,8 +520,8 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             for raw_path in incoming_workflows.split(b"\0"):
                 if raw_path and raw_path.decode("utf-8") not in owned_paths:
                     raise DeliveryError("New upstream workflow requires fork review: " + ascii(raw_path.decode("utf-8")))
-        git(root, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
-            "worktree", "add", "--detach", str(destination), source)
+        source_eol = ("-c", "core.autocrlf=false", "-c", "core.eol=lf")
+        git(root, *source_eol, "worktree", "add", "--detach", str(destination), source)
         created_worktree = True
         if plan["mode"] == "upstream":
             config.update({key: plan[key] for key in PROVENANCE_KEYS if key in plan and key != "sourceCommit"})
@@ -557,9 +557,9 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
                 patch = destination / "deskcue/patches" / name
                 if sha256(patch) != patch_hashes[name]:
                     raise DeliveryError("Required fork patch changed during candidate replay.")
-                git(destination, "apply", "--check", str(patch))
-                git(destination, "apply", str(patch))
-            git(destination, "-c", "core.autocrlf=false", "add", "--all")
+                git(destination, *source_eol, "apply", "--check", str(patch))
+                git(destination, *source_eol, "apply", str(patch))
+            git(destination, *source_eol, "add", "--all")
             tree = git_text(destination, "write-tree")
             seconds = max(int(git_text(root, "show", "-s", "--format=%ct", base)),
                           int(git_text(root, "show", "-s", "--format=%ct", source))) + 1
@@ -571,7 +571,7 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             message = f"Adopt {UPSTREAM_REPOSITORY} {plan['upstreamRef']} as DeskCue {plan['version']}\n"
             source = git_text(destination, "commit-tree", tree, "-p", base, "-p", source,
                               data=message.encode("utf-8"), env=environment)
-            git(destination, "checkout", "--detach", source)
+            git(destination, *source_eol, "checkout", "--detach", source)
         provenance = destination / "deskcue/provenance.json"
         provenance_value = read_json(provenance)
         validate_identity(provenance_value)
