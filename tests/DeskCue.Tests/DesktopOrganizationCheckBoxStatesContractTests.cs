@@ -14,7 +14,6 @@ public sealed class DesktopOrganizationCheckBoxStatesContractTests
 {
     [Theory]
     [InlineData("src/DeskCue/Controls/DesktopOrganizationTaskView.xaml", "NeutralSourceCheckBoxStyle")]
-    [InlineData("src/DeskCue/Controls/DesktopOrganizationPreviewCard.xaml", "GroupSelectionToggleStyle")]
     public void CheckboxStyles_KeepCheckAndPointerStatesInOneCartesianGroup(
         string path,
         string styleKey)

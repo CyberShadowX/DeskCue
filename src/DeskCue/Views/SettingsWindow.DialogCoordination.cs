@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using DeskCue.Helpers;
 using Microsoft.UI.Xaml.Controls;
 
 namespace DeskCue.Views;
@@ -38,6 +39,9 @@ public sealed partial class SettingsWindow
             {
                 return ContentDialogResult.None;
             }
+
+            dialog.RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot);
+            dialog.FlowDirection = SettingsRoot.FlowDirection;
 
             try
             {

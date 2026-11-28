@@ -1,4 +1,4 @@
-use std::slice;
+﻿use std::slice;
 
 use windows::{
     Win32::{
@@ -18,7 +18,8 @@ use windows::{
 };
 
 use crate::{
-    DESKCUE_NATIVE_S_FALSE, DESKCUE_NATIVE_S_OK, DESKCUE_NATIVE_STATUS_COM_INITIALIZATION_FAILED,
+    DESKCUE_NATIVE_E_INVALIDARG, DESKCUE_NATIVE_S_FALSE, DESKCUE_NATIVE_S_OK,
+    DESKCUE_NATIVE_STATUS_COM_INITIALIZATION_FAILED, DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT,
     DESKCUE_NATIVE_STATUS_OBJECT_CREATION_FAILED, DESKCUE_NATIVE_STATUS_OK,
     DESKCUE_NATIVE_STATUS_OPERATION_FAILED, DESKCUE_QUICK_ACCESS_OPERATION_PIN,
     DESKCUE_QUICK_ACCESS_OPERATION_QUERY_PIN_STATE, DESKCUE_QUICK_ACCESS_OPERATION_UNPIN,
@@ -120,7 +121,15 @@ pub(crate) unsafe fn execute(
                 )
             }
         }
-        _ => unreachable!("Quick Access operation was validated before dispatch"),
+        // Deep review R17 (G2 audit): the library is loaded in-process with
+        // panic = "abort" — a validate/dispatch drift here killed the whole
+        // host app instead of reporting an error. Defensive return instead.
+        _ => finish(
+            result,
+            DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT,
+            DESKCUE_NATIVE_E_INVALIDARG,
+            false,
+        ),
     }
 }
 

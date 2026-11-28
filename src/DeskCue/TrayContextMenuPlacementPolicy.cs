@@ -80,7 +80,7 @@ internal sealed class TrayContextMenuPresentationPolicy
         long attempt,
         TrayContextMenuPresentation presentation,
         Action recordSuccess,
-        Action closeSecondWindow,
+        Action closeFluentMenu,
         Action switchToNative,
         Action showNative)
     {
@@ -99,9 +99,8 @@ internal sealed class TrayContextMenuPresentationPolicy
         _completed = true;
         if (presentation == TrayContextMenuPresentation.Cloaked)
         {
-            // H.NotifyIcon chooses which host to close using the current mode.
-            // Closing after the switch would leave its SecondWindow alive.
-            closeSecondWindow();
+            // Park the active Fluent flyout before opening its Win32 replacement.
+            closeFluentMenu();
             // Close/DependencyProperty callbacks can synchronously begin app
             // shutdown or supersede this attempt. Recheck after each step;
             // the original probe's liveness no longer establishes permission.

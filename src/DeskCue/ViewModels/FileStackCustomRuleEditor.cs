@@ -5,7 +5,7 @@ using DeskCue.Services;
 namespace DeskCue.ViewModels;
 
 [WinRT.GeneratedBindableCustomProperty]
-public partial class FileStackCustomRuleEditor : ObservableObject
+public sealed partial class FileStackCustomRuleEditor : ObservableObject
 {
     public required string Id { get; init; }
 

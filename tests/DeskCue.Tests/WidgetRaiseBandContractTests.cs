@@ -29,7 +29,7 @@ public sealed class WidgetRaiseBandContractTests
         string hold = SliceMethod(
             layerService,
             "public static void HoldTemporaryTopMost",
-            "/// <summary>\r\n    /// Raises one dynamically layered widget to the top of the normal band".ReplaceLineEndings("\r\n"));
+            "private static void RaiseWindowToNormalBandFront(");
 
         Assert.Contains("RaiseWindowToNormalBandFront(windowHandle, showWindow)", hold, StringComparison.Ordinal);
         Assert.DoesNotContain("BringWindowTemporarilyToFront", hold, StringComparison.Ordinal);

@@ -1,9 +1,17 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [ValidateSet("x64", "ARM64")]
     [string]$Platform = "x64",
 
-    [string]$DotNetPath = ""
+    [string]$DotNetPath = "",
+
+    [string]$SignThumbprint = "",
+
+    [string[]]$TimestampUrls = @(
+        "http://time.certum.pl",
+        "http://timestamp.digicert.com",
+        "http://timestamp.sectigo.com"
+    )
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +27,10 @@ $publishDir = Join-Path $runRoot "publish"
 $symbolsDir = Join-Path $runRoot "symbols"
 $rustIntermediateDir = Join-Path $runRoot "rust-staging"
 $rustCargoTargetDir = Join-Path $runRoot "rust-target"
+$thumbnailProxyIntermediateDir = Join-Path $runRoot "proxy-staging"
+$thumbnailProxyCargoTargetDir = Join-Path $runRoot "proxy-target"
+$qjsIntermediateDir = Join-Path $runRoot "qjs-staging"
+$qjsObjDir = Join-Path $runRoot "qjs-obj"
 $logPath = Join-Path $runRoot "publish.log"
 $summaryPath = Join-Path $runRoot "summary.json"
 $project = Join-Path $repoRoot "src\DeskCue\DeskCue.csproj"
@@ -99,7 +111,7 @@ function Copy-WindowsAppRuntimeInsightsResource {
         throw "The restored $($runtimeLibrary.Name) framework MSIX is missing for '$NativePlatform'."
     }
 
-    # WindowsAppSDK 2.5.1 resolves Foundation 2.3.12, whose self-contained
+    # WindowsAppSDK 2.7.0 resolves Foundation 2.7.0, whose self-contained
     # component payload omits this signed resource DLL even though the matching
     # Runtime framework MSIX contains it. Extract the file from that exact,
     # restore-locked MSIX so app-local RuntimeInfo/AppNotification startup does
@@ -265,6 +277,7 @@ $commonProperties = @(
     "-p:PublishAot=true",
     "-p:DeskCueRustNative=true",
     "-p:DeskCueRustCrtLinkage=Static",
+    "-p:DeskCueQjsNative=true",
     "-p:JsonSerializerIsReflectionEnabledByDefault=false",
     "-p:IlcUseEnvironmentalTools=true",
     "-p:SelfContained=true",
@@ -300,6 +313,10 @@ try {
         "--no-restore",
         "-p:DeskCueRustNativeIntermediateDir=$rustIntermediateDir",
         "-p:DeskCueRustNativeCargoTargetDir=$rustCargoTargetDir",
+        "-p:DeskCueThumbnailProxyIntermediateDir=$thumbnailProxyIntermediateDir",
+        "-p:DeskCueThumbnailProxyCargoTargetDir=$thumbnailProxyCargoTargetDir",
+        "-p:DeskCueQjsIntermediateDir=$qjsIntermediateDir",
+        "-p:DeskCueQjsObjDir=$qjsObjDir",
         "-p:PublishSingleFile=false",
         "-v:minimal"
     ) + $commonProperties
@@ -340,6 +357,27 @@ if ($nativeStagingSha256 -cne $nativePublishSha256) {
     throw "AOT retail Rust module does not match this run's isolated staging output."
 }
 
+$qjsValidation = & (Join-Path $PSScriptRoot "build-qjs-native.ps1") `
+    -Platform $Platform `
+    -Configuration Release `
+    -CrtLinkage Static `
+    -OutputDirectory $publishDir `
+    -ValidateOnly
+$qjsStagingPath = Join-Path $qjsIntermediateDir "deskcue_qjs.dll"
+$qjsPublishPath = Join-Path $publishDir "deskcue_qjs.dll"
+foreach ($requiredPath in @(
+        $qjsStagingPath,
+        $qjsPublishPath)) {
+    if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
+        throw "AOT retail QuickJS payload is missing '$requiredPath'."
+    }
+}
+$qjsStagingSha256 = (Get-FileHash -LiteralPath $qjsStagingPath -Algorithm SHA256).Hash
+$qjsPublishSha256 = (Get-FileHash -LiteralPath $qjsPublishPath -Algorithm SHA256).Hash
+if ($qjsStagingSha256 -cne $qjsPublishSha256) {
+    throw "AOT retail QuickJS module does not match this run's isolated staging output."
+}
+
 $pdbFiles = @(Get-ChildItem -LiteralPath $publishDir -Filter "*.pdb" -File -Recurse)
 foreach ($pdb in $pdbFiles) {
     Assert-PathInsideRoot -Root $publishDir -Candidate $pdb.FullName
@@ -347,6 +385,60 @@ foreach ($pdb in $pdbFiles) {
     $destination = Join-Path $symbolsDir $relativePath
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Move-Item -LiteralPath $pdb.FullName -Destination $destination -Force
+}
+
+# Strip compile-time WinMD metadata, unused WindowsAppSDK AI/Search/Widgets/Workloads
+# payloads, and unsupported satellite .mui locale directories before generating the install manifest.
+# Note: Microsoft.UI.Xaml.Phone.dll MUST be retained because Microsoft.ui.xaml.dll dynamically
+# LoadLibrary's it at runtime when instantiating ComboBox/Picker/NavigationView templates in SettingsWindow.
+$pruneFilePatterns = @(
+    "*.winmd",
+    "Microsoft.Windows.Search.dll",
+    "Microsoft.Asg.SemanticIndex.AiFabric.Compatibility.dll",
+    "Microsoft.Windows.Widgets.dll",
+    "PerceptiveStreaming.dll",
+    "Microsoft.Windows.AI.*.dll",
+    "Microsoft.Windows.Workloads*.dll",
+    "Microsoft.Windows.Workloads.pri",
+    "WorkloadsSessionHost*",
+    "workloads*.json",
+    "NPUDetect.dll"
+)
+foreach ($pattern in $pruneFilePatterns) {
+    foreach ($candidate in @(Get-ChildItem -LiteralPath $publishDir -Filter $pattern -File -Recurse -ErrorAction SilentlyContinue)) {
+        Assert-PathInsideRoot -Root $publishDir -Candidate $candidate.FullName
+        Remove-Item -LiteralPath $candidate.FullName -Force
+    }
+}
+
+$retainedTopLevelDirectories = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($dirName in @(
+        "Assets",
+        "Strings",
+        "ThirdParty",
+        "Microsoft.UI.Xaml",
+        "ar-SA",
+        "bn-BD",
+        "bn-IN",
+        "de-DE",
+        "en-US",
+        "en-GB",
+        "es-ES",
+        "fr-FR",
+        "hi-IN",
+        "ja-JP",
+        "ko-KR",
+        "pt-BR",
+        "ru-RU",
+        "zh-CN",
+        "zh-TW")) {
+    [void]$retainedTopLevelDirectories.Add($dirName)
+}
+foreach ($topDir in @(Get-ChildItem -LiteralPath $publishDir -Directory -ErrorAction SilentlyContinue)) {
+    if (-not $retainedTopLevelDirectories.Contains($topDir.Name)) {
+        Assert-PathInsideRoot -Root $publishDir -Candidate $topDir.FullName
+        Remove-Item -LiteralPath $topDir.FullName -Recurse -Force
+    }
 }
 
 $installManifestName = "DeskCue.InstallManifest.txt"
@@ -376,13 +468,40 @@ $requiredFiles = @(
     "DeskCue.ThumbnailProxy.exe",
     "DeskCue.pri",
     "deskcue_native.dll",
-    "EverythingSdk.dll",
+    "deskcue_qjs.dll",
     "Microsoft.UI.Input.dll",
+    "Microsoft.UI.Xaml.Phone.dll",
     "Microsoft.ui.xaml.dll",
     "Microsoft.WindowsAppRuntime.dll",
     "Microsoft.WindowsAppRuntime.Insights.Resource.dll",
-    $installManifestName,
-    "ThirdParty/Everything/LICENSE.txt"
+    "Strings\ar-SA.json",
+    "Strings\bn-BD.json",
+    "Strings\de-DE.json",
+    "Strings\en-US.json",
+    "Strings\es-ES.json",
+    "Strings\fr-FR.json",
+    "Strings\hi-IN.json",
+    "Strings\ja-JP.json",
+    "Strings\ko-KR.json",
+    "Strings\pt-BR.json",
+    "Strings\ru-RU.json",
+    "Strings\zh-CN.json",
+    "Strings\zh-TW.json",
+    "Assets\CustomWidgets\Templates\agent-hud\manifest.json",
+    "Assets\CustomWidgets\Templates\ai-inbox\manifest.json",
+    "Assets\CustomWidgets\Templates\ai-pulse\manifest.json",
+    "Assets\CustomWidgets\Templates\countdown\manifest.json",
+    "Assets\CustomWidgets\Templates\dev-toolbox\manifest.json",
+    "Assets\CustomWidgets\Templates\focus-dial\manifest.json",
+    "Assets\CustomWidgets\Templates\hydration\manifest.json",
+    "Assets\CustomWidgets\Templates\news-rss\manifest.json",
+    "Assets\CustomWidgets\Templates\pomodoro\manifest.json",
+    "Assets\CustomWidgets\Templates\snippet-grid\manifest.json",
+    "Assets\CustomWidgets\Templates\sys-pulse\manifest.json",
+    "Assets\CustomWidgets\Templates\todo-agenda\manifest.json",
+    "Assets\CustomWidgets\Templates\weather-desk\manifest.json",
+    "Assets\CustomWidgets\Templates\world-clock\manifest.json",
+    $installManifestName
 )
 foreach ($requiredFile in $requiredFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $publishDir $requiredFile) -PathType Leaf)) {
@@ -395,7 +514,8 @@ foreach ($requiredSymbolFile in @(
         "DeskCue.pdb",
         "DeskCue.Updater.pdb",
         "DeskCue.ThumbnailProxy.pdb",
-        "deskcue_native.pdb")) {
+        "deskcue_native.pdb",
+        "deskcue_qjs.pdb")) {
     if (-not ($symbolFiles | Where-Object Name -eq $requiredSymbolFile)) {
         throw "AOT retail symbols are missing '$requiredSymbolFile'."
     }
@@ -411,13 +531,57 @@ $forbiddenNames = @(
     "DeskCue.dll",
     "DeskCue.deps.json",
     "DeskCue.runtimeconfig.json",
+    # The settings host is DeskCue.exe --settings; a separate settings image
+    # would statically duplicate the whole Native AOT app.
+    "DeskCue.Settings.exe",
+    "DeskCue.Settings.pri",
+    "DeskCue.Settings.dll",
+    "DeskCue.Settings.deps.json",
+    "DeskCue.Settings.runtimeconfig.json",
     "DeskCue.Updater.dll",
     "DeskCue.Updater.deps.json",
     "DeskCue.Updater.runtimeconfig.json"
 )
-$forbiddenFiles = @($publishedFiles | Where-Object { $_.Name -in $forbiddenNames -or $_.Extension -eq ".pdb" })
+$forbiddenNamePatterns = @(
+    '^EverythingSdk\.dll$',
+    '^H\.NotifyIcon(?:\.WinUI)?\.dll$',
+    '^deskcue_search_core(?:\.|$)',
+    # WinAppSDK AI / App Content Search / Widgets components and compile-time WinMD metadata
+    # are excluded from the retail Native AOT payload.
+    '\.winmd$',
+    '^Microsoft\.Windows\.(?:AI\.|Search\.|Widgets\.|Workloads\.)',
+    '^Microsoft\.Asg\.',
+    '^PerceptiveStreaming\.dll$',
+    '^NPUDetect\.dll$',
+    '^workloads(?:\.[a-z0-9]+)?\.json$'
+)
+$forbiddenNameRegex = $forbiddenNamePatterns -join '|'
+$forbiddenFiles = @(
+    $publishedFiles | Where-Object {
+        $_.Name -in $forbiddenNames -or
+        $_.Extension -eq ".pdb" -or
+        $_.Name -match $forbiddenNameRegex
+    }
+)
 if ($forbiddenFiles.Count -gt 0) {
     throw "AOT retail output contains forbidden managed/JIT/symbol files: $($forbiddenFiles.Name -join ', ')."
+}
+
+if (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) {
+    $signHelperPath = Join-Path $PSScriptRoot "Sign-DeskCueFiles.ps1"
+    $firstPartyPePaths = @(
+        "DeskCue.exe",
+        "DeskCue.Updater.exe",
+        "DeskCue.ThumbnailProxy.exe",
+        "deskcue_native.dll",
+        "deskcue_qjs.dll"
+    ) | ForEach-Object { Join-Path $publishDir $_ }
+    & $signHelperPath `
+        -Thumbprint $SignThumbprint `
+        -TimestampUrls $TimestampUrls `
+        -FilePaths $firstPartyPePaths | Out-Null
+    $nativePublishSha256 = (Get-FileHash -LiteralPath $nativePublishPath -Algorithm SHA256).Hash
+    $qjsPublishSha256 = (Get-FileHash -LiteralPath $qjsPublishPath -Algorithm SHA256).Hash
 }
 
 $peResults = @(
@@ -426,7 +590,7 @@ $peResults = @(
             "DeskCue.Updater.exe",
             "DeskCue.ThumbnailProxy.exe",
             "deskcue_native.dll",
-            "EverythingSdk.dll",
+            "deskcue_qjs.dll",
             "Microsoft.WindowsAppRuntime.Insights.Resource.dll")) {
         $path = Join-Path $publishDir $fileName
         $machine = Get-PeMachine -Path $path
@@ -539,6 +703,13 @@ $summary = [ordered]@{
         capabilities = $nativeValidation.Capabilities
         publishMatchesStaging = $true
         sha256 = $nativePublishSha256
+    }
+    qjsNative = [ordered]@{
+        abiVersion = $qjsValidation.AbiVersion
+        crtLinkage = $qjsValidation.CrtLinkage
+        requiredExports = @($qjsValidation.RequiredExports)
+        publishMatchesStaging = $true
+        sha256 = $qjsPublishSha256
     }
 }
 [System.IO.File]::WriteAllText(

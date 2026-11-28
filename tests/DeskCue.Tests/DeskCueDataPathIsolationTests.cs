@@ -51,21 +51,30 @@ public sealed class DeskCueDataPathIsolationTests
         Assert.Throws<InvalidOperationException>(() => DeskCueDataPathService.InitializeForTests(
             TestEnvironment.ApplicationRoot + "-replacement"));
         Assert.Same(before, DeskCueDataPathService.Current);
-        Assert.Throws<ArgumentException>(() => DeskCueDataPathService.InitializeForTests(
-            new DeskCueDataPathService().RootPath));
     }
 
-    [Fact]
-    public void ProductionRoot_PreservesLegacyInstanceNamesAndRecoveryLocation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProductionRoots_PreserveChannelPathsAndCannotBeUsedForTestStorage(bool store)
     {
-        var service = new DeskCueDataPathService();
+        string sandbox = Path.Combine(TestEnvironment.ApplicationRoot, "channel-paths", Guid.NewGuid().ToString("N"));
+        string localAppData = Path.Combine(sandbox, "LocalAppData");
+        string profile = Path.Combine(sandbox, "UserProfile");
+        var service = new DeskCueDataPathService(rootPath: null, isMicrosoftStore: store,
+            localAppDataPath: localAppData, userProfilePath: profile, deferStoreMigration: true);
 
+        Assert.Equal(store ? Path.Combine(profile, "DeskCue", ".appdata") : Path.Combine(localAppData, "DeskCue"),
+            service.RootPath);
         Assert.False(service.IsDevelopmentRoot);
         Assert.Equal("DeskCue_Activate_Event_0F10D29D", service.ActivationEventName);
         Assert.Equal("DeskCue_SingleInstance_Mutex_0F10D29D", service.SingleInstanceMutexName);
-        Assert.Equal(
-            Path.Combine(Path.GetDirectoryName(service.RootPath)!, "DeskCue-Recovery"),
+        Assert.Equal(store ? Path.Combine(profile, "DeskCue", ".appdata-recovery") : Path.Combine(localAppData, "DeskCue-Recovery"),
             service.RecoveryDirectory);
+        var before = DeskCueDataPathService.Current;
+        Assert.Throws<ArgumentException>(() => DeskCueDataPathService.SetTestPaths(service));
+        Assert.Same(before, DeskCueDataPathService.Current);
+        Assert.False(Directory.Exists(sandbox));
     }
 
     [Fact]
@@ -154,5 +163,23 @@ public sealed class DeskCueDataPathIsolationTests
                 "TestOrganizerServices.Create so the suppression ledger and " +
                 "recovery journal stay off the real data directory.");
         }
+    }
+
+    [Fact]
+    public void TestHost_IsolatesSharedDataRootOffProductionProfile()
+    {
+        DeskCueDataPathService current = DeskCueDataPathService.Current;
+        string directRoot = Path.GetFullPath(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskCue"));
+        string storeRoot = Path.GetFullPath(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "DeskCue", ".appdata"));
+        string fixtureDirectory = Path.GetFullPath(TestPaths.FromRepository(".artifacts/test-data"));
+        string actualRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.RootPath));
+
+        Assert.True(current.IsDevelopmentRoot);
+        Assert.StartsWith(fixtureDirectory + Path.DirectorySeparatorChar, actualRoot, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(TestEnvironment.ApplicationRoot, actualRoot, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(directRoot, actualRoot, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEqual(storeRoot, actualRoot, StringComparer.OrdinalIgnoreCase);
     }
 }

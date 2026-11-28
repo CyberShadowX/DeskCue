@@ -5,6 +5,39 @@ namespace DeskCue;
 
 public partial class App
 {
+    private bool _startupElevationRelaunchAttempted;
+
+    private bool SkipAutomaticElevationRepair =>
+        DeskCueDataPathService.Current.IsDevelopmentRoot ||
+        IsAutomatedProbeOrSmokeLaunch(_normalizedLaunchCommandLineArgs) ||
+        NativeNotificationActivationBootstrap.IsNotificationLaunch(_normalizedLaunchCommandLineArgs);
+
+    private bool TryRelaunchForStartupElevation()
+    {
+        bool alreadyAttempted = _startupElevationRelaunchAttempted ||
+            TryGetAwaitParentExitProcessId(_normalizedLaunchCommandLineArgs) is not null;
+        if (!StartupElevationPolicy.ShouldRelaunch(
+                _startupElevationAssessment, alreadyAttempted, SkipAutomaticElevationRepair))
+        {
+            return false;
+        }
+
+        _startupElevationRelaunchAttempted = true;
+        _ = DragDropPermissionService.ClearElevationCompatibilityFlags();
+        _ = DragDropPermissionService.ClearShortcutRunAsFlags();
+        string? packagedProtocolUri = DeskCueProtocolActivationService.TryExtractProtocolUri(
+            null, SingleInstanceAndActivationInterop.TryGetPackagedProtocolUri(Log));
+        string arguments = BuildUnelevatedRelaunchArguments(_normalizedLaunchCommandLineArgs,
+            Environment.ProcessId, _processStartupLaunchDetected, packagedProtocolUri);
+        bool started = DragDropPermissionService.TryRelaunchAsExplorerUser(arguments);
+        if (!started)
+        {
+            Log("[Elevation] Standard-user handoff failed; continuing current instance");
+        }
+
+        return started;
+    }
+
     private async Task RefreshStartupElevationAsync()
     {
         if (IsShuttingDown || UiDispatch.Phase != UiDispatch.PhaseKind.Ready)
@@ -55,20 +88,11 @@ public partial class App
                 // known token or starting another unbounded reassessment.
                 _startupElevationAssessment = DragDropPermissionService.AssessStartupElevation();
                 LogStartupElevationAssessment();
-                bool alreadyRelaunched = TryGetAwaitParentExitProcessId(Environment.GetCommandLineArgs()) is not null;
-                if (IsStartupMode && StartupElevationPolicy.ShouldRelaunch(
-                        _startupElevationAssessment, alreadyRelaunched,
-                        DeskCueDataPathService.Current.IsDevelopmentRoot))
+                if (IsStartupMode && TryRelaunchForStartupElevation())
                 {
-                    _ = DragDropPermissionService.ClearElevationCompatibilityFlags();
-                    string arguments = $"{AwaitParentExitArgument} {Environment.ProcessId} --startup";
-                    if (DragDropPermissionService.TryRelaunchAsExplorerUser(arguments))
-                    {
-                        Log("[Elevation] Verified unattended relaunch started; shutting down current instance");
-                        await ShutdownForRestartAsync();
-                        return;
-                    }
-                    Log("[Elevation] Verified unattended relaunch failed; continuing current instance");
+                    Log("[Elevation] Verified unattended relaunch started; shutting down current instance");
+                    await ShutdownForRestartAsync();
+                    return;
                 }
 
                 ShowElevationNoticeIfNeeded();

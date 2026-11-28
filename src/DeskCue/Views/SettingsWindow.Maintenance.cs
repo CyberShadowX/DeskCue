@@ -4,6 +4,7 @@ using DeskCue.Services;
 using DeskCue.ViewModels;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
 
 namespace DeskCue.Views;
@@ -27,35 +28,61 @@ public sealed partial class SettingsWindow
             return;
         }
 
-        string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
-        if (string.IsNullOrWhiteSpace(folderPath))
+        FolderPickResult pick = await FolderPickerService.PickFolderWithOutcomeAsync(
+            _hWnd,
+            "Settings.ExportDiagnostics");
+        string? folderPath = pick.Folder;
+        if (pick.Outcome == FolderPickOutcome.Failed)
         {
+            string desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (!string.IsNullOrWhiteSpace(desktopPath) && Directory.Exists(desktopPath))
+            {
+                App.Log($"[DiagnosticsBundle] Folder picker failed (hr=0x{pick.HResult:X8}); falling back to Desktop.");
+                folderPath = desktopPath;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(folderPath) || _isClosed || SettingsRoot.XamlRoot is null)
+        {
+            return;
+        }
+
+        if (Services.DragDrop.StoreVirtualizedPathPolicy.IsWriteBlockedDestination(folderPath))
+        {
+            await ShowInfoDialogAsync(
+                _localizationService.T("Settings.Diagnostics.FailedTitle"),
+                _localizationService.T("Widget.DropBlocked.StoreVirtualizedAppData"));
             return;
         }
 
         ExportDiagnosticsButton.IsEnabled = false;
         try
         {
-            DeskCueDiagnosticSnapshot snapshot = App.Current.CreateDiagnosticSnapshot();
-            string archivePath = await App.Current.DiagnosticsBundleService.ExportAsync(
-                folderPath,
-                snapshot,
-                DeskCueDataPathService.Current.LogFilePath);
-            await ShowInfoDialogAsync(
-                _localizationService.T("Settings.Diagnostics.SuccessTitle"),
-                _localizationService.Format("Settings.Diagnostics.SuccessBody", archivePath));
-            Win32Helper.ShowInExplorer(archivePath);
+            string archivePath = await _appActions.ExportDiagnosticBundleAsync(folderPath);
+            ShellLaunchService.FireAndForgetRevealInExplorer(archivePath);
+            if (!_isClosed && SettingsRoot.XamlRoot is not null)
+            {
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.Diagnostics.SuccessTitle"),
+                    _localizationService.Format("Settings.Diagnostics.SuccessBody", archivePath));
+            }
         }
         catch (Exception ex)
         {
             App.Log($"[DiagnosticsBundle] Export failed: {ex}");
-            await ShowInfoDialogAsync(
-                _localizationService.T("Settings.Diagnostics.FailedTitle"),
-                _localizationService.Format("Settings.Diagnostics.FailedBody", ex.Message));
+            if (!_isClosed && SettingsRoot.XamlRoot is not null)
+            {
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.Diagnostics.FailedTitle"),
+                    _localizationService.Format("Settings.Diagnostics.FailedBody", ex.Message));
+            }
         }
         finally
         {
-            ExportDiagnosticsButton.IsEnabled = true;
+            if (!_isClosed)
+            {
+                ExportDiagnosticsButton.IsEnabled = true;
+            }
         }
     }
 
@@ -72,6 +99,7 @@ public sealed partial class SettingsWindow
             var dialog = new ContentDialog
             {
                 XamlRoot = SettingsRoot.XamlRoot,
+                RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
                 Title = _localizationService.T("Settings.AutoStart.Title"),
                 PrimaryButtonText = _localizationService.T(
                     "Settings.AutoStart.OpenSystemSettings"),
@@ -98,6 +126,7 @@ public sealed partial class SettingsWindow
             var dialog = new ContentDialog
             {
                 XamlRoot = SettingsRoot.XamlRoot,
+                RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
                 Title = _localizationService.T("Settings.DragDropPermission.RelaunchTitle"),
                 PrimaryButtonText = _localizationService.T("Settings.DragDropPermission.RelaunchButton"),
                 CloseButtonText = _localizationService.T("Common.Cancel"),
@@ -111,14 +140,14 @@ public sealed partial class SettingsWindow
 
             if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             {
-                if (DragDropPermissionService.TryRelaunchAsExplorerUser(
-                        $"--await-parent-exit {Environment.ProcessId}"))
+                string relaunchArgs = $"--await-parent-exit {Environment.ProcessId}";
+                if (await Task.Run(() => _appActions.TryRelaunchAsExplorerUser(relaunchArgs)))
                 {
                     // Same trap as the elevation notice: a bare inline
                     // Application.Exit() is deferred through the XAML message
                     // loop and never consumed. The full shutdown path carries
                     // the deadline and Environment.Exit fallbacks.
-                    await App.Current.ShutdownForRestartAsync();
+                    await _appActions.ShutdownForRestartAsync();
                 }
                 else
                 {
@@ -142,7 +171,8 @@ public sealed partial class SettingsWindow
 
     private async void OpenUacSettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        await Task.Run(() => Win32Helper.OpenFile("UserAccountControlSettings.exe"));
+        IntPtr ownerHwnd = _hWnd;
+        await Task.Run(() => DragDropPermissionService.OpenUserAccountControlSettings(ownerHwnd));
     }
 
     private async void ExportDataBackupButton_Click(object sender, RoutedEventArgs e)
@@ -152,21 +182,104 @@ public sealed partial class SettingsWindow
             return;
         }
 
+        bool includeClipboard = false;
+        ContentDialogResult dialogResult = await ShowDialogWhenFreeAsync(() =>
+        {
+            Brush? cardBg = NeutralInteractionBrush.ResolveThemedResource("CardBackgroundFillColorDefaultBrush", SettingsRoot);
+            Brush? cardBorder = NeutralInteractionBrush.ResolveThemedResource("CardStrokeColorDefaultBrush", SettingsRoot);
+            Brush? secondaryFg = NeutralInteractionBrush.ResolveThemedResource("TextFillColorSecondaryBrush", SettingsRoot);
+
+            var includeClipboardCheckBox = new CheckBox
+            {
+                Content = _localizationService.T("Settings.DataBackup.ExportIncludeClipboard"),
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                IsChecked = includeClipboard
+            };
+            includeClipboardCheckBox.Checked += (_, _) => includeClipboard = true;
+            includeClipboardCheckBox.Unchecked += (_, _) => includeClipboard = false;
+
+            var optionCard = new Border
+            {
+                Padding = new Thickness(14, 12, 14, 12),
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(1),
+                Background = cardBg,
+                BorderBrush = cardBorder,
+                Child = new StackPanel
+                {
+                    Spacing = 4,
+                    Children =
+                    {
+                        includeClipboardCheckBox,
+                        new TextBlock
+                        {
+                            Text = _localizationService.T("Settings.DataBackup.ExportIncludeClipboardNote"),
+                            TextWrapping = TextWrapping.Wrap,
+                            Foreground = secondaryFg,
+                            FontSize = 12.5,
+                            LineHeight = 19,
+                            Margin = new Thickness(28, 0, 0, 0)
+                        }
+                    }
+                }
+            };
+
+            return new ContentDialog
+            {
+                XamlRoot = SettingsRoot.XamlRoot,
+                Title = _localizationService.T("Settings.DataBackup.ExportOptionsTitle"),
+                PrimaryButtonText = _localizationService.T("Settings.DataBackup.ExportChooseFolderButton"),
+                CloseButtonText = _localizationService.T("Common.Cancel"),
+                DefaultButton = ContentDialogButton.Primary,
+                Content = new StackPanel
+                {
+                    Spacing = 12,
+                    MinWidth = 360,
+                    MaxWidth = 440,
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            Text = _localizationService.T("Settings.DataBackup.ExportOptionsSubtitle"),
+                            TextWrapping = TextWrapping.Wrap,
+                            Foreground = secondaryFg,
+                            FontSize = 13,
+                            LineHeight = 19
+                        },
+                        optionCard
+                    }
+                }
+            };
+        });
+        if (dialogResult != ContentDialogResult.Primary ||
+            _isClosed ||
+            _backupCommands.IsStopping)
+        {
+            return;
+        }
         string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
         if (string.IsNullOrWhiteSpace(folderPath) || _isClosed || _backupCommands.IsStopping)
         {
             return;
         }
 
+        if (Services.DragDrop.StoreVirtualizedPathPolicy.IsWriteBlockedDestination(folderPath))
+        {
+            await ShowInfoDialogAsync(
+                _localizationService.T("Settings.DataBackup.FailedTitle"),
+                _localizationService.T("Widget.DropBlocked.StoreVirtualizedAppData"));
+            return;
+        }
+
         ExportDataBackupButton.IsEnabled = false;
         try
         {
-            string backupPath = await _backupCommands.ExportAsync(folderPath);
+            string backupPath = await _backupCommands.ExportAsync(folderPath, includeClipboard: includeClipboard);
             if (_isClosed || _backupCommands.IsStopping) return;
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.DataBackup.SuccessTitle"),
                 _localizationService.Format("Settings.DataBackup.SuccessBody", backupPath));
-            Win32Helper.ShowInExplorer(backupPath);
+            ShellLaunchService.FireAndForgetRevealInExplorer(backupPath);
         }
         catch (OperationCanceledException) when (_backupCommands.IsStopping) { }
         catch (Exception ex)
@@ -201,13 +314,16 @@ public sealed partial class SettingsWindow
         catch (Exception ex)
         {
             App.Log($"[DataBackup] Restore picker failed: {ex}");
-            await ShowInfoDialogAsync(
-                _localizationService.T("Settings.DataBackup.RestoreFailedTitle"),
-                _localizationService.Format("Settings.DataBackup.RestoreFailedBody", FormatBackupError(ex)));
+            if (!_isClosed && SettingsRoot.XamlRoot is not null)
+            {
+                await ShowInfoDialogAsync(
+                    _localizationService.T("Settings.DataBackup.RestoreFailedTitle"),
+                    _localizationService.Format("Settings.DataBackup.RestoreFailedBody", FormatBackupError(ex)));
+            }
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(backupPath))
+        if (string.IsNullOrWhiteSpace(backupPath) || _isClosed || SettingsRoot.XamlRoot is null)
         {
             return;
         }
@@ -227,7 +343,7 @@ public sealed partial class SettingsWindow
         bool restartScheduled = false;
         try
         {
-            DeskCueRestorePreparation preparation = await App.Current.DataBackupService.PrepareRestoreAsync(
+            DeskCueRestorePreparation preparation = await _restoreActions.PrepareRestoreAsync(
                 archivePath);
             string integrityWarning = preparation.HasIntegrityManifest
                 ? string.Empty
@@ -240,6 +356,7 @@ public sealed partial class SettingsWindow
             var dialog = new ContentDialog
             {
                 XamlRoot = SettingsRoot.XamlRoot,
+                RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
                 Title = _localizationService.T("Settings.DataBackup.RestoreConfirmTitle"),
                 PrimaryButtonText = _localizationService.T("Settings.DataBackup.RestoreConfirmButton"),
                 CloseButtonText = _localizationService.T("Common.Cancel"),
@@ -259,7 +376,7 @@ public sealed partial class SettingsWindow
 
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
             {
-                await App.Current.DataBackupService.CancelPendingRestoreAsync();
+                await _restoreActions.CancelPendingRestoreAsync();
                 return;
             }
 
@@ -267,19 +384,19 @@ public sealed partial class SettingsWindow
             // persist the confirmation now so a crash, hidden window, or
             // exit between here and the relaunch discards the restore at
             // the next launch instead of applying it unconfirmed.
-            if (!await App.Current.DataBackupService.ConfirmPendingFullRestoreAsync())
+            if (!await _restoreActions.ConfirmPendingFullRestoreAsync())
             {
-                await App.Current.DataBackupService.CancelPendingRestoreAsync();
+                await _restoreActions.CancelPendingRestoreAsync();
                 await ShowInfoDialogAsync(
                     _localizationService.T("Settings.DataBackup.RestoreFailedTitle"),
                     _localizationService.Format("Settings.DataBackup.RestoreFailedBody", string.Empty));
                 return;
             }
 
-            AppRelaunchScheduleResult relaunch = AppRelaunchService.ScheduleAfterCurrentProcessExit();
+            AppRelaunchScheduleResult relaunch = _appActions.ScheduleRestartAfterCurrentProcessExit();
             if (!relaunch.Started)
             {
-                await App.Current.DataBackupService.CancelPendingRestoreAsync();
+                await _restoreActions.CancelPendingRestoreAsync();
                 await ShowInfoDialogAsync(
                     _localizationService.T("Settings.DataBackup.RestartFailedTitle"),
                     _localizationService.Format(
@@ -289,14 +406,14 @@ public sealed partial class SettingsWindow
             }
 
             restartScheduled = true;
-            await App.Current.ShutdownForRestartAsync();
+            await _appActions.ShutdownForRestartAsync();
         }
         catch (Exception ex)
         {
             App.Log($"[DataBackup] Restore preparation failed: {ex}");
             if (!restartScheduled)
             {
-                await App.Current.DataBackupService.CancelPendingRestoreAsync();
+                await _restoreActions.CancelPendingRestoreAsync();
             }
             await ShowInfoDialogAsync(
                 _localizationService.T("Settings.DataBackup.RestoreFailedTitle"),
@@ -333,7 +450,7 @@ public sealed partial class SettingsWindow
             }
 
             await RefreshBackupSnapshotInventoryAsync();
-            Win32Helper.ShowInExplorer(snapshotPath);
+            ShellLaunchService.FireAndForgetRevealInExplorer(snapshotPath);
         }
         catch (OperationCanceledException) when (_backupCommands.IsStopping) { }
         catch (Exception ex)
@@ -362,7 +479,7 @@ public sealed partial class SettingsWindow
         }
 
         string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
-        if (string.IsNullOrWhiteSpace(folderPath))
+        if (string.IsNullOrWhiteSpace(folderPath) || _isClosed || SettingsRoot.XamlRoot is null)
         {
             return;
         }
@@ -394,7 +511,7 @@ public sealed partial class SettingsWindow
         // default "automatic" snapshot folder.
         string directory = _backupSettingsViewModel.State.LocalOpenDirectory;
         Directory.CreateDirectory(directory);
-        Win32Helper.ShowInExplorer(directory);
+        ShellLaunchService.FireAndForgetRevealInExplorer(directory);
     }
 
     private async void RefreshBackupSnapshotsButton_Click(object sender, RoutedEventArgs e)
@@ -414,7 +531,7 @@ public sealed partial class SettingsWindow
         try
         {
             IReadOnlyList<DeskCueBackupSnapshotInfo> snapshots =
-                await App.Current.DataBackupService.GetSnapshotInventoryAsync();
+                await _restoreActions.GetSnapshotInventoryAsync();
             var rows = snapshots.Select(snapshot =>
             {
                 string kind = snapshot.Kind == "pre-restore"
@@ -483,14 +600,14 @@ public sealed partial class SettingsWindow
             }
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        if (await ShowDialogWhenFreeAsync(() => dialog) != ContentDialogResult.Primary)
         {
             return;
         }
 
         try
         {
-            await App.Current.DataBackupService.DeleteSnapshotAsync(item.Path);
+            await _restoreActions.DeleteSnapshotAsync(item.Path);
             await RefreshBackupSnapshotInventoryAsync();
         }
         catch (Exception ex)
@@ -508,7 +625,7 @@ public sealed partial class SettingsWindow
         AttachmentHealthSummaryText.Text = _localizationService.T("Settings.AttachmentHealth.Checking");
         try
         {
-            DeskCueAttachmentHealthReport report = await App.Current.AttachmentHealthService.ScanAsync();
+            DeskCueAttachmentHealthReport report = await _restoreActions.ScanAttachmentHealthAsync();
             string key = report.UnreadableStoreCount > 0
                 ? "Settings.AttachmentHealth.Partial"
                 : report.IsHealthy
@@ -556,12 +673,19 @@ public sealed partial class SettingsWindow
             }
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        if (await ShowDialogWhenFreeAsync(() => dialog) != ContentDialogResult.Primary)
         {
             return;
         }
 
-        await ViewModel.RestoreDefaultPreferencesAsync();
+        try
+        {
+            await ViewModel.RestoreDefaultPreferencesAsync();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[SettingsWindow] RestoreDefaultPreferences failed: {ex.Message}");
+        }
     }
 
 }

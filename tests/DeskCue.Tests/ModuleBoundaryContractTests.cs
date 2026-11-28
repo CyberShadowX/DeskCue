@@ -1,4 +1,4 @@
-﻿using System.Text.RegularExpressions;
+using System.Text.RegularExpressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using DeskCue.Models;
@@ -147,7 +147,6 @@ public sealed class ModuleBoundaryContractTests
         ["src/DeskCue/Services/DesktopDoubleClickActivationService.cs"] = 2,
         ["src/DeskCue/Services/FileMetaService.cs"] = 1,
         ["src/DeskCue/Services/GlobalHotkeyService.cs"] = 2,
-        ["src/DeskCue/Services/QuickCaptureClipboardService.cs"] = 3,
         ["src/DeskCue/Services/PerformanceLogger.cs"] = 1,
         ["src/DeskCue/Services/Localized.cs"] = 1,
         ["src/DeskCue/Services/ResizeGuideOverlayService.cs"] = 4,
@@ -279,7 +278,6 @@ public sealed class ModuleBoundaryContractTests
     {
         foreach (string path in new[]
         {
-            "src/DeskCue/Features/QuickCapture/QuickCaptureClipboardRuntime.cs",
             "src/DeskCue/Services/QuickCaptureSettingsCoordinator.cs",
             "src/DeskCue/ViewModels/SettingsViewModel.QuickCaptureSettings.cs",
             // Batch 46: the enablement/recording switch chain (the old
@@ -317,19 +315,22 @@ public sealed class ModuleBoundaryContractTests
     }
 
     [Fact]
-    public void SearchMasterSwitch_UsesTheCoordinatorInsteadOfWidgetManagerGlobalAccess()
+    public void SearchRuntime_IsDecoupledFromFeatureWidgetsAndWidgetManager()
     {
         string manager = ProductionSource().Single(item =>
             item.Path == "src/DeskCue/Services/WidgetManager.FeatureWidgets.cs").Source;
-        string settings = ProductionSource().Single(item =>
-            item.Path == "src/DeskCue/ViewModels/SettingsViewModel.FeatureOptions.cs").Source;
+        string coordinator = ProductionSource().Single(item =>
+            item.Path == "src/DeskCue/Services/SearchSettingsCoordinator.cs").Source;
+        string app = ProductionSource().Single(item =>
+            item.Path == "src/DeskCue/App.xaml.cs").Source;
+
+        Assert.DoesNotContain("SearchHotkeyEnabled", manager, StringComparison.Ordinal);
+        Assert.DoesNotContain("ISearchFeatureSettings", manager, StringComparison.Ordinal);
         Assert.DoesNotContain("App.Current.SetSearchFeatureEnabled", manager, StringComparison.Ordinal);
-        Assert.Contains("await _searchFeatureSettings.SetEnabledAsync(enabled, reveal)",
-            manager, StringComparison.Ordinal);
-        Assert.Contains("_searchFeatureSettings.CommitEnabledStateAsync(enabled)",
-            manager, StringComparison.Ordinal);
-        Assert.Contains("TrackSearchFeatureAction(_searchFeatureSettings.SetEnabledAsync(enabled, reveal: enabled))",
-            settings, StringComparison.Ordinal);
+        Assert.DoesNotContain("ISearchFeatureSettings", coordinator, StringComparison.Ordinal);
+        Assert.DoesNotContain("WidgetManager", coordinator, StringComparison.Ordinal);
+        Assert.DoesNotContain("applySearchEnabled", app, StringComparison.Ordinal);
+        Assert.Contains("RunOptionalStartupStep(\"search-shell\"", app, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -458,29 +459,20 @@ public sealed class ModuleBoundaryContractTests
     private static readonly IReadOnlyDictionary<string, int> DestructiveFileOpExpectedViolations =
         new Dictionary<string, int>(StringComparer.Ordinal)
     {
-        ["src/DeskCue/App.AotHotkeySmoke.cs"] = 1,
-        ["src/DeskCue/App.AotLocalFilePersistenceSmoke.cs"] = 3,
-        ["src/DeskCue/App.AotManagedUiSmoke.cs"] = 1,
-        ["src/DeskCue/App.AotMusicVolumeMutationSmoke.cs"] = 3,
-        ["src/DeskCue/App.AotMusicVolumeReadSmoke.cs"] = 2,
-        ["src/DeskCue/App.AotMusicVolumeSessionMutationSmoke.cs"] = 3,
-        // +1: the 5B-4C1C2A managed-card probe deletes the destination file
-        // it just created inside the owned native-drop fixture widget root.
-        ["src/DeskCue/App.AotNativeDropSmoke.cs"] = 5,
-        ["src/DeskCue/App.AotQuickAccessMutationSmoke.cs"] = 2,
-        ["src/DeskCue/App.AotShellMoveSmoke.cs"] = 2,
-        ["src/DeskCue/App.AotShellSmoke.cs"] = 2,
-        ["src/DeskCue/App.AotShortcutSmoke.cs"] = 5,
-        ["src/DeskCue/App.AotTodoNotificationActivationSmoke.cs"] = 1,
-        ["src/DeskCue/App.AotTodoNotificationForwardingSmoke.cs"] = 1,
-        ["src/DeskCue/App.AotTodoNotificationLifecycleSmoke.cs"] = 1,
-        ["src/DeskCue/App.AotTodoRecurrenceReminderSmoke.cs"] = 1,
-        ["src/DeskCue/App.xaml.cs"] = 3,
+        // Settings app facade: 1 = deleting the feedback diagnostics archive
+        // after upload (moved verbatim from the feedback window partial).
+        ["src/DeskCue/Services/InProcessSettingsAppActions.cs"] = 1,
+        // +1: the secondary-instance update-result forwarder deletes its
+        // pending marker file under the app data root after the primary
+        // consumes it (TakePendingUpdateInstallResult).
+        ["src/DeskCue/App.xaml.cs"] = 4,
         ["src/DeskCue/Helpers/NativeDropTarget.cs"] = 5,
-        ["src/DeskCue/Services/AotShellMoveFixture.cs"] = 1,
         // +1: retiring a downloaded installer reclaims its version-scoped
         // directory under the updates root (TryDeleteRetiredInstallerDirectory).
-        ["src/DeskCue/Services/AppUpdateService.cs"] = 6,
+        // +2: the startup sweep (PruneStaleInstallerDirectories) deletes
+        // stale version directories and stale installer logs under the same
+        // updates root.
+        ["src/DeskCue/Services/AppUpdateService.cs"] = 8,
         ["src/DeskCue/Services/AttachmentStorageService.cs"] = 1,
         // Cloud backup orchestrator cleans up its own %TEMP% upload staging
         // directory — it never touches the data root (that stays inside
@@ -496,7 +488,6 @@ public sealed class ModuleBoundaryContractTests
         ["src/DeskCue/Services/DesktopOrganizationCoordinator.cs"] = 1,
         ["src/DeskCue/Services/DesktopOrganizationRecoveryStore.cs"] = 2,
         ["src/DeskCue/Services/DesktopOrganizationTransaction.cs"] = 1,
-        ["src/DeskCue/Services/DirectStartupTaskBackend.cs"] = 2,
         // 2 = the anonymous client-id persist plus the #449 success-only
         // cooldown persist; both are app-state tmp+move atomic writes, not
         // user-file mutations.
@@ -509,7 +500,7 @@ public sealed class ModuleBoundaryContractTests
         ["src/DeskCue/Services/LegacySearchIndexCleanupService.cs"] = 1,
         ["src/DeskCue/Services/ManagedStorageDesktopShortcutService.cs"] = 1,
         ["src/DeskCue/Services/NativeNotificationActivationEnvelopeStore.cs"] = 6,
-        ["src/DeskCue/Services/QuickCaptureService.cs"] = 8,
+        ["src/DeskCue/Services/QuickCaptureService.cs"] = 6,
         ["src/DeskCue/Services/ReleaseNotesService.cs"] = 1,
         // +2: RevertLastCommit restores its own .bak (File.Copy) or deletes
         // a primary the same commit created — composite-save rollback inside
@@ -537,7 +528,7 @@ public sealed class ModuleBoundaryContractTests
         // Relocation, not a new violation — total unchanged, whitelist guard
         // included in the moved code.
         ["src/DeskCue/Helpers/NativeDropMaterializationWorker.cs"] = 1,
-        ["src/DeskCue/Views/SearchPopupWindow.xaml.cs"] = 2,
+        ["src/DeskCue/Views/SearchPopupWindow.ResultsAndPreview.cs"] = 2,
         ["src/DeskCue/Views/SettingsWindow.Feedback.cs"] = 1,
     };
 

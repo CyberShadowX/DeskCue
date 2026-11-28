@@ -1,3 +1,4 @@
+using DeskCue.Controls;
 using DeskCue.Services;
 using DeskCue.ViewModels;
 using Microsoft.UI.Xaml;
@@ -16,33 +17,85 @@ public sealed partial class TodoWidgetContent
     private readonly MarkdownDocumentService _markdownDocumentService = new();
     private readonly SemaphoreSlim _notesSaveGate = new(1, 1);
     private string? _notesEditingItemId;
+    private string? _inFlightNotesSaveItemId;
+    private string? _inFlightNotesSaveSource;
     private string _notesOriginalText = string.Empty;
     private bool _notesExitRequested;
+    private DoubleTappedEventHandler? _detailNotesReaderDoubleTappedHandler;
+    private TappedEventHandler? _detailNotesReaderTappedHandler;
+    private PointerEventHandler? _detailNotesReaderPressedHandler;
+    private PointerEventHandler? _detailNotesReaderMovedHandler;
     private Windows.Foundation.Point? _notesPointerStart;
     private bool _notesPointerDragged;
 
     private void InitializeDetailNotesAndSteps()
     {
-        _notesAutosaveTimer.Tick += NotesAutosaveTimer_Tick;
+        if (DetailPage is null)
+        {
+            return;
+        }
+
         DetailNotesView.AttachmentResolver = ResolveSelectedTodoAttachment;
         DetailNotesView.AttachmentOpenRequested += DetailNotesView_AttachmentOpenRequested;
+        _detailNotesReaderDoubleTappedHandler = DetailNotesReaderHost_DoubleTapped;
+        _detailNotesReaderTappedHandler = DetailNotesReaderHost_Tapped;
+        _detailNotesReaderPressedHandler = DetailNotesReaderHost_PointerPressed;
+        _detailNotesReaderMovedHandler = DetailNotesReaderHost_PointerMoved;
         DetailNotesReaderHost.AddHandler(
             UIElement.TappedEvent,
-            new TappedEventHandler(DetailNotesReaderHost_Tapped),
+            _detailNotesReaderTappedHandler,
             handledEventsToo: true);
         DetailNotesReaderHost.AddHandler(
             UIElement.PointerPressedEvent,
-            new PointerEventHandler(DetailNotesReaderHost_PointerPressed),
+            _detailNotesReaderPressedHandler,
             handledEventsToo: true);
         DetailNotesReaderHost.AddHandler(
             UIElement.PointerMovedEvent,
-            new PointerEventHandler(DetailNotesReaderHost_PointerMoved),
+            _detailNotesReaderMovedHandler,
             handledEventsToo: true);
         DetailNotesReaderHost.AddHandler(
             UIElement.DoubleTappedEvent,
-            new DoubleTappedEventHandler(DetailNotesReaderHost_DoubleTapped),
+            _detailNotesReaderDoubleTappedHandler,
             handledEventsToo: true);
         ApplyNotesEditingVisualState(isEditing: false);
+    }
+
+    private void ReleaseDetailNotesAndStepsVisualHandlers()
+    {
+        if (DetailPage is null)
+        {
+            return;
+        }
+
+        if (_detailNotesReaderTappedHandler is not null)
+        {
+            DetailNotesReaderHost.RemoveHandler(UIElement.TappedEvent, _detailNotesReaderTappedHandler);
+            _detailNotesReaderTappedHandler = null;
+        }
+        if (_detailNotesReaderPressedHandler is not null)
+        {
+            DetailNotesReaderHost.RemoveHandler(UIElement.PointerPressedEvent, _detailNotesReaderPressedHandler);
+            _detailNotesReaderPressedHandler = null;
+        }
+        if (_detailNotesReaderMovedHandler is not null)
+        {
+            DetailNotesReaderHost.RemoveHandler(UIElement.PointerMovedEvent, _detailNotesReaderMovedHandler);
+            _detailNotesReaderMovedHandler = null;
+        }
+        if (_detailNotesReaderDoubleTappedHandler is not null)
+        {
+            DetailNotesReaderHost.RemoveHandler(
+                UIElement.DoubleTappedEvent,
+                _detailNotesReaderDoubleTappedHandler);
+            _detailNotesReaderDoubleTappedHandler = null;
+        }
+
+        DetailNotesView.AttachmentOpenRequested -= DetailNotesView_AttachmentOpenRequested;
+        DetailNotesView.AttachmentResolver = null;
+        DetailNotesView.ReleaseVisualHandlers();
+        DetailNotesEditor?.ReleaseVisualHandlers();
+        DetailAttachmentStrip.ReleaseVisualHandlers();
+        DetailStepsItemsControl.ItemsSource = null;
     }
 
     private async Task<TodoItemViewModel?> EnsureDetailItemPersistedAsync()
@@ -68,6 +121,11 @@ public sealed partial class TodoWidgetContent
 
     private async void DetailNewStepTextBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (DeskCue.Helpers.ImeCompositionGuard.IsImeCompositionKeyEvent(e))
+        {
+            return;
+        }
+
         if (e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
@@ -150,7 +208,9 @@ public sealed partial class TodoWidgetContent
 
     private void DetailStepTextBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key is not (VirtualKey.Enter or VirtualKey.Escape) || sender is not TextBox textBox)
+        if (DeskCue.Helpers.ImeCompositionGuard.IsImeCompositionKeyEvent(e) ||
+            e.Key is not (VirtualKey.Enter or VirtualKey.Escape) ||
+            sender is not TextBox textBox)
         {
             return;
         }
@@ -231,6 +291,20 @@ public sealed partial class TodoWidgetContent
         }
     }
 
+    private MarkdownSourceEditor EnsureDetailNotesEditorRealized()
+    {
+        if (DetailNotesEditor is null)
+        {
+            _ = FindName(nameof(DetailNotesEditor));
+            if (DetailNotesEditor is not null)
+            {
+                DetailNotesEditor.TextResolver = App.Current.LocalizationService.T;
+            }
+        }
+
+        return DetailNotesEditor!;
+    }
+
     private async Task BeginNotesEditingAsync()
     {
         TodoItemViewModel? item = await EnsureDetailItemPersistedAsync();
@@ -239,13 +313,15 @@ public sealed partial class TodoWidgetContent
             return;
         }
 
+        MarkdownSourceEditor notesEditor = EnsureDetailNotesEditorRealized();
         _notesEditingItemId = item.Id;
         _notesOriginalText = item.Notes;
         _notesExitRequested = false;
-        DetailNotesEditor.Text = item.Notes;
+        notesEditor.Text = item.Notes;
         DetailNotesSaveFailure.Visibility = Visibility.Collapsed;
         ApplyNotesEditingVisualState(isEditing: true);
-        DetailNotesEditor.FocusEditor(moveCaretToEnd: true);
+        DeskCue.Views.WidgetWindowBase.TryActivateOwnerForKeyboardInput(this, "todo-detail-notes");
+        notesEditor.FocusEditor(moveCaretToEnd: true);
     }
 
     private void DetailNotesEditor_EditorTextChanged(object? sender, EventArgs e)
@@ -278,7 +354,11 @@ public sealed partial class TodoWidgetContent
     private void DetailNotesEditor_CancelRequested(object? sender, EventArgs e)
     {
         _notesAutosaveTimer.Stop();
-        DetailNotesEditor.Text = _notesOriginalText;
+        if (DetailNotesEditor is not null)
+        {
+            DetailNotesEditor.Text = _notesOriginalText;
+        }
+
         EndNotesEditing();
     }
 
@@ -300,9 +380,25 @@ public sealed partial class TodoWidgetContent
             return true;
         }
 
-        string source = DetailNotesEditor.Text;
+        string source = DetailNotesEditor?.Text ?? _notesOriginalText;
         TodoWidgetViewModel viewModel = ViewModel;
+        if (!keepEditing &&
+            (_isDisposed || _isFlushingTeardown) &&
+            string.Equals(_inFlightNotesSaveItemId, itemId, StringComparison.Ordinal) &&
+            string.Equals(_inFlightNotesSaveSource, source, StringComparison.Ordinal))
+        {
+            _notesEditingItemId = null;
+            return true;
+        }
+
+        if (_isFlushingTeardown && !keepEditing)
+        {
+            _notesEditingItemId = null;
+        }
+
         bool saved = false;
+        _inFlightNotesSaveItemId = itemId;
+        _inFlightNotesSaveSource = source;
         await _notesSaveGate.WaitAsync();
         try
         {
@@ -314,7 +410,19 @@ public sealed partial class TodoWidgetContent
         }
         finally
         {
+            if (string.Equals(_inFlightNotesSaveItemId, itemId, StringComparison.Ordinal) &&
+                string.Equals(_inFlightNotesSaveSource, source, StringComparison.Ordinal))
+            {
+                _inFlightNotesSaveItemId = null;
+                _inFlightNotesSaveSource = null;
+            }
+
             _notesSaveGate.Release();
+        }
+
+        if (_isDisposed || _isFlushingTeardown)
+        {
+            return saved;
         }
 
         if (!string.Equals(_notesEditingItemId, itemId, StringComparison.Ordinal))
@@ -324,14 +432,22 @@ public sealed partial class TodoWidgetContent
 
         if (!saved)
         {
-            DetailNotesSaveFailure.Visibility = Visibility.Visible;
+            if (DetailNotesSaveFailure is not null)
+            {
+                DetailNotesSaveFailure.Visibility = Visibility.Visible;
+            }
+
             ApplyNotesEditingVisualState(isEditing: true);
             return false;
         }
 
         _notesOriginalText = source;
-        DetailNotesSaveFailure.Visibility = Visibility.Collapsed;
-        bool sourceIsCurrent = string.Equals(
+        if (DetailNotesSaveFailure is not null)
+        {
+            DetailNotesSaveFailure.Visibility = Visibility.Collapsed;
+        }
+
+        bool sourceIsCurrent = DetailNotesEditor is null || string.Equals(
             DetailNotesEditor.Text,
             source,
             StringComparison.Ordinal);
@@ -348,27 +464,58 @@ public sealed partial class TodoWidgetContent
         _notesAutosaveTimer.Stop();
         _notesEditingItemId = null;
         _notesExitRequested = false;
-        DetailNotesSaveFailure.Visibility = Visibility.Collapsed;
+        if (DetailNotesSaveFailure is not null)
+        {
+            DetailNotesSaveFailure.Visibility = Visibility.Collapsed;
+        }
+
         ApplyNotesEditingVisualState(isEditing: false);
     }
 
     private void ApplyNotesEditingVisualState(bool isEditing)
     {
+        if (isEditing && !EnsureDetailPageRealized())
+        {
+            return;
+        }
+
+        if (DetailPage is null)
+        {
+            return;
+        }
+
         DetailNotesReaderHost.Visibility = isEditing ? Visibility.Collapsed : Visibility.Visible;
-        DetailNotesEditor.Visibility = isEditing ? Visibility.Visible : Visibility.Collapsed;
+        if (isEditing)
+        {
+            EnsureDetailNotesEditorRealized().Visibility = Visibility.Visible;
+        }
+        else if (DetailNotesEditor is not null)
+        {
+            DetailNotesEditor.Visibility = Visibility.Collapsed;
+        }
+
         DetailNotesEditButton.Visibility = isEditing ? Visibility.Collapsed : Visibility.Visible;
         DetailNotesDoneButton.Visibility = isEditing ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async Task<bool> PrepareForDetailSelectionChangeAsync(string? nextItemId)
     {
-        if (_notesEditingItemId is null ||
-            string.Equals(_notesEditingItemId, nextItemId, StringComparison.Ordinal))
+        if (_notesEditingItemId is not null &&
+            !string.Equals(_notesEditingItemId, nextItemId, StringComparison.Ordinal) &&
+            !await SaveActiveNotesAsync(keepEditing: false))
         {
-            return true;
+            return false;
         }
 
-        return await SaveActiveNotesAsync(keepEditing: false);
+        if (ViewModel?.SelectedDetailItem is { } currentItem &&
+            !string.Equals(currentItem.Id, nextItemId, StringComparison.Ordinal))
+        {
+            await FlushDetailTitleAsync(
+                finalizeBlankDraft: true,
+                closeDetailOnFinalize: false);
+        }
+
+        return true;
     }
 
     private async Task<TodoItemViewModel?> OpenDetailItemAsync(string itemId)
@@ -378,7 +525,13 @@ public sealed partial class TodoWidgetContent
             return null;
         }
 
-        return ViewModel.OpenDetail(itemId);
+        TodoItemViewModel? opened = ViewModel.OpenDetail(itemId);
+        if (opened is not null)
+        {
+            _ = EnsureDetailPageRealized();
+        }
+
+        return opened;
     }
 
     private void SynchronizeDetailNotes()
@@ -399,6 +552,16 @@ public sealed partial class TodoWidgetContent
         _notesAutosaveTimer.Stop();
         _notesEditingItemId = null;
         _notesExitRequested = false;
+        if (item is not null)
+        {
+            _ = EnsureDetailPageRealized();
+        }
+
+        if (DetailPage is null)
+        {
+            return;
+        }
+
         DetailNotesSaveFailure.Visibility = Visibility.Collapsed;
         ApplyNotesEditingVisualState(isEditing: false);
         DetailNotesView.AttachmentResolver = ResolveSelectedTodoAttachment;

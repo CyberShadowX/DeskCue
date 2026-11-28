@@ -1,3 +1,4 @@
+using System.Text.Json;
 using DeskCue.Models;
 using DeskCue.Services;
 
@@ -134,16 +135,17 @@ public sealed class TodoReminderServiceTests : IDisposable
                 }
             ]
         });
-        DateTime writtenAtUtc = File.GetLastWriteTimeUtc(store.StorePath);
-        long originalLength = new FileInfo(store.StorePath).Length;
         var notifications = new List<TodoReminderNotification>();
         using var service = CreateService(settingsService, now, notifications);
         Assert.Equal(1, await service.CheckNowAsync(now));
 
         var data = await store.LoadAsync();
-        var item = Assert.Single(data.Items);
-        item.DueDate = now.AddMinutes(10);
-        await store.SaveAsync(data);
+        DateTime writtenAtUtc = File.GetLastWriteTimeUtc(store.StorePath);
+        long originalLength = new FileInfo(store.StorePath).Length;
+        Assert.Single(data.Items).DueDate = now.AddMinutes(10);
+        // Model another writer, which cannot update this process's snapshot cache.
+        byte[] changed = JsonSerializer.SerializeToUtf8Bytes(data, TodoJsonContext.Default.StoreData);
+        await File.WriteAllBytesAsync(store.StorePath, changed);
         File.SetLastWriteTimeUtc(store.StorePath, writtenAtUtc);
         Assert.Equal(writtenAtUtc, File.GetLastWriteTimeUtc(store.StorePath));
         Assert.Equal(originalLength, new FileInfo(store.StorePath).Length);
@@ -175,11 +177,10 @@ public sealed class TodoReminderServiceTests : IDisposable
         using var service = CreateService(settingsService, now, notifications);
         Assert.Equal(0, await service.CheckNowAsync(now));
 
-        var data = await store.LoadAsync();
-        var item = Assert.Single(data.Items);
-        item.IsCompleted = true;
-        item.CompletedAt = now.AddMinutes(1);
-        await store.SaveAsync(data);
+        string original = await File.ReadAllTextAsync(store.StorePath);
+        string changed = original.Replace("\"isCompleted\": false", "\"isCompleted\": true ", StringComparison.Ordinal);
+        Assert.NotEqual(original, changed);
+        await File.WriteAllTextAsync(store.StorePath, changed);
         File.SetLastWriteTimeUtc(store.StorePath, writtenAtUtc);
         Assert.Equal(writtenAtUtc, File.GetLastWriteTimeUtc(store.StorePath));
 
@@ -449,6 +450,45 @@ public sealed class TodoReminderServiceTests : IDisposable
         Assert.Equal(dueDate, item.ReminderDismissedForDueDate);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosedWidgetNotificationAction_PreservesAnotherItemEditedWithSameFileMetadata(bool complete)
+    {
+        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
+        var store = CreateStore("todo-widget");
+        await store.SaveAsync(new TodoWidgetData
+        {
+            Items =
+            [
+                new TodoItem { Id = "task", Text = "Reminder", DueDate = now.AddMinutes(1) },
+                new TodoItem { Id = "other", Text = "before edit" }
+            ]
+        });
+        DateTime modified = File.GetLastWriteTimeUtc(store.StorePath);
+        long length = new FileInfo(store.StorePath).Length;
+        string original = await File.ReadAllTextAsync(store.StorePath);
+        string edited = original.Replace("before edit", "latest edit", StringComparison.Ordinal);
+        Assert.NotEqual(original, edited);
+        await File.WriteAllTextAsync(store.StorePath, edited);
+        File.SetLastWriteTimeUtc(store.StorePath, modified);
+        Assert.Equal(modified, File.GetLastWriteTimeUtc(store.StorePath));
+        Assert.Equal(length, new FileInfo(store.StorePath).Length);
+
+        using var service = CreateService(CreateSettingsService("todo-widget"), now, []);
+        bool applied = complete
+            ? await service.CompleteAsync("todo-widget", "task")
+            : await service.SnoozeAsync("todo-widget", "task", TimeSpan.FromMinutes(10));
+
+        Assert.True(applied);
+        var saved = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(store.StorePath), TodoJsonContext.Default.StoreData);
+        Assert.NotNull(saved);
+        Assert.Equal("latest edit", saved.Items.Single(item => item.Id == "other").Text);
+        var target = saved.Items.Single(item => item.Id == "task");
+        Assert.Equal(complete, target.IsCompleted);
+        Assert.Equal(complete ? (DateTimeOffset?)null : now.AddMinutes(10), target.SnoozedUntil);
+    }
+
     [Fact]
     public async Task CompleteAsync_MarksTaskCompletedAndClearsSnooze()
     {
@@ -522,6 +562,85 @@ public sealed class TodoReminderServiceTests : IDisposable
         Assert.Equal(TodoRecurrenceMode.Daily, nextItem.Recurrence?.Mode);
         Assert.Equal(30, nextItem.ReminderOffsetMinutes);
         Assert.Null(nextItem.SnoozedUntil);
+    }
+
+    [Fact]
+    public async Task CheckNowAsync_AllDayItem_NotifiesAtConfiguredMorningTimeWithoutZeroZeroTimestamp()
+    {
+        var settingsService = CreateSettingsService("todo-widget");
+        settingsService.Settings.Todo.TodoAllDayReminderEnabled = true;
+        settingsService.Settings.Todo.TodoAllDayReminderTimeMinutes = 9 * 60 + 30;
+
+        var localDueMidnight = new DateTimeOffset(new DateTime(2026, 7, 20, 0, 0, 0, DateTimeKind.Local));
+        var createdBeforeMorning = localDueMidnight.AddHours(-2);
+        await CreateStore("todo-widget").SaveAsync(new TodoWidgetData
+        {
+            Items =
+            [
+                new TodoItem
+                {
+                    Id = "all-day-1",
+                    Text = "Submit report",
+                    DueDate = localDueMidnight,
+                    HasDueTime = false,
+                    CreatedAt = createdBeforeMorning,
+                    UpdatedAt = createdBeforeMorning
+                }
+            ]
+        });
+
+        var beforeNotifications = new List<TodoReminderNotification>();
+        var beforeService = CreateService(
+            settingsService,
+            new DateTimeOffset(new DateTime(2026, 7, 20, 9, 0, 0, DateTimeKind.Local)),
+            beforeNotifications);
+        Assert.Equal(0, await beforeService.CheckNowAsync(new DateTimeOffset(new DateTime(2026, 7, 20, 9, 0, 0, DateTimeKind.Local))));
+        Assert.Empty(beforeNotifications);
+
+        var atTimeNotifications = new List<TodoReminderNotification>();
+        var atTimeNow = new DateTimeOffset(new DateTime(2026, 7, 20, 9, 30, 10, DateTimeKind.Local));
+        var atTimeService = CreateService(settingsService, atTimeNow, atTimeNotifications);
+        Assert.Equal(1, await atTimeService.CheckNowAsync(atTimeNow));
+        var notification = Assert.Single(atTimeNotifications);
+        Assert.DoesNotContain("00:00", notification.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("23:59", notification.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CheckNowAsync_AllDayItem_RespectsDisabledSwitchAndAfternoonCreationGuard()
+    {
+        var settingsService = CreateSettingsService("todo-widget");
+        var localDueMidnight = new DateTimeOffset(new DateTime(2026, 7, 20, 0, 0, 0, DateTimeKind.Local));
+        var afternoonCreated = new DateTimeOffset(new DateTime(2026, 7, 20, 14, 0, 0, DateTimeKind.Local));
+
+        await CreateStore("todo-widget").SaveAsync(new TodoWidgetData
+        {
+            Items =
+            [
+                new TodoItem
+                {
+                    Id = "afternoon-task",
+                    Text = "Created after 09:00",
+                    DueDate = localDueMidnight,
+                    HasDueTime = false,
+                    CreatedAt = afternoonCreated,
+                    UpdatedAt = afternoonCreated
+                }
+            ]
+        });
+
+        var afternoonNotifications = new List<TodoReminderNotification>();
+        var afternoonNow = new DateTimeOffset(new DateTime(2026, 7, 20, 14, 5, 0, DateTimeKind.Local));
+        var afternoonService = CreateService(settingsService, afternoonNow, afternoonNotifications);
+        Assert.Equal(0, await afternoonService.CheckNowAsync(afternoonNow));
+        Assert.Empty(afternoonNotifications);
+
+        settingsService.Settings.Todo.TodoAllDayReminderEnabled = false;
+        var morningNow = new DateTimeOffset(new DateTime(2026, 7, 20, 9, 0, 5, DateTimeKind.Local));
+        var disabledNotifications = new List<TodoReminderNotification>();
+        var disabledService = CreateService(settingsService, morningNow, disabledNotifications);
+        Assert.Equal(0, await disabledService.CheckNowAsync(morningNow));
+        Assert.Empty(disabledNotifications);
     }
 
     public void Dispose()

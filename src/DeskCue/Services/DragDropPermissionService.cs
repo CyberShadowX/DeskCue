@@ -1,9 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
-#if !DESKCUE_NATIVE_AOT
-using System.Text;
-#endif
 using DeskCue.Helpers;
 using DeskCue.Platform;
 using Microsoft.Win32;
@@ -198,7 +196,9 @@ public static class DragDropPermissionService
         List<AppCompatEntry> appCompatEntries = GetRelevantAppCompatEntries(currentExePath);
         string? startupValue = StartupService.GetRunValue();
         StartupRegistrationState startupState = StartupService.GetState();
-        List<ShortcutProbe> shortcutProbes = GetShortcutProbes(currentExePath, localizationService);
+        List<ShortcutProbe> shortcutProbes = AppDistributionService.Current.IsMicrosoftStore
+            ? []
+            : GetShortcutProbes(currentExePath, localizationService);
 
         bool isUacDisabled = uacPolicy.EnableLua == 0;
         bool hasAppCompatIssue = appCompatEntries.Any(entry => ContainsIncompatibleAppCompatToken(entry.Value));
@@ -361,7 +361,8 @@ public static class DragDropPermissionService
             lines.Add(Text(localizationService, "Settings.DragDropPermission.Summary.AppCompatIssue"));
         }
 
-        if (GetKnownShortcutPaths().Any(path =>
+        if (!AppDistributionService.Current.IsMicrosoftStore &&
+            GetKnownShortcutPaths().Any(path =>
                 File.Exists(path) && TryGetShortcutRunAsFlag(path)))
         {
             lines.Add(Text(localizationService, "Settings.DragDropPermission.Summary.ShortcutRunAs"));
@@ -379,6 +380,9 @@ public static class DragDropPermissionService
     /// token's default owner stays the Administrators SID) and therefore
     /// misfires on every admin-account machine.
     /// </summary>
+    private static bool? s_cachedIsCurrentProcessElevated;
+    private static StartupElevationAssessment? s_cachedStartupElevation;
+
     public static bool IsCurrentProcessElevated()
     {
         try
@@ -392,6 +396,31 @@ public static class DragDropPermissionService
         }
     }
 
+    /// <summary>
+    /// Cached per-process wrapper around <see cref="IsCurrentProcessElevated"/>
+    /// for UI constructors and pointer hot paths (process token elevation is
+    /// immutable for the lifetime of a Windows process).
+    /// </summary>
+    public static bool IsCurrentProcessElevatedCached() =>
+        s_cachedIsCurrentProcessElevated ??= IsCurrentProcessElevated();
+
+    /// <summary>
+    /// Cached check for whether the current process runs elevated above the
+    /// desktop shell (<see cref="ShellIntegrityMismatch.AppAboveShell"/>),
+    /// where UIPI blocks standard Explorer drag-in.
+    /// </summary>
+    public static bool IsCurrentProcessElevatedAboveShellCached()
+    {
+        if (!IsCurrentProcessElevatedCached())
+        {
+            return false;
+        }
+
+        StartupElevationAssessment assessment =
+            s_cachedStartupElevation ?? AssessStartupElevation();
+        return assessment.Mismatch == ShellIntegrityMismatch.AppAboveShell;
+    }
+
     public static StartupElevationAssessment AssessStartupElevation()
     {
         ProcessTokenSnapshot currentToken = GetCurrentProcessTokenSnapshot();
@@ -402,12 +431,14 @@ public static class DragDropPermissionService
         bool isUacDisabled = uacPolicy.EnableLua == 0;
         bool isCurrentElevated = currentToken.IsElevated == true;
         bool? isExplorerElevated = explorerToken.IsElevated;
-        return new StartupElevationAssessment(
+        var assessment = new StartupElevationAssessment(
             isCurrentElevated,
             isExplorerElevated,
             isUacDisabled,
             ComputeCanRelaunchUnelevated(isUacDisabled, isExplorerElevated),
             DetectBuiltInAdminAccount());
+        s_cachedStartupElevation = assessment;
+        return assessment;
     }
 
     /// <summary>
@@ -601,8 +632,11 @@ public static class DragDropPermissionService
         try
         {
             StartupRegistrationState startupStateBefore = StartupService.GetState();
-            if (settingsService.Settings.AutoStart ||
-                startupStateBefore == StartupRegistrationState.Enabled)
+            bool shouldRepairStartup =
+                startupStateBefore is StartupRegistrationState.Enabled or StartupRegistrationState.PathMismatch ||
+                (settingsService.Settings.Core.AutoStart &&
+                 startupStateBefore == StartupRegistrationState.NotRegistered);
+            if (shouldRepairStartup)
             {
                 StartupOperationResult startupResult = StartupService.Enable();
                 if (startupResult.State == StartupRegistrationState.Enabled)
@@ -612,7 +646,7 @@ public static class DragDropPermissionService
                         repairedCount++;
                     }
                 }
-                else
+                else if (startupResult.State != StartupRegistrationState.Pending)
                 {
                     requiresStartupSettings =
                         startupResult.RequiresSystemSettings;
@@ -622,6 +656,14 @@ public static class DragDropPermissionService
                         : startupResult.ErrorMessage;
                     failures.Add($"Startup: {startupFailure}");
                 }
+
+                StartupService.NotifyStateChanged();
+            }
+            else if (startupStateBefore is StartupRegistrationState.DisabledByUser or
+                     StartupRegistrationState.DisabledByTaskScheduler)
+            {
+                App.Log(
+                    $"[DragDropPermission] Skipping startup re-enable during repair because user/system disabled startup ({startupStateBefore}).");
             }
         }
         catch (Exception ex)
@@ -629,26 +671,29 @@ public static class DragDropPermissionService
             failures.Add($"Startup: {ex.Message}");
         }
 
-        foreach (var shortcut in GetKnownShortcutDefinitions())
+        if (!AppDistributionService.Current.IsMicrosoftStore)
         {
-            try
+            foreach (var shortcut in GetKnownShortcutDefinitions())
             {
-                if (!shortcut.EnsureExists && !File.Exists(shortcut.Path))
+                try
                 {
-                    continue;
-                }
+                    if (!shortcut.EnsureExists && !File.Exists(shortcut.Path))
+                    {
+                        continue;
+                    }
 
-                CreateOrUpdateShortcut(
-                    shortcut.Path,
-                    currentExePath,
-                    shortcut.Arguments,
-                    DeskCueIconPath);
-                repairedCount++;
-                App.Log($"[DragDropPermission] Rewrote shortcut '{shortcut.Path}' target='{currentExePath}' args='{shortcut.Arguments}'");
-            }
-            catch (Exception ex)
-            {
-                failures.Add($"Shortcut {shortcut.Path}: {ex.Message}");
+                    CreateOrUpdateShortcut(
+                        shortcut.Path,
+                        currentExePath,
+                        shortcut.Arguments,
+                        DeskCueIconPath);
+                    repairedCount++;
+                    App.Log($"[DragDropPermission] Rewrote shortcut '{shortcut.Path}' target='{currentExePath}' args='{shortcut.Arguments}'");
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"Shortcut {shortcut.Path}: {ex.Message}");
+                }
             }
         }
 
@@ -670,6 +715,117 @@ public static class DragDropPermissionService
             requiresStartupSettings);
     }
 
+    private const string AwaitParentExitMarkerFileName = ".await-parent-exit.pid";
+    private static readonly TimeSpan AwaitParentExitMarkerTtl = TimeSpan.FromSeconds(15);
+
+    // AppsFolder activates a shell item. Neither Explorer COM nor explorer.exe
+    // guarantees app command-line delivery. Only the PID can travel separately.
+    internal static bool TryActivateAppsFolder(
+        string arguments,
+        Func<bool> activateViaShell,
+        Func<bool> activateViaExplorer,
+        string? rootPathOverride = null)
+    {
+        string[] tokens = arguments.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length != 0)
+        {
+            const string parentFlag = "--await-parent-exit";
+            string? pidText = tokens switch
+            {
+                [string flag, string value] when flag.Equals(parentFlag, StringComparison.OrdinalIgnoreCase) => value,
+                [string flag] when flag.StartsWith(parentFlag + "=", StringComparison.OrdinalIgnoreCase) => flag[(parentFlag.Length + 1)..],
+                _ => null
+            };
+            if (!int.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid) ||
+                parentPid <= 0 || !TryWriteAwaitParentExitFallbackMarker(parentPid, rootPathOverride))
+            {
+                return false;
+            }
+        }
+
+        bool activated = false;
+        try
+        {
+            activated = activateViaShell() || activateViaExplorer();
+            return activated;
+        }
+        finally
+        {
+            if (!activated && tokens.Length != 0)
+            {
+                DeleteAwaitParentExitFallbackMarker(rootPathOverride);
+            }
+        }
+    }
+
+    private static bool TryWriteAwaitParentExitFallbackMarker(int parentPid, string? rootPathOverride)
+    {
+        try
+        {
+            string root = string.IsNullOrWhiteSpace(rootPathOverride)
+                ? DeskCueDataPathService.Current.RootPath
+                : rootPathOverride;
+            Directory.CreateDirectory(root);
+            string markerPath = Path.Combine(root, AwaitParentExitMarkerFileName);
+            File.WriteAllText(markerPath, $"{parentPid}|{DateTimeOffset.UtcNow.UtcTicks}", System.Text.Encoding.UTF8);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void DeleteAwaitParentExitFallbackMarker(string? rootPathOverride)
+    {
+        try
+        {
+            string root = string.IsNullOrWhiteSpace(rootPathOverride)
+                ? DeskCueDataPathService.Current.RootPath
+                : rootPathOverride;
+            StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(
+                Path.Combine(root, AwaitParentExitMarkerFileName));
+        }
+        catch
+        {
+        }
+    }
+
+    internal static int? TryConsumeAwaitParentExitFallbackMarker(string? rootPathOverride = null)
+    {
+        try
+        {
+            string root = string.IsNullOrWhiteSpace(rootPathOverride)
+                ? DeskCueDataPathService.Current.RootPath
+                : rootPathOverride;
+            string markerPath = Path.Combine(root, AwaitParentExitMarkerFileName);
+            if (!File.Exists(markerPath))
+            {
+                return null;
+            }
+
+            string raw = File.ReadAllText(markerPath, System.Text.Encoding.UTF8).Trim();
+            StoreUserAssetMigrationFileOps.TryDeleteFileQuietly(markerPath);
+
+            string[] parts = raw.Split('|', StringSplitOptions.TrimEntries);
+            if (parts.Length != 2 ||
+                !int.TryParse(parts[0], out int pid) ||
+                pid <= 0 ||
+                pid == Environment.ProcessId ||
+                !long.TryParse(parts[1], out long ticks))
+            {
+                return null;
+            }
+
+            TimeSpan age = DateTimeOffset.UtcNow - new DateTimeOffset(ticks, TimeSpan.Zero);
+            return age >= TimeSpan.Zero && age <= AwaitParentExitMarkerTtl ? pid : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Relaunches this executable at Explorer's (standard-user) integrity via
     /// PROC_THREAD_ATTRIBUTE_PARENT_PROCESS (see
@@ -682,19 +838,9 @@ public static class DragDropPermissionService
     /// keeps the current instance alive: plain ShellExecute cannot prove
     /// de-elevation and must not be reported as a successful replacement.
     /// </summary>
-    public static bool TryRelaunchAsExplorerUser(string additionalArguments = "")
-    {
-        string exePath = GetCurrentExePath();
-        if (!File.Exists(exePath))
-        {
-            return false;
-        }
-
-        return TryRelaunchAsExplorerUser(
-            AssessStartupElevation(), exePath, additionalArguments,
-            (path, arguments) => ShellUnelevatedLaunch.TryStartAtShellIntegrity(
-                path, arguments, App.Log, requireUnelevatedShell: true));
-    }
+    public static bool TryRelaunchAsExplorerUser(string additionalArguments = "") =>
+        TryRelaunchAsExplorerUser(AssessStartupElevation(), GetCurrentExePath(), additionalArguments,
+            TryStartReplacementAtShellIntegrity);
 
     internal static bool TryRelaunchAsExplorerUser(
         StartupElevationAssessment assessment,
@@ -712,9 +858,92 @@ public static class DragDropPermissionService
         return startAtShellIntegrity(exePath, additionalArguments);
     }
 
+    private static bool TryStartReplacementAtShellIntegrity(string exePath, string additionalArguments)
+    {
+        if (AppDistributionService.Current.IsMicrosoftStore &&
+            AppDistributionService.Current.TryGetPackagedAppUserModelId() is { Length: > 0 } aumid)
+        {
+            // Prefer the MSIX AppExecutionAlias (deskcue.exe) when Explorer is
+            // unelevated: launching the alias preserves package identity AND
+            // passes command-line arguments ("--await-parent-exit <pid>") cleanly,
+            // whereas shell:AppsFolder\<AUMID> activation drops CLI arguments.
+            if (ShellUnelevatedLaunch.IsShellWindowElevated() == false)
+            {
+                foreach (string aliasCandidate in GetPackagedExecutionAliasCandidates(aumid))
+                {
+                    if (File.Exists(aliasCandidate) &&
+                        ShellUnelevatedLaunch.TryStartAtShellIntegrity(
+                            aliasCandidate,
+                            additionalArguments,
+                            App.Log, requireUnelevatedShell: true))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (!PackagedUnelevatedRelaunch.TryFormatAppsFolderTarget(aumid, out string appsFolderTarget))
+            {
+                return false;
+            }
+
+            return TryActivateAppsFolder(
+                additionalArguments,
+                () => PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
+                    appsFolderTarget, arguments: null, log: App.Log),
+                () => ShellUnelevatedLaunch.TryStartAtShellIntegrity(
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                    appsFolderTarget, App.Log, requireUnelevatedShell: true));
+        }
+
+        if (!File.Exists(exePath))
+        {
+            return false;
+        }
+
+        if (ShellUnelevatedLaunch.TryStartAtShellIntegrity(exePath, additionalArguments, App.Log, requireUnelevatedShell: true))
+        {
+            return true;
+        }
+
+        // The desktop automation object verifies its owning shell process.
+        // A failed handoff leaves this instance available for the user.
+        return PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
+            exePath,
+            additionalArguments,
+            Path.GetDirectoryName(exePath),
+            App.Log);
+    }
+
+    internal static string ResolveUserAccountControlSettingsLauncherPath(
+        string? systemDirectoryOverride = null)
+    {
+        string systemDirectory = string.IsNullOrWhiteSpace(systemDirectoryOverride)
+            ? Environment.SystemDirectory
+            : systemDirectoryOverride;
+        if (!string.IsNullOrWhiteSpace(systemDirectory))
+        {
+            string candidate = Path.Combine(
+                systemDirectory,
+                "UserAccountControlSettings.exe");
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return "UserAccountControlSettings.exe";
+    }
+
+    public static bool OpenUserAccountControlSettings(IntPtr ownerWindow = default)
+    {
+        string target = ResolveUserAccountControlSettingsLauncherPath();
+        return Win32Helper.OpenFile(ownerWindow, target);
+    }
+
     private static string GetCurrentExePath()
     {
-        return Environment.ProcessPath
+        return AppExecutablePath.ResolveMainExecutablePath()
             ?? Path.Combine(AppContext.BaseDirectory, "DeskCue.exe");
     }
 
@@ -780,6 +1009,15 @@ public static class DragDropPermissionService
                 "DeskCue.exe")
         };
 
+        if (AppDistributionService.Current.IsPackaged)
+        {
+            foreach (string aliasCandidate in GetPackagedExecutionAliasCandidates(
+                         AppDistributionService.Current.TryGetPackagedAppUserModelId()))
+            {
+                paths.Add(aliasCandidate);
+            }
+        }
+
         var entries = new List<AppCompatEntry>();
         // Both sides of the per-user branch (read and clear) go through
         // HKU\<SID>: under MSIX, a virtualized delete from an earlier Store
@@ -796,6 +1034,34 @@ public static class DragDropPermissionService
             "HKLM",
             paths);
         return entries;
+    }
+
+    internal static IReadOnlyList<string> GetPackagedExecutionAliasCandidates(
+        string? aumid,
+        string? localAppDataPath = null)
+    {
+        string localAppData = string.IsNullOrWhiteSpace(localAppDataPath)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+            : localAppDataPath;
+        if (string.IsNullOrWhiteSpace(localAppData))
+        {
+            return [];
+        }
+
+        string windowsAppsRoot = Path.Combine(localAppData, "Microsoft", "WindowsApps");
+        var candidates = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(aumid))
+        {
+            int separatorIndex = aumid.IndexOf('!');
+            string packageFamilyName = separatorIndex > 0 ? aumid[..separatorIndex].Trim() : string.Empty;
+            if (!string.IsNullOrWhiteSpace(packageFamilyName))
+            {
+                candidates.Add(Path.Combine(windowsAppsRoot, packageFamilyName, "deskcue.exe"));
+            }
+        }
+
+        candidates.Add(Path.Combine(windowsAppsRoot, "deskcue.exe"));
+        return candidates;
     }
 
     private const string PerUserRootName = "HKCU";
@@ -934,15 +1200,201 @@ public static class DragDropPermissionService
     private static readonly Guid s_iid_IShellLinkDataList =
         new("45E2B4AE-B1C3-11D0-B92F-00A0C90312E1");
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int PersistFileLoadInvoker(
-        IntPtr self,
-        [MarshalAs(UnmanagedType.LPWStr)] string fileName,
-        uint mode);
+    private const uint StgmReadWrite = 0x0000_0002;
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int ShellLinkDataListGetFlagsInvoker(
-        IntPtr self, out uint dwFlags);
+    /// <summary>
+    /// Clears <c>SLDF_RUNAS_USER</c> in-place on known DeskCue shortcuts when
+    /// set, preserving any custom icon, hotkey, description, or working
+    /// directory configured by the user. Safe to run on the silent startup
+    /// de-elevation path without recreating missing shortcuts.
+    /// </summary>
+    public static int ClearShortcutRunAsFlags(List<string>? failures = null)
+    {
+        if (AppDistributionService.Current.IsMicrosoftStore)
+        {
+            return 0;
+        }
+
+        int clearedCount = 0;
+        foreach (string shortcutPath in GetKnownShortcutPaths())
+        {
+            if (!File.Exists(shortcutPath))
+            {
+                continue;
+            }
+
+            if (TryClearShortcutRunAsFlag(shortcutPath, out bool wasModified, out string? error))
+            {
+                if (wasModified)
+                {
+                    clearedCount++;
+                    App.Log($"[DragDropPermission] Cleared SLDF_RUNAS_USER in-place on '{shortcutPath}'");
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(error))
+            {
+                if (failures is null)
+                {
+                    App.Log($"[DragDropPermission] Failed to clear SLDF_RUNAS_USER on '{shortcutPath}': {error}");
+                }
+                else
+                {
+                    failures.Add($"Shortcut RunAs {shortcutPath}: {error}");
+                }
+            }
+        }
+
+        return clearedCount;
+    }
+
+    internal static bool TryClearShortcutRunAsFlag(
+        string shortcutPath,
+        out bool wasModified,
+        out string? error) =>
+        TryUpdateShortcutRunAsFlag(shortcutPath, enableRunAs: false, out wasModified, out error);
+
+    internal static bool TrySetShortcutRunAsFlag(
+        string shortcutPath,
+        bool enableRunAs,
+        out bool wasModified,
+        out string? error) =>
+        TryUpdateShortcutRunAsFlag(shortcutPath, enableRunAs, out wasModified, out error);
+
+    private static bool TryUpdateShortcutRunAsFlag(
+        string shortcutPath,
+        bool enableRunAs,
+        out bool wasModified,
+        out string? error)
+    {
+        wasModified = false;
+        error = null;
+        if (string.IsNullOrWhiteSpace(shortcutPath) || !File.Exists(shortcutPath))
+        {
+            return true;
+        }
+
+        IntPtr shellLink = IntPtr.Zero;
+        try
+        {
+            Guid clsid = s_clsid_ShellLink;
+            Guid persistFileIid = s_iid_IPersistFile;
+            if (!ComVtable.TryCreateInProcessInstance(
+                    ref clsid,
+                    ref persistFileIid,
+                    out shellLink))
+            {
+                error = "CoCreateInstance(CLSID_ShellLink) failed";
+                return false;
+            }
+
+            int loadHr;
+            unsafe
+            {
+                var load = (delegate* unmanaged[Stdcall]<IntPtr, char*, uint, int>)ComVtable.SlotPointer(shellLink, 5);
+                fixed (char* pathPtr = shortcutPath)
+                {
+                    loadHr = load(shellLink, pathPtr, StgmReadWrite);
+                    if (loadHr < 0)
+                    {
+                        // Fall back to read mode if share/mode flags were rejected;
+                        // IPersistFile::Save receives shortcutPath explicitly below.
+                        loadHr = load(shellLink, pathPtr, 0);
+                    }
+                }
+            }
+
+            if (loadHr < 0)
+            {
+                error = $"IPersistFile::Load hr=0x{loadHr:X8}";
+                return false;
+            }
+
+            Guid dataListIid = s_iid_IShellLinkDataList;
+            int qiHr = ComVtable.QueryInterface(
+                shellLink,
+                ref dataListIid,
+                out IntPtr dataList);
+            if (qiHr < 0 || dataList == IntPtr.Zero)
+            {
+                error = $"QI(IShellLinkDataList) hr=0x{qiHr:X8}";
+                return false;
+            }
+
+            try
+            {
+                uint flags;
+                int getHr;
+                unsafe
+                {
+                    var getFlags = (delegate* unmanaged[Stdcall]<IntPtr, uint*, int>)ComVtable.SlotPointer(dataList, 6);
+                    getHr = getFlags(dataList, &flags);
+                }
+
+                if (getHr < 0)
+                {
+                    error = $"IShellLinkDataList::GetFlags hr=0x{getHr:X8}";
+                    return false;
+                }
+
+                uint updatedFlags = enableRunAs
+                    ? (flags | SldfRunAsUser)
+                    : (flags & ~SldfRunAsUser);
+                if (updatedFlags == flags)
+                {
+                    return true;
+                }
+
+                int setHr;
+                unsafe
+                {
+                    var setFlags = (delegate* unmanaged[Stdcall]<IntPtr, uint, int>)ComVtable.SlotPointer(dataList, 7);
+                    setHr = setFlags(dataList, updatedFlags);
+                }
+
+                if (setHr < 0)
+                {
+                    error = $"IShellLinkDataList::SetFlags hr=0x{setHr:X8}";
+                    return false;
+                }
+            }
+            finally
+            {
+                Marshal.Release(dataList);
+            }
+
+            int saveHr;
+            unsafe
+            {
+                var save = (delegate* unmanaged[Stdcall]<IntPtr, char*, int, int>)ComVtable.SlotPointer(shellLink, 6);
+                fixed (char* pathPtr = shortcutPath)
+                {
+                    saveHr = save(shellLink, pathPtr, 1);
+                }
+            }
+
+            if (saveHr < 0)
+            {
+                error = $"IPersistFile::Save hr=0x{saveHr:X8}";
+                return false;
+            }
+
+            wasModified = true;
+            ShortcutHelper.InvalidateStoredMetadataCache(shortcutPath);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+        finally
+        {
+            if (shellLink != IntPtr.Zero)
+            {
+                Marshal.Release(shellLink);
+            }
+        }
+    }
 
     internal static bool TryGetShortcutRunAsFlag(string shortcutPath)
     {
@@ -959,10 +1411,16 @@ public static class DragDropPermissionService
                 return false;
             }
 
-            int loadHr = ComVtable.Slot<PersistFileLoadInvoker>(shellLink, 5)(
-                shellLink,
-                shortcutPath,
-                0);
+            int loadHr;
+            unsafe
+            {
+                var load = (delegate* unmanaged[Stdcall]<IntPtr, char*, uint, int>)ComVtable.SlotPointer(shellLink, 5);
+                fixed (char* pathPtr = shortcutPath)
+                {
+                    loadHr = load(shellLink, pathPtr, 0);
+                }
+            }
+
             if (loadHr < 0)
             {
                 return false;
@@ -980,10 +1438,14 @@ public static class DragDropPermissionService
 
             try
             {
-                int flagsHr =
-                    ComVtable.Slot<ShellLinkDataListGetFlagsInvoker>(
-                        dataList,
-                        6)(dataList, out uint flags);
+                uint flags;
+                int flagsHr;
+                unsafe
+                {
+                    var getFlags = (delegate* unmanaged[Stdcall]<IntPtr, uint*, int>)ComVtable.SlotPointer(dataList, 6);
+                    flagsHr = getFlags(dataList, &flags);
+                }
+
                 return flagsHr == 0 && (flags & SldfRunAsUser) != 0;
             }
             finally
@@ -1091,7 +1553,6 @@ public static class DragDropPermissionService
 
     private static bool TryReadShortcut(string shortcutPath, out string targetPath, out string arguments)
     {
-#if DESKCUE_NATIVE_AOT
         ShortcutNativeCallResult native =
             ShortcutNativeBackend.ReadEffectiveDiagnostic(shortcutPath);
         targetPath = native.Metadata?.TargetPath ?? string.Empty;
@@ -1104,66 +1565,7 @@ public static class DragDropPermissionService
         }
 
         return native.Success;
-#else
-        if (ShortcutBackendPolicy.Current == ShortcutBackendMode.Rust)
-        {
-            ShortcutNativeCallResult native =
-                ShortcutNativeBackend.ReadEffectiveDiagnostic(shortcutPath);
-            targetPath = native.Metadata?.TargetPath ?? string.Empty;
-            arguments = native.Metadata?.Arguments ?? string.Empty;
-            if (!native.Success)
-            {
-                App.Log(
-                    $"[DragDropPermission] Explicit Rust shortcut read failed for " +
-                    $"'{shortcutPath}': {native.Failure}; {native.Detail}");
-            }
-
-            return native.Success;
-        }
-
-        return TryReadShortcutWithCSharp(shortcutPath, out targetPath, out arguments);
-#endif
     }
-
-#if !DESKCUE_NATIVE_AOT
-    internal static bool TryReadShortcutWithCSharp(
-        string shortcutPath,
-        out string targetPath,
-        out string arguments)
-    {
-        targetPath = string.Empty;
-        arguments = string.Empty;
-
-        try
-        {
-            var shellLink = (IShellLinkW)(object)new ShellLink();
-            var persistFile = (System.Runtime.InteropServices.ComTypes.IPersistFile)shellLink;
-            persistFile.Load(shortcutPath, 0);
-
-            var pathBuffer = new StringBuilder(260);
-            IntPtr data = Marshal.AllocHGlobal(Marshal.SizeOf<Win32FindDataW>());
-            try
-            {
-                shellLink.GetPath(pathBuffer, pathBuffer.Capacity, data, 0);
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(data);
-            }
-
-            var argumentBuffer = new StringBuilder(512);
-            shellLink.GetArguments(argumentBuffer, argumentBuffer.Capacity);
-            targetPath = pathBuffer.ToString().Trim();
-            arguments = argumentBuffer.ToString().Trim();
-            return !string.IsNullOrWhiteSpace(targetPath);
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[DragDropPermission] Failed to read shortcut '{shortcutPath}': {ex.Message}");
-            return false;
-        }
-    }
-#endif
 
     // Icon of the DeskCue application itself, for shortcuts whose target is
     // DeskCue.exe. Shortcuts to user files must pass null instead so the
@@ -1177,15 +1579,20 @@ public static class DragDropPermissionService
         string arguments,
         string? iconPath)
     {
+        shortcutPath = NormalizeShortcutPathOrRaw(shortcutPath);
+        targetPath = NormalizeShortcutPathOrRaw(targetPath);
         string? directory = Path.GetDirectoryName(shortcutPath);
         if (!string.IsNullOrWhiteSpace(directory))
         {
-            Directory.CreateDirectory(directory);
+            Directory.CreateDirectory(
+                directory.Length >= 248
+                    ? StorageMigrationNativeMethods.Extended(directory)
+                    : directory);
         }
 
-        string workingDirectory = Path.GetDirectoryName(targetPath) ?? AppContext.BaseDirectory;
+        string workingDirectory = ShellLinkVtableInterop.NormalizeWorkingDirectoryForShortcut(
+            Path.GetDirectoryName(targetPath) ?? AppContext.BaseDirectory);
         string effectiveIconPath = iconPath ?? string.Empty;
-#if DESKCUE_NATIVE_AOT
         var metadata = new ShortcutInfo(
             targetPath,
             string.Empty,
@@ -1203,64 +1610,26 @@ public static class DragDropPermissionService
             throw new InvalidOperationException(
                 $"Rust shortcut write failed: {native.Failure}; {native.Detail}");
         }
-#else
-        if (ShortcutBackendPolicy.Current == ShortcutBackendMode.Rust)
-        {
-            var metadata = new ShortcutInfo(
-                targetPath,
-                string.Empty,
-                arguments,
-                workingDirectory,
-                effectiveIconPath,
-                0);
-            ShortcutNativeWriteCallResult native =
-                ShortcutNativeBackend.WriteShortcut(shortcutPath, metadata);
-            if (!native.Success)
-            {
-                App.Log(
-                    $"[DragDropPermission] Explicit Rust shortcut write failed for " +
-                    $"'{shortcutPath}': {native.Failure}; {native.Detail}");
-                throw new InvalidOperationException(
-                    $"Rust shortcut write failed: {native.Failure}; {native.Detail}");
-            }
-        }
-        else
-        {
-            CreateOrUpdateShortcutWithCSharp(
-                shortcutPath,
-                targetPath,
-                arguments,
-                workingDirectory,
-                iconPath);
-        }
-#endif
 
         ShortcutHelper.InvalidateStoredMetadataCache(shortcutPath);
     }
 
-#if !DESKCUE_NATIVE_AOT
-    internal static void CreateOrUpdateShortcutWithCSharp(
-        string shortcutPath,
-        string targetPath,
-        string arguments,
-        string workingDirectory,
-        string? iconPath)
+    private static string NormalizeShortcutPathOrRaw(string path)
     {
-        var shellLink = (IShellLinkW)(object)new ShellLink();
-        shellLink.SetPath(targetPath);
-        shellLink.SetArguments(arguments);
-        shellLink.SetWorkingDirectory(workingDirectory);
-        if (!string.IsNullOrWhiteSpace(iconPath))
+        if (string.IsNullOrWhiteSpace(path))
         {
-            // No icon location means the system uses the target's own icon
-            // plus the shortcut overlay — the Explorer-native default.
-            shellLink.SetIconLocation(iconPath, 0);
+            return path;
         }
 
-        var persistFile = (System.Runtime.InteropServices.ComTypes.IPersistFile)shellLink;
-        persistFile.Save(shortcutPath, true);
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch
+        {
+            return path;
+        }
     }
-#endif
 
     private static ProcessTokenSnapshot GetCurrentProcessTokenSnapshot()
     {
@@ -1301,25 +1670,36 @@ public static class DragDropPermissionService
             using Process currentProcess = Process.GetCurrentProcess();
             if (explorer.SessionId != currentProcess.SessionId)
             {
-                return ProcessTokenSnapshot.Unknown(explorer.Id, explorer.ProcessName, "different-session");
+                return ProcessTokenSnapshot.Unknown(explorer.Id, "explorer", "different-session");
             }
 
-            IntPtr processHandle = DragDropPermissionNativeMethods.OpenProcess(ProcessQueryLimitedInformation, false, (uint)explorer.Id);
+            IntPtr processHandle = DragDropPermissionNativeMethods.OpenProcess(
+                ProcessQueryLimitedInformation,
+                false,
+                shellProcessId);
             if (processHandle == IntPtr.Zero)
             {
-                return ProcessTokenSnapshot.Unknown(explorer.Id, explorer.ProcessName, $"open-error:{Marshal.GetLastWin32Error()}");
+                return ProcessTokenSnapshot.Unknown(
+                    (int)shellProcessId,
+                    "explorer",
+                    $"open-error:{Marshal.GetLastWin32Error()}");
             }
 
             try
             {
-                ProcessTokenSnapshot snapshot = CreateProcessTokenSnapshot(explorer.Id, explorer.ProcessName, null, processHandle);
+                ProcessTokenSnapshot snapshot = CreateProcessTokenSnapshot(explorer.Id, "explorer", null, processHandle);
                 // Do not cache a token belonging to a shell that restarted
                 // during the probe, even if another Explorer is still alive.
                 IntPtr currentShellWindow = DragDropPermissionNativeMethods.GetShellWindow();
                 _ = DragDropPermissionNativeMethods.GetWindowThreadProcessId(currentShellWindow, out uint currentShellProcessId);
-                return currentShellWindow == shellWindow && currentShellProcessId == shellProcessId && !explorer.HasExited
+                // Query the same limited-access handle. Process.HasExited requests
+                // synchronize access, which can fail when the shell runs elevated.
+                const uint stillActive = 259;
+                return currentShellWindow == shellWindow && currentShellProcessId == shellProcessId &&
+                       DragDropPermissionNativeMethods.GetExitCodeProcess(processHandle, out uint exitCode) &&
+                       exitCode == stillActive
                     ? snapshot
-                    : ProcessTokenSnapshot.Unknown(explorer.Id, explorer.ProcessName, "shell-changed");
+                    : ProcessTokenSnapshot.Unknown(explorer.Id, "explorer", "shell-changed");
             }
             finally
             {
@@ -1383,7 +1763,7 @@ public static class DragDropPermissionService
         return value switch
         {
             int intValue => intValue,
-            string stringValue when int.TryParse(stringValue, out int parsed) => parsed,
+            string stringValue when int.TryParse(stringValue, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed) => parsed,
             _ => null
         };
     }
@@ -1559,58 +1939,4 @@ public static class DragDropPermissionService
     // Token-integrity and relaunch entry points with their marshaling
     // structures live in DeskCue.Platform.DragDropPermissionNativeMethods.
 
-#if !DESKCUE_NATIVE_AOT
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct Win32FindDataW
-    {
-        public uint dwFileAttributes;
-        public long ftCreationTime;
-        public long ftLastAccessTime;
-        public long ftLastWriteTime;
-        public uint nFileSizeHigh;
-        public uint nFileSizeLow;
-        public uint dwReserved0;
-        public uint dwReserved1;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-        public string cFileName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
-        public string cAlternateFileName;
-    }
-
-    [ComImport]
-    [Guid("00021401-0000-0000-C000-000000000046")]
-    private sealed class ShellLink
-    {
-    }
-
-    [ComImport]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    [Guid("000214F9-0000-0000-C000-000000000046")]
-    private interface IShellLinkW
-    {
-        void GetPath(
-            [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile,
-            int cchMaxPath,
-            IntPtr pfd,
-            uint fFlags);
-
-        void GetIDList(out IntPtr ppidl);
-        void SetIDList(IntPtr pidl);
-        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
-        void SetDescription(string pszName);
-        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
-        void SetWorkingDirectory(string pszDir);
-        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
-        void SetArguments(string pszArgs);
-        void GetHotkey(out short pwHotkey);
-        void SetHotkey(short wHotkey);
-        void GetShowCmd(out int piShowCmd);
-        void SetShowCmd(int iShowCmd);
-        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
-        void SetIconLocation(string pszIconPath, int iIcon);
-        void SetRelativePath(string pszPathRel, uint dwReserved);
-        void Resolve(IntPtr hwnd, uint fFlags);
-        void SetPath(string pszFile);
-    }
-#endif
 }

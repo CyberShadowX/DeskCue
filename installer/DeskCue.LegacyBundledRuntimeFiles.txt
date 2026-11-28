@@ -86,6 +86,12 @@ DeskCue.exe
 DeskCue.pdb
 DeskCue.pri
 DeskCue.runtimeconfig.json
+DeskCue.Settings.deps.json
+DeskCue.Settings.dll
+DeskCue.Settings.exe
+DeskCue.Settings.pdb
+DeskCue.Settings.pri
+DeskCue.Settings.runtimeconfig.json
 DeskCue.ThumbnailProxy.exe
 DeskCue.Updater.deps.json
 DeskCue.Updater.dll
@@ -569,6 +575,7 @@ WindowsBase.dll
 WinRT.Runtime.dll
 WinUIEdit.dll
 WinUIEx.dll
+onnxruntime.dll
 workloads.365.json
 workloads.j32.json
 workloads.json

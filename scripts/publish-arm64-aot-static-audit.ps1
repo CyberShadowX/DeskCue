@@ -29,6 +29,8 @@ $publishDir = Join-Path $runRoot "publish"
 $symbolsDir = Join-Path $runRoot "symbols"
 $rustIntermediateDir = Join-Path $runRoot "rust-staging"
 $rustCargoTargetDir = Join-Path $runRoot "rust-target"
+$qjsIntermediateDir = Join-Path $runRoot "qjs-staging"
+$qjsObjDir = Join-Path $runRoot "qjs-obj"
 $logPath = Join-Path $runRoot "publish.log"
 $summaryPath = Join-Path $runRoot "summary.json"
 
@@ -188,6 +190,10 @@ function Get-PeImports {
             }
         }
     ) | Sort-Object -Unique
+    # A single unique import (the statically linked QuickJS module imports only
+    # KERNEL32.dll) comes back as a scalar string; force an array so the Count
+    # check holds under Set-StrictMode.
+    $imports = @($imports)
 
     if ($imports.Count -eq 0) {
         throw "No PE imports were found for '$Path'."
@@ -271,6 +277,7 @@ $commonProperties = @(
     "-p:DeskCueAotSmokeHarness=true",
     "-p:PublishAot=true",
     "-p:DeskCueRustNative=true",
+    "-p:DeskCueQjsNative=true",
     "-p:JsonSerializerIsReflectionEnabledByDefault=false",
     "-p:IlcUseEnvironmentalTools=true",
     "-p:SelfContained=true",
@@ -306,6 +313,8 @@ try {
         "--no-restore",
         "-p:DeskCueRustNativeIntermediateDir=$rustIntermediateDir",
         "-p:DeskCueRustNativeCargoTargetDir=$rustCargoTargetDir",
+        "-p:DeskCueQjsIntermediateDir=$qjsIntermediateDir",
+        "-p:DeskCueQjsObjDir=$qjsObjDir",
         "-p:PublishSingleFile=false",
         "-v:minimal"
     ) + $commonProperties
@@ -326,6 +335,12 @@ $nativeValidation = & (Join-Path $PSScriptRoot "build-rust-native.ps1") `
     -OutputDirectory $rustIntermediateDir `
     -ValidateOnly
 $runtimeAbiProbeExecuted = $nativeValidation.RuntimeProbeExecuted
+$qjsValidation = & (Join-Path $PSScriptRoot "build-qjs-native.ps1") `
+    -Platform ARM64 `
+    -Configuration Release `
+    -CrtLinkage Static `
+    -OutputDirectory $qjsIntermediateDir `
+    -ValidateOnly
 if ($processArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
     if (-not $runtimeAbiProbeExecuted) {
         throw "A native ARM64 audit must execute the target Rust ABI probe."
@@ -347,7 +362,8 @@ $requiredFiles = @(
     "DeskCue.Updater.exe",
     "DeskCue.ThumbnailProxy.exe",
     "DeskCue.pri",
-    "deskcue_native.dll"
+    "deskcue_native.dll",
+    "deskcue_qjs.dll"
 )
 foreach ($requiredFile in $requiredFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $publishDir $requiredFile) -PathType Leaf)) {
@@ -357,7 +373,8 @@ foreach ($requiredFile in $requiredFiles) {
 
 foreach ($moduleName in @(
         "DeskCue.ThumbnailProxy.exe",
-        "deskcue_native.dll")) {
+        "deskcue_native.dll",
+        "deskcue_qjs.dll")) {
     $matches = @(Get-ChildItem -LiteralPath $publishDir -Filter $moduleName -File -Recurse)
     $expectedPath = [System.IO.Path]::GetFullPath((Join-Path $publishDir $moduleName))
     if ($matches.Count -ne 1 -or
@@ -375,6 +392,14 @@ $nativePublishSha256 =
     (Get-FileHash -LiteralPath (Join-Path $publishDir "deskcue_native.dll") -Algorithm SHA256).Hash
 if ($nativeStagingSha256 -cne $nativePublishSha256) {
     throw "ARM64 published Rust module does not match this run's isolated staging output."
+}
+
+$qjsStagingSha256 =
+    (Get-FileHash -LiteralPath (Join-Path $qjsIntermediateDir "deskcue_qjs.dll") -Algorithm SHA256).Hash
+$qjsPublishSha256 =
+    (Get-FileHash -LiteralPath (Join-Path $publishDir "deskcue_qjs.dll") -Algorithm SHA256).Hash
+if ($qjsStagingSha256 -cne $qjsPublishSha256) {
+    throw "ARM64 published QuickJS module does not match this run's isolated staging output."
 }
 
 $pdbFiles = @(Get-ChildItem -LiteralPath $publishDir -Filter "*.pdb" -File -Recurse)
@@ -395,7 +420,8 @@ foreach ($requiredSymbol in @(
         "DeskCue.pdb",
         "DeskCue.Updater.pdb",
         "DeskCue.ThumbnailProxy.pdb",
-        "deskcue_native.pdb")) {
+        "deskcue_native.pdb",
+        "deskcue_qjs.pdb")) {
     if (-not ($symbolFiles | Where-Object Name -eq $requiredSymbol)) {
         throw "ARM64 symbols are missing '$requiredSymbol'."
     }
@@ -428,7 +454,8 @@ $peResults = @(
             "DeskCue.exe",
             "DeskCue.Updater.exe",
             "DeskCue.ThumbnailProxy.exe",
-            "deskcue_native.dll")) {
+            "deskcue_native.dll",
+            "deskcue_qjs.dll")) {
         $path = Join-Path $publishDir $fileName
         $machine = Get-PeMachine -Path $path
         if ($machine -ne $expectedMachine) {
@@ -526,6 +553,15 @@ $summary = [ordered]@{
         contractValidation = $nativeValidation.ContractValidation
         stagingSha256 = $nativeStagingSha256
         publishSha256 = $nativePublishSha256
+        publishMatchesStaging = $true
+    }
+    qjsNative = [ordered]@{
+        abiVersion = $qjsValidation.AbiVersion
+        crtLinkage = $qjsValidation.CrtLinkage
+        requiredExports = @($qjsValidation.RequiredExports)
+        machine = $qjsValidation.MachineHex
+        stagingSha256 = $qjsStagingSha256
+        publishSha256 = $qjsPublishSha256
         publishMatchesStaging = $true
     }
 }

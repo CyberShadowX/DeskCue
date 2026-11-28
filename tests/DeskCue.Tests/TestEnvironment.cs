@@ -16,6 +16,9 @@ internal static class TestEnvironment
     [ModuleInitializer]
     internal static void Initialize()
     {
+        Environment.SetEnvironmentVariable(DeskCueDataPathService.DevelopmentRootEnvironmentVariable, ApplicationRoot);
         DeskCueDataPathService.InitializeForTests(ApplicationRoot);
+        DeviceIdentity.DataRootOverride = DeskCueDataPathService.Current.DataDirectory;
+        DeskCue.App.TestLogFilePathOverride = DeskCueDataPathService.Current.LogFilePath;
     }
 }

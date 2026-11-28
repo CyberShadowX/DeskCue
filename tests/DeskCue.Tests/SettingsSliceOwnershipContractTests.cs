@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DeskCue.Models;
@@ -28,7 +28,7 @@ public sealed class SettingsSliceOwnershipContractTests
     [Fact]
     public void EverySlice_IsExposedAsGetOnlyAndJsonIgnored()
     {
-        Assert.Equal(13, SliceProperties.Length);
+        Assert.Equal(14, SliceProperties.Length);
         Assert.All(SliceProperties, p =>
         {
             Assert.False(p.CanWrite, $"{p.Name} must be get-only");
@@ -39,16 +39,9 @@ public sealed class SettingsSliceOwnershipContractTests
     [Fact]
     public void EveryFacadeProperty_MapsToExactlyOneSliceProperty()
     {
-        // 241 = batch-51 level (236) plus widgetGroupSwitchAnimationStyle
-        // (group member-switch transition style) plus
-        // musicHideTimelineWhenUnavailable (music timeline-row hiding) plus
-        // fullyElevatedNoticeAcknowledgedUtcTicks (one-time
-        // fully-elevated-desktop notice ack; nullable long, schema v15)
-        // plus the parallel update-UX batch's showReleaseNotesAfterUpdate
-        // and lastRunVersion.
-        // +2 = autoDownloadUpdates + showUpdateToastNotification (background
-        // auto-download and update toasts).
-        Assert.Equal(243, FacadeProperties.Length);
+        int totalSlicePropertyCount = SliceProperties.Sum(
+            s => s.PropertyType.GetProperties(BindingFlags.Instance | BindingFlags.Public).Length);
+        Assert.Equal(totalSlicePropertyCount, FacadeProperties.Length);
 
         foreach (PropertyInfo facade in FacadeProperties)
         {
@@ -224,19 +217,25 @@ public sealed class SettingsSliceOwnershipContractTests
     private static readonly IReadOnlyDictionary<string, int> FacadeAccessManifest =
         new Dictionary<string, int>(StringComparer.Ordinal)
     {
-        ["src/DeskCue/App.AotHotkeySmoke.cs"] = 2,
-        ["src/DeskCue/App.AotManagedUiSmoke.cs"] = 6,
-        ["src/DeskCue/App.AotTodoNotificationActivationSmoke.cs"] = 5,
-        ["src/DeskCue/App.AotTodoNotificationForwardingSmoke.cs"] = 4,
-        ["src/DeskCue/App.AotTodoNotificationSurfaceSmoke.cs"] = 5,
-        ["src/DeskCue/App.AotTodoNotificationUserClickSmoke.cs"] = 8,
-        ["src/DeskCue/App.AotTodoRecurrenceReminderSmoke.cs"] = 6,
-        ["src/DeskCue/App.AotWeatherSettingsPersistenceSmoke.cs"] = 17,
-        ["src/DeskCue/App.AotWeatherSurfacePersistenceSmoke.cs"] = 17,
         ["src/DeskCue/App.DiagnosticsBundle.cs"] = 6,
         ["src/DeskCue/App.ImmediateHiddenWorkingSetTrim.cs"] = 2,
         ["src/DeskCue/App.Tray.cs"] = 3,
         ["src/DeskCue/App.xaml.cs"] = 36,
+        // Layout-write facade (batch R2/R5/R9): 10 = R2's eight plus the
+        // switch-animation default write (R5) plus the groups master switch
+        // the restore-defaults command carries (R9 — snapshots strip the
+        // layout domain, so the reset rides ApplyGroupNavigationDefaults).
+        ["src/DeskCue/Services/InProcessSettingsWidgetActions.cs"] = 10,
+        // Capsule override resetter (batch R2): 8 = Widgets/WidgetGroups
+        // scans shared by the host mirror and the main-process executor.
+        ["src/DeskCue/Services/CapsuleOverrideResetter.cs"] = 8,
+        // Settings host (batch 3c-3b): 8 = the reload bridge diffing theme
+        // (3 fields), language, and nothing else against the pre-reload
+        // state to decide which host-side replay to run. Deep review R13-3
+        // (+3): the search-hotkey controller's local mirror computations
+        // (Search gesture 2 fields + main activation kind/modifiers/key)
+        // replaced per-keystroke pipe round trips.
+        ["src/DeskCue/App.SettingsHost.cs"] = 11,
         ["src/DeskCue/Controls/DesktopOrganizationPreviewCard.xaml.cs"] = 11,
         ["src/DeskCue/Controls/DesktopOrganizationTaskView.Appearance.cs"] = 1,
         ["src/DeskCue/Controls/DesktopOrganizationTaskView.xaml.cs"] = 1,
@@ -247,7 +246,6 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskCue/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs"] = 16,
         ["src/DeskCue/Controls/WidgetContents/FileSurfaceContent.xaml.cs"] = 5,
         ["src/DeskCue/Controls/WidgetContents/QuickCaptureSurfaceContent.xaml.cs"] = 6,
-        ["src/DeskCue/Controls/WidgetContents/SearchWidgetContent.xaml.cs"] = 6,
         ["src/DeskCue/Controls/WidgetContents/TodoWidgetContent.Menus.cs"] = 1,
         ["src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml.cs"] = 1,
         ["src/DeskCue/Controls/WidgetShell.xaml.cs"] = 2,
@@ -257,6 +255,10 @@ public sealed class SettingsSliceOwnershipContractTests
         // 5 = legacy 4 + DesktopDoubleClickEnabled read backing the hook
         // watchdog's HookProbeWanted gate (activation service line 122).
         ["src/DeskCue/Services/DesktopDoubleClickActivationService.cs"] = 5,
+        // Hotkey facade: 1 = the desktop double-click no-service fallback
+        // writing the preference directly, exactly the passthrough the
+        // settings window used inline before the facade.
+        ["src/DeskCue/Services/InProcessSettingsHotkeyActions.cs"] = 1,
         // TodoSettingsCoordinator reads Settings.Widgets once in the
         // reminder-reconcile change guard: the Todo widget id set has no
         // slice projection, and watching it keeps external widget deletions
@@ -272,7 +274,10 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskCue/Services/DirectStartupService.cs"] = 2,
         ["src/DeskCue/Services/DragDropPermissionService.cs"] = 3,
         ["src/DeskCue/Services/EverythingSearchService.cs"] = 12,
-        ["src/DeskCue/Services/FeatureWidgetSettings.cs"] = 13,
+        // +2: the missing-dictionary-key fallback reads the widgets list and
+        // deleted ids to decide whether a feature widget is live (the list
+        // IS the enabled state for never-authored keys).
+        ["src/DeskCue/Services/FeatureWidgetSettings.cs"] = 15,
         ["src/DeskCue/Services/FileWidgetFolderOpenBehaviorNames.cs"] = 1,
         ["src/DeskCue/Services/FileWidgetIconLayout.cs"] = 6,
         // +1 each: the watchdog chord heartbeat reads the enabled flag once
@@ -283,13 +288,18 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskCue/Services/LocalizationService.cs"] = 3,
         ["src/DeskCue/Services/ManagedStorageDesktopShortcutService.cs"] = 12,
         ["src/DeskCue/Services/PerformanceSettingsPolicy.cs"] = 78,
-        ["src/DeskCue/Services/QuickCaptureClipboardService.cs"] = 6,
         ["src/DeskCue/Services/SearchEngineService.cs"] = 7,
         ["src/DeskCue/Services/SearchHotkeyService.cs"] = 13,
         ["src/DeskCue/Services/SearchResultActionService.cs"] = 2,
         ["src/DeskCue/Services/SettingsMigrationService.cs"] = 55,
-        ["src/DeskCue/Services/SettingsSearchCatalog.cs"] = 25,
-        ["src/DeskCue/Services/SettingsService.cs"] = 613,
+        // Generated localization-key string literals only ("Settings.TextSize.*",
+        // "Settings.DefaultWidth.*", etc.), not runtime facade reads.
+        ["src/DeskCue/Services/SettingsSearchCatalog.cs"] = 29,
+        // +5: the appearance-preview apply preserves the runtime markers and the
+// layout domain before the preview broadcast (batch 3d follow-up).
+        // +3: the appearance-preview swap preserves the onboarding markers too
+        // (batch R7).
+        ["src/DeskCue/Services/SettingsService.cs"] = 621,
         ["src/DeskCue/Services/ThemeService.cs"] = 11,
         ["src/DeskCue/Views/SettingsSections/DisplaySettingsSection.xaml.cs"] = 14,
         ["src/DeskCue/Services/TodoReminderService.cs"] = 8,

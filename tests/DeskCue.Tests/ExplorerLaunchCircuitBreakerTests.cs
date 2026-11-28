@@ -159,7 +159,7 @@ public sealed class ExplorerLaunchCircuitBreakerTests
     public void AotShellSmoke_DirectExplorerLaunch_IsNotGatedByTheBreaker()
     {
         string smoke = File.ReadAllText(TestPaths.FromRepository(
-            "src/DeskCue/App.AotShellSmoke.cs"));
+            "tests/DeskCue.AotSmoke/App.AotShellSmoke.cs"));
 
         Assert.Contains("ExplorerShellLaunchService.TryOpen(", smoke, StringComparison.Ordinal);
         Assert.DoesNotContain("ExplorerLaunchCircuitBreaker", smoke, StringComparison.Ordinal);

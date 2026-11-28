@@ -15,6 +15,8 @@ public sealed partial class TodoWidgetContent
     private FrameworkElement? _heightMeasurementRow;
     private readonly HashSet<TodoItemViewModel> _heightObservedItems = [];
 
+    private void PreferredHeightSection_SizeChanged(object sender, SizeChangedEventArgs args) => InvalidatePreferredHeight();
+
     private void InvalidatePreferredHeight() => PreferredHeightInvalidated?.Invoke(this, EventArgs.Empty);
 
     private void RefreshHeightSubscriptions(bool detachOnly = false)
@@ -46,15 +48,20 @@ public sealed partial class TodoWidgetContent
         if (!IsLoaded || ViewModel is null || ViewModel.IsDetailPageOpen ||
             _isClosingDetail || _isInteractiveResizeActive || _isResponsiveLayoutTransitionActive ||
             _draggedTodoItemId is not null || _selectionPointerPressed ||
-            TodoInlineEditor.Visibility == Visibility.Visible || CustomDueDateOverlay.Visibility == Visibility.Visible ||
+            _isDisposed || HasActiveInlineOverlay ||
             !double.IsFinite(width) || width <= 0 || !double.IsFinite(maxHeight) || maxHeight <= 0)
             return false;
 
         // The live panel stays virtualized. Only this single connected row is measured unbounded vertically.
         if (_heightMeasurementRow is null)
         {
-            _heightMeasurementRow = (FrameworkElement)TodoListView.ItemTemplate.LoadContent();
-            _heightMeasurementRow.DataContextChanged -= TodoItem_DataContextChanged;
+            var row = (FrameworkElement)TodoListView.ItemTemplate.LoadContent();
+            if (FindVisualChild<Border>(row, "TodoItemRoot") is not { } itemRoot)
+            {
+                return false;
+            }
+            itemRoot.DataContextChanged -= TodoItem_DataContextChanged;
+            _heightMeasurementRow = row;
             _heightMeasurementRow.IsHitTestVisible = false;
             HeightMeasurementCanvas.Children.Add(_heightMeasurementRow);
             ExcludeMeasurementInteractions(HeightMeasurementCanvas);
@@ -72,7 +79,8 @@ public sealed partial class TodoWidgetContent
             return element.DesiredSize.Height;
         }
         double fixedHeight = RootGrid.Padding.Top + RootGrid.Padding.Bottom + 2 * RootGrid.RowSpacing
-            + Measure(ListHeaderArea, masterWidth) + Measure(ListFooterArea, masterWidth)
+            + Measure(ListHeaderArea, masterWidth) + Measure(OverdueSectionBar, masterWidth)
+            + Measure(ListFooterArea, masterWidth)
             + TodoListView.Padding.Top + TodoListView.Padding.Bottom;
         double rowsHeight = TodoListView.Header is FrameworkElement header ? Measure(header, rowWidth) : 0;
         if (ViewModel.VisibleItems.Count == 0)

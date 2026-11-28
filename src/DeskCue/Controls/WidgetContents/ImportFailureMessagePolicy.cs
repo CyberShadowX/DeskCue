@@ -1,4 +1,5 @@
 using DeskCue.Services;
+using DeskCue.Services.DragDrop;
 
 namespace DeskCue.Controls.WidgetContents;
 
@@ -19,6 +20,11 @@ internal static class ImportFailureMessagePolicy
         int requestedCount,
         string? singleItemPath)
     {
+        if (exception is StoreVirtualizedDestinationException)
+        {
+            return ("Widget.DropBlocked.StoreVirtualizedAppData", []);
+        }
+
         if (exception is OrganizerService.MappedFolderUnavailableException)
         {
             return ("Widget.Import.MappedFolderUnavailable", []);

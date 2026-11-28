@@ -35,6 +35,13 @@ public enum DeskCueFeedbackDiagnosticsStatus
     Failed,
 }
 
+public sealed record DeskCueFeedbackMessage(
+    [property: JsonPropertyName("id")] long Id,
+    [property: JsonPropertyName("author_role")] string AuthorRole,
+    [property: JsonPropertyName("author_nickname")] string? AuthorNickname,
+    [property: JsonPropertyName("content")] string Content,
+    [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt);
+
 public sealed record DeskCueFeedbackItem(
     [property: JsonPropertyName("id")] long Id,
     [property: JsonPropertyName("type")] string Type,
@@ -43,7 +50,26 @@ public sealed record DeskCueFeedbackItem(
     [property: JsonPropertyName("reply")] string? Reply,
     [property: JsonPropertyName("app_version")] string? AppVersion,
     [property: JsonPropertyName("channel")] string? Channel,
-    [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt);
+    [property: JsonPropertyName("created_at")] DateTimeOffset CreatedAt,
+    [property: JsonPropertyName("messages")] IReadOnlyList<DeskCueFeedbackMessage>? Messages = null);
+
+public sealed record DeskCueFeedbackReplyResult(
+    bool Ok,
+    DeskCueFeedbackMessage? Message,
+    int? RetryAfterMinutes,
+    string? Error)
+{
+    public static DeskCueFeedbackReplyResult Success(DeskCueFeedbackMessage message) =>
+        new(true, message, null, null);
+    public static DeskCueFeedbackReplyResult RateLimited(int retryAfterMinutes) =>
+        new(false, null, retryAfterMinutes, "rate_limited");
+    public static DeskCueFeedbackReplyResult Rejected(string error) =>
+        new(false, null, null, error);
+    public static DeskCueFeedbackReplyResult NetworkFailure() =>
+        new(false, null, null, "network");
+    public static DeskCueFeedbackReplyResult InvalidContent() =>
+        new(false, null, null, "content_too_short");
+}
 
 public sealed record DeskCueFeedbackMineResult(bool Ok, IReadOnlyList<DeskCueFeedbackItem> Items)
 {
@@ -52,9 +78,9 @@ public sealed record DeskCueFeedbackMineResult(bool Ok, IReadOnlyList<DeskCueFee
 
 /// <summary>
 /// Anonymous in-app feedback client for the deskbox.fun feedback API.
-/// Submit → https://deskbox.fun/stats/api/feedback, then optionally attach the
+/// Submit → https://api.deskbox.fun/stats/api/feedback, then optionally attach the
 /// privacy-filtered diagnostics bundle; "my feedback" lists prior submissions
-/// plus official replies keyed by the persisted anonymous client id.
+/// plus multi-turn replies keyed by the persisted anonymous client id.
 /// The submit cooldown is tracked locally as a UTC unix-seconds timestamp that
 /// is written only on a successful submission (#449): it survives restarts
 /// unambiguously, never arms on failed/limited attempts, and lets the client
@@ -67,20 +93,26 @@ public sealed partial class FeedbackService
     // remain available to the retained service tests and future owned adapters.
     public const string DefaultApiBaseUrl = "";
     private const int MinContentLength = 10;
+    private const int MinReplyLength = 2;
     private const int MaxContentLength = 2000;
     private const int MaxDiagnosticsBytes = 5 * 1024 * 1024;
 
-    /// <summary>Intended submit cooldown window, matching the server's default
-    /// and the user-facing "already submitted within N minutes" message.</summary>
-    private const int CooldownWindowMinutes = 10;
+    /// <summary>Intended submit cooldown window, matching the server's 5-minute
+    /// per-thread cooldown and the user-facing rate-limit prompt.</summary>
+    private const int CooldownWindowMinutes = 5;
 
     /// <summary>Clock-skew tolerance before the client declares the server's
     /// per-id rate state stale and rotates the anonymous id (#449).</summary>
     private const int StaleServerRateStateGraceMinutes = 5;
 
-    /// <summary>Upper bound on a server-claimed window the client is willing to
-    /// honor when proving staleness; the product window is minutes-scale.</summary>
+    /// <summary>Upper bound on a short-window server claim the client honors
+    /// when proving staleness. Note: <c>retry_after_minutes &gt;= 60</c> is the
+    /// server's 24-hour rolling daily cap (10 threads / 24h) and is checked
+    /// against a full 24-hour window so legitimate active users never have
+    /// their anonymous history rotated away.</summary>
     private const int MaxTrustedServerWindowMinutes = 60;
+    private const int DailyCapRetryAfterMinutes = 60;
+    private const int DailyCapWindowMinutes = 24 * 60;
 
     private const string ClientStateFileName = "feedback-client-id.txt";
     private const string CooldownStateFileName = "feedback-last-submit.txt";
@@ -105,7 +137,15 @@ public sealed partial class FeedbackService
         string? cooldownStateFilePath = null,
         Func<DateTimeOffset>? utcClock = null)
     {
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        _httpClient = httpClient ?? new HttpClient(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(1),
+            AutomaticDecompression = System.Net.DecompressionMethods.All
+        })
+        {
+            Timeout = TimeSpan.FromSeconds(60)
+        };
         _apiBaseUrl = apiBaseAddress ?? DefaultApiBaseUrl;
         _clientStateFilePath = clientStateFilePath ?? Path.Combine(
             DeskCueDataPathService.Current.DataDirectory,
@@ -117,11 +157,19 @@ public sealed partial class FeedbackService
         _localeProvider = localeProvider ?? (() => CultureInfo.CurrentUICulture.Name);
         _appVersion = appVersion ?? ResolveAppVersion();
         _utcClock = utcClock ?? (static () => DateTimeOffset.UtcNow);
+        if (httpClient is null)
+        {
+            _httpClient.DefaultRequestHeaders.TryAddWithoutValidation(
+                "User-Agent",
+                $"DeskCue/{_appVersion} (https://github.com/CyberShadowX/DeskCue)");
+        }
     }
 
     /// <summary>Stable anonymous identifier: SHA-256 of a one-time random GUID,
-    /// persisted next to the app data so reinstall keeps a new identity.</summary>
-    public string ClientId => _clientId ??= LoadOrCreateClientId();
+    /// persisted next to the app data so reinstall keeps a new identity.
+    /// Re-checks the persisted file so companion processes (e.g. --settings and
+    /// the main host uploading diagnostics) stay aligned if the id rotates.</summary>
+    public string ClientId => GetCurrentClientId();
 
     public bool IsConfigured => !string.IsNullOrWhiteSpace(_apiBaseUrl);
 
@@ -152,10 +200,15 @@ public sealed partial class FeedbackService
                 Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes)));
         }
 
-        DeskCueFeedbackSubmissionResult result = await SubmitCoreAsync(
+        (DeskCueFeedbackSubmissionResult result, string? rateLimitScope) = await SubmitCoreAsync(
             kind, trimmed, includeDiagnostics, cancellationToken);
 
+        // Never rotate ClientId on an IP-scoped rate limit (shared NAT/office IP
+        // or recent web submission): rotating the anonymous id cannot bypass an
+        // IP window and would permanently forfeit the user's "My feedback" thread
+        // history and multi-turn reply ownership.
         if (!result.Ok &&
+            !string.Equals(rateLimitScope, "ip", StringComparison.OrdinalIgnoreCase) &&
             result.RetryAfterMinutes is int serverRetryAfterMinutes &&
             IsServerRateStateProvablyStale(utcNow, serverRetryAfterMinutes))
         {
@@ -168,7 +221,7 @@ public sealed partial class FeedbackService
             // proven staleness above, so a legitimately open window on either
             // side can never trigger it.
             RotateClientId();
-            result = await SubmitCoreAsync(kind, trimmed, includeDiagnostics, cancellationToken);
+            (result, _) = await SubmitCoreAsync(kind, trimmed, includeDiagnostics, cancellationToken);
         }
 
         if (result.Ok)
@@ -180,7 +233,7 @@ public sealed partial class FeedbackService
         return result;
     }
 
-    private async Task<DeskCueFeedbackSubmissionResult> SubmitCoreAsync(
+    private async Task<(DeskCueFeedbackSubmissionResult Result, string? RateLimitScope)> SubmitCoreAsync(
         DeskCueFeedbackKind kind,
         string trimmedContent,
         bool includeDiagnostics,
@@ -208,20 +261,20 @@ public sealed partial class FeedbackService
             if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
             {
                 DeskCueFeedbackSubmitResponse? body = TryParseSubmitResponse(await ReadBodyAsync(response, cancellationToken));
-                int retryAfter = body?.RetryAfterMinutes is > 0 ? body.RetryAfterMinutes.Value : 10;
-                return DeskCueFeedbackSubmissionResult.RateLimited(retryAfter);
+                int retryAfter = body?.RetryAfterMinutes is > 0 ? body.RetryAfterMinutes.Value : CooldownWindowMinutes;
+                return (DeskCueFeedbackSubmissionResult.RateLimited(retryAfter), body?.Scope);
             }
 
             if ((int)response.StatusCode is < 200 or >= 300)
             {
                 DeskCueFeedbackSubmitResponse? body = TryParseSubmitResponse(await ReadBodyAsync(response, cancellationToken));
-                return DeskCueFeedbackSubmissionResult.Rejected(body?.Error ?? $"http_{(int)response.StatusCode}");
+                return (DeskCueFeedbackSubmissionResult.Rejected(body?.Error ?? $"http_{(int)response.StatusCode}"), null);
             }
 
             DeskCueFeedbackSubmitResponse? success = TryParseSubmitResponse(await ReadBodyAsync(response, cancellationToken));
             return success?.Ok == true && success.Id is > 0
-                ? DeskCueFeedbackSubmissionResult.Success(success.Id.Value)
-                : DeskCueFeedbackSubmissionResult.Rejected("invalid_response");
+                ? (DeskCueFeedbackSubmissionResult.Success(success.Id.Value), null)
+                : (DeskCueFeedbackSubmissionResult.Rejected("invalid_response"), null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -233,11 +286,11 @@ public sealed partial class FeedbackService
             // OperationCanceledException. It must read as a network failure;
             // rethrowing escapes the dialog's button deferral and wedges the
             // submit button forever (feedback #115).
-            return DeskCueFeedbackSubmissionResult.NetworkFailure();
+            return (DeskCueFeedbackSubmissionResult.NetworkFailure(), null);
         }
         catch (Exception)
         {
-            return DeskCueFeedbackSubmissionResult.NetworkFailure();
+            return (DeskCueFeedbackSubmissionResult.NetworkFailure(), null);
         }
     }
 
@@ -256,9 +309,13 @@ public sealed partial class FeedbackService
         {
             bytes = await File.ReadAllBytesAsync(archivePath, cancellationToken);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return DeskCueFeedbackDiagnosticsStatus.Failed;
         }
         catch (Exception)
         {
@@ -283,9 +340,13 @@ public sealed partial class FeedbackService
                 ? DeskCueFeedbackDiagnosticsStatus.Uploaded
                 : DeskCueFeedbackDiagnosticsStatus.Failed;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return DeskCueFeedbackDiagnosticsStatus.Failed;
         }
         catch (Exception)
         {
@@ -340,6 +401,73 @@ public sealed partial class FeedbackService
         }
     }
 
+    public async Task<DeskCueFeedbackReplyResult> PostReplyAsync(
+        long feedbackId,
+        string content,
+        CancellationToken cancellationToken = default)
+    {
+        if (feedbackId <= 0)
+        {
+            return DeskCueFeedbackReplyResult.Rejected("invalid_id");
+        }
+
+        string trimmed = (content ?? string.Empty).Trim();
+        if (trimmed.Length < MinReplyLength || trimmed.Length > MaxContentLength)
+        {
+            return DeskCueFeedbackReplyResult.InvalidContent();
+        }
+
+        string json = JsonSerializer.Serialize(
+            new DeskCueFeedbackReplyPayload(ClientId, trimmed),
+            FeedbackJsonContext.Default.FeedbackReplyPayload);
+        try
+        {
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post,
+                BuildUri($"feedback/{feedbackId}/messages"));
+            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken);
+
+            if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            {
+                DeskCueFeedbackReplyResponse? body = TryParseReplyResponse(
+                    await ReadBodyAsync(response, cancellationToken));
+                int retryAfter = body?.RetryAfterMinutes is > 0 ? body.RetryAfterMinutes.Value : 1;
+                return DeskCueFeedbackReplyResult.RateLimited(retryAfter);
+            }
+
+            if ((int)response.StatusCode is < 200 or >= 300)
+            {
+                DeskCueFeedbackReplyResponse? body = TryParseReplyResponse(
+                    await ReadBodyAsync(response, cancellationToken));
+                return DeskCueFeedbackReplyResult.Rejected(body?.Error ?? $"http_{(int)response.StatusCode}");
+            }
+
+            DeskCueFeedbackReplyResponse? success = TryParseReplyResponse(
+                await ReadBodyAsync(response, cancellationToken));
+            if (success?.Ok != true)
+            {
+                return DeskCueFeedbackReplyResult.Rejected("invalid_response");
+            }
+
+            DeskCueFeedbackMessage message = success.Message ??
+                new DeskCueFeedbackMessage(0, "op", null, trimmed, _utcClock());
+            return DeskCueFeedbackReplyResult.Success(message);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return DeskCueFeedbackReplyResult.NetworkFailure();
+        }
+        catch (Exception)
+        {
+            return DeskCueFeedbackReplyResult.NetworkFailure();
+        }
+    }
+
     private static async Task<string> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         try
@@ -357,7 +485,26 @@ public sealed partial class FeedbackService
         return _apiBaseUrl.EndsWith('/') ? _apiBaseUrl + relative : _apiBaseUrl + "/" + relative;
     }
 
-    private string LoadOrCreateClientId()
+    private string GetCurrentClientId()
+    {
+        if (TryReadPersistedClientId() is string persisted)
+        {
+            _clientId = persisted;
+            return persisted;
+        }
+
+        if (_clientId is not null)
+        {
+            return _clientId;
+        }
+
+        string clientId = MintClientId();
+        _clientId = clientId;
+        PersistClientId(clientId);
+        return clientId;
+    }
+
+    private string? TryReadPersistedClientId()
     {
         try
         {
@@ -369,12 +516,10 @@ public sealed partial class FeedbackService
         }
         catch (Exception)
         {
-            // Missing or unreadable state file: fall through and mint a new id.
+            // Missing or unreadable state file: caller falls back to in-memory or freshly minted id.
         }
 
-        string clientId = MintClientId();
-        PersistClientId(clientId);
-        return clientId;
+        return null;
     }
 
     /// <summary>Mints a fresh anonymous id and persists it, dropping the old
@@ -448,9 +593,11 @@ public sealed partial class FeedbackService
         }
 
         TimeSpan elapsed = utcNow - DateTimeOffset.FromUnixTimeSeconds(stored);
-        int claimedWindowMinutes = Math.Min(
-            Math.Max(serverRetryAfterMinutes, CooldownWindowMinutes),
-            MaxTrustedServerWindowMinutes);
+        int claimedWindowMinutes = serverRetryAfterMinutes >= DailyCapRetryAfterMinutes
+            ? DailyCapWindowMinutes
+            : Math.Min(
+                Math.Max(serverRetryAfterMinutes, CooldownWindowMinutes),
+                MaxTrustedServerWindowMinutes);
         return elapsed >= TimeSpan.FromMinutes(claimedWindowMinutes + StaleServerRateStateGraceMinutes);
     }
 
@@ -523,10 +670,39 @@ public sealed partial class FeedbackService
             "1.0.2";
     }
 
-    private static DeskCueFeedbackSubmitResponse? TryParseSubmitResponse(string json) =>
-        string.IsNullOrEmpty(json)
-            ? null
-            : JsonSerializer.Deserialize(json, FeedbackJsonContext.Default.FeedbackSubmitResponse);
+    private static DeskCueFeedbackSubmitResponse? TryParseSubmitResponse(string json)
+    {
+        if (string.IsNullOrEmpty(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize(json, FeedbackJsonContext.Default.FeedbackSubmitResponse);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static DeskCueFeedbackReplyResponse? TryParseReplyResponse(string json)
+    {
+        if (string.IsNullOrEmpty(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize(json, FeedbackJsonContext.Default.FeedbackReplyResponse);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     internal sealed record DeskCueFeedbackSubmitPayload(
         [property: JsonPropertyName("type")] string Type,
@@ -541,9 +717,20 @@ public sealed partial class FeedbackService
     internal sealed record DeskCueFeedbackMinePayload(
         [property: JsonPropertyName("client_id")] string ClientId);
 
+    internal sealed record DeskCueFeedbackReplyPayload(
+        [property: JsonPropertyName("client_id")] string ClientId,
+        [property: JsonPropertyName("content")] string Content);
+
     internal sealed record DeskCueFeedbackSubmitResponse(
         [property: JsonPropertyName("ok")] bool Ok,
         [property: JsonPropertyName("id")] long? Id,
+        [property: JsonPropertyName("error")] string? Error,
+        [property: JsonPropertyName("retry_after_minutes")] int? RetryAfterMinutes,
+        [property: JsonPropertyName("scope")] string? Scope = null);
+
+    internal sealed record DeskCueFeedbackReplyResponse(
+        [property: JsonPropertyName("ok")] bool Ok,
+        [property: JsonPropertyName("message")] DeskCueFeedbackMessage? Message,
         [property: JsonPropertyName("error")] string? Error,
         [property: JsonPropertyName("retry_after_minutes")] int? RetryAfterMinutes);
 
@@ -554,7 +741,9 @@ public sealed partial class FeedbackService
     [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
     [JsonSerializable(typeof(DeskCueFeedbackSubmitPayload), TypeInfoPropertyName = "FeedbackSubmitPayload")]
     [JsonSerializable(typeof(DeskCueFeedbackMinePayload), TypeInfoPropertyName = "FeedbackMinePayload")]
+    [JsonSerializable(typeof(DeskCueFeedbackReplyPayload), TypeInfoPropertyName = "FeedbackReplyPayload")]
     [JsonSerializable(typeof(DeskCueFeedbackSubmitResponse), TypeInfoPropertyName = "FeedbackSubmitResponse")]
+    [JsonSerializable(typeof(DeskCueFeedbackReplyResponse), TypeInfoPropertyName = "FeedbackReplyResponse")]
     [JsonSerializable(typeof(DeskCueFeedbackMineResponse), TypeInfoPropertyName = "FeedbackMineResponse")]
     private sealed partial class FeedbackJsonContext : JsonSerializerContext
     {

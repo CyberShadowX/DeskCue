@@ -1,4 +1,4 @@
-#ifndef DESKCUE_NATIVE_H
+﻿#ifndef DESKCUE_NATIVE_H
 #define DESKCUE_NATIVE_H
 
 #include <stdint.h>
@@ -141,6 +141,10 @@
 #define DESKCUE_EXPLORER_SHELL_LAUNCH_MAX_INPUT_CHARS 32767u
 #define DESKCUE_QUICK_ACCESS_MAX_INPUT_CHARS 32767u
 #define DESKCUE_RECYCLE_BIN_MAX_INPUT_CHARS 32767u
+// Deep review R17 (G2 audit): mirrors DESKCUE_MUSIC_VOLUME_MAX_INPUT_CHARS
+// in lib.rs and MusicVolumeNativeBackend — the header was the one of the
+// three mirror sites missing it.
+#define DESKCUE_MUSIC_VOLUME_MAX_INPUT_CHARS 32767u
 
 #define DESKCUE_NATIVE_UTF16_BUFFER_V1_SIZE_64 16u
 #define DESKCUE_NATIVE_UTF16_STRING_V1_SIZE_64 16u
