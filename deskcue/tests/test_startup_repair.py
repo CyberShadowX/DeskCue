@@ -79,6 +79,18 @@ def xml(*, canonical=False, **changes):
     return ET.tostring(task, encoding="unicode")
 
 
+LOAD_PURE_HELPER = r'''
+# Load production functions without invoking native scheduler operations.
+$inert = @{
+    TaskQuery = { throw 'No query' }; TaskRegister = { throw 'No register' }
+    TaskDelete = { throw 'No delete' }; ProcessProbe = { throw 'No process lookup' }
+    ContractFactory = { throw 'Inert initialization only' }; Validator = { throw 'No validate' }
+}
+$null = . (Join-Path $SourceRoot 'tools/Repair-DeskCueStartup.ps1') -Operations $inert `
+    -CurrentUserSid 'S-1-5-21-111-222-333-500' -CurrentUserName 'Synthetic'
+'''
+
+
 HARNESS = r'''
 param($ConfigPath, $ScriptPath)
 $ErrorActionPreference = 'Stop'
@@ -186,6 +198,50 @@ class StartupRepairTests(unittest.TestCase):
         self.assertEqual(result["Result"]["Status"], "Preview")
         self.assert_untouched(result, xml())
         self.assertFalse((self.path / "evidence").exists())
+
+    def test_pure_helper_lock_validates_every_graph_before_selecting_a_rid(self):
+        legacy = "net10.0-windows7.0"
+        current = "net10.0-windows10.0.22621"
+        both = {current: {}, current + "/win-x64": {}, current + "/win-arm64": {}}
+        accepted = {"legacy": legacy, "current": current}
+        cases = {
+            "legacy": {legacy: {}}, "current": both,
+            "missing-arm64": {current: {}, current + "/win-x64": {}},
+            "extra-graph": {**both, current + "/win-x86": {}},
+            "extra-count-key": {**both, "Count": 3},
+            "mixed-layout": {**both, legacy: {}},
+            "neutral-package": {legacy: {"Package": {"type": "Direct"}}},
+            "arm64-package": {**both, current + "/win-arm64": {"Package": {"type": "Direct"}}},
+            "nonempty-count": {**both, current + "/win-x64": {"Count": 0}},
+            "invalid-graph": {**both, current + "/win-x64": []},
+        }
+        for name, graphs in cases.items():
+            (self.path / (name + ".json")).write_text(json.dumps({"version": 1, "dependencies": graphs}),
+                                                     encoding="utf-8")
+        harness = self.path / "probe-locks.ps1"
+        harness.write_text("param($SourceRoot, $Fixtures)\n$ErrorActionPreference = 'Stop'\n" + LOAD_PURE_HELPER + r'''
+$results = foreach ($file in Get-ChildItem -LiteralPath $Fixtures -Filter '*.json') {
+    foreach ($rid in @('win-x64', 'win-arm64')) {
+        try { $lock = Get-PureHelperRestoreLock -Path $file.FullName -Rid $rid }
+        catch { $lock = $null }
+        [PSCustomObject]@{ name = $file.BaseName; rid = $rid; lock = $lock }
+    }
+}
+ConvertTo-Json -Depth 8 -InputObject @($results)
+''', encoding="utf-8")
+        process = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(harness),
+                                  str(ROOT), str(self.path)], capture_output=True, text=True, encoding="utf-8",
+                                 env=dict(os.environ, TEMP=str(self.path), TMP=str(self.path)), timeout=30)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        results = {(row["name"], row["rid"]): row["lock"] for row in json.loads(process.stdout)}
+        for name in cases:
+            for rid in ("win-x64", "win-arm64"):
+                with self.subTest(case=name, rid=rid):
+                    expected = None
+                    if name in accepted:
+                        framework = accepted[name]
+                        expected = {"version": 1, "dependencies": {framework: {}, framework + "/" + rid: {}}}
+                    self.assertEqual(results[name, rid], expected)
 
     def test_success_creates_validates_then_deletes_and_saves_backup_journal(self):
         result = self.run_case()
@@ -424,18 +480,7 @@ class StartupPureContractTests(unittest.TestCase):
         cls.run_root = COMMON / ".artifacts/elevation-controller/task2" / ("pure-" + uuid.uuid4().hex)
         cls.run_root.mkdir(parents=True)
         build = cls.run_root / "build.ps1"
-        build.write_text(r'''
-param($SourceRoot, $RunRoot)
-$ErrorActionPreference = 'Stop'
-# Dot-source with a COMPLETE inert operation set, then test the actual pure
-# builder function. No native query/register/delete operation is reachable.
-$inert = @{
-    TaskQuery = { throw 'Synthetic query must not run' }; TaskRegister = { throw 'No register' }
-    TaskDelete = { throw 'No delete' }; ProcessProbe = { throw 'No process lookup' }
-    ContractFactory = { throw 'Inert initialization only' }; Validator = { throw 'No validate' }
-}
-$null = . (Join-Path $SourceRoot 'tools/Repair-DeskCueStartup.ps1') -Operations $inert `
-    -CurrentUserSid 'S-1-5-21-111-222-333-500' -CurrentUserName 'Synthetic'
+        build.write_text("param($SourceRoot, $RunRoot)\n$ErrorActionPreference = 'Stop'\n" + LOAD_PURE_HELPER + r'''
 $portable = Join-Path $local.Paths.DotNetRoot 'dotnet.exe'
 $shared = if (Test-Path -LiteralPath $portable -PathType Leaf) { '' }
     elseif ($env:DOTNET_ROOT -and (Test-Path -LiteralPath (Join-Path $env:DOTNET_ROOT 'dotnet.exe') -PathType Leaf)) {

@@ -191,6 +191,28 @@ function Invoke-Scheduler([scriptblock]$Action) {
         }
     }
 }
+function Get-PureHelperRestoreLock([string]$Path, [ValidateSet('win-x64', 'win-arm64')][string]$Rid) {
+    $lock = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -AsHashtable
+    $graphs = $lock['dependencies']
+    if (-not [object]::Equals($lock['version'], 1L) -or $graphs -isnot [Collections.IDictionary]) {
+        throw 'Unsupported pure probe lock file.'
+    }
+    $framework = 'net10.0-windows7.0'
+    $expected = @($framework)
+    if (-not $graphs.Contains($framework)) {
+        $framework = 'net10.0-windows10.0.22621'
+        $expected = @($framework, "$framework/win-x64", "$framework/win-arm64")
+    }
+    if ($graphs.psbase.Count -ne $expected.Count) { throw 'Unexpected pure probe lock graphs.' }
+    foreach ($name in $expected) {
+        $graph = $graphs[$name]
+        if ($graph -isnot [Collections.IDictionary] -or $graph.psbase.Count -ne 0) {
+            throw "Expected an empty pure probe lock graph for '$name'."
+        }
+    }
+    # Validate even unselected graphs before projecting the lock to this host.
+    return [ordered]@{ version = 1; dependencies = [ordered]@{ $framework = @{}; "$framework/$Rid" = @{} } }
+}
 function Initialize-PureHelper([string]$SharedDotnet = '') {
     $run = Join-Path $local.CanonicalRoot ('.artifacts/startup-repair-helper/' + [Guid]::NewGuid().ToString('N'))
     $helperEnv = Get-DeskCueLocalEnvironment -SourceRoot $source -RunRoot $run
@@ -209,15 +231,10 @@ function Initialize-PureHelper([string]$SharedDotnet = '') {
         'X64' { 'x64' }; 'Arm64' { 'ARM64' }; default { throw 'Only x64/ARM64 hosts are supported.' }
     }
     $rid = 'win-' + $arch.ToLowerInvariant()
-    # The tracked neutral probe lock has no packages. Add only a selected empty
-    # RID graph in private scratch; no dependency resolution or source lock edit.
-    $lock = Get-Content -LiteralPath (Join-Path (Split-Path $project) 'packages.lock.json') -Raw | ConvertFrom-Json -AsHashtable
-    if ($lock.dependencies.Count -ne 1 -or -not $lock.dependencies.ContainsKey('net10.0-windows7.0') -or
-        $lock.dependencies['net10.0-windows7.0'].Count -ne 0) { throw 'Pure probe lock graph changed; review helper restore.' }
-    $lock.dependencies['net10.0-windows7.0/' + $rid] = @{}
+    $lock = Get-PureHelperRestoreLock -Path (Join-Path (Split-Path $project) 'packages.lock.json') -Rid $rid
     $lockPath = Join-Path $run 'packages.lock.json'
     [IO.File]::WriteAllText($lockPath, ($lock | ConvertTo-Json -Depth 10), $utf8)
-    $props = @("-p:Platform=$arch", "-p:RuntimeIdentifier=$rid",
+    $props = @("-p:Platform=$arch", "-p:RuntimeIdentifier=$rid", "-p:RuntimeIdentifiers=$rid",
                ('-p:BaseIntermediateOutputPath=' + (Join-Path $run 'obj/')), "-p:NuGetLockFilePath=$lockPath")
     Invoke-WithDeskCueEnvironment -Values $helperEnv.ProcessValues -Operation {
         $version = & $dotnet --version
