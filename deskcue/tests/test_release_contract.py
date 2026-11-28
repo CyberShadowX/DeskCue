@@ -50,7 +50,7 @@ class ReleaseContractTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "deskcue").mkdir()
-        (self.root / "deskcue/brand.py").write_text("# fixture recipe\n", encoding="utf-8")
+        (self.root / "deskcue/brand.py").write_bytes(b"# fixture recipe\n")
         self.commit = "a" * 40
         self.config = {
             "schemaVersion": 1, "productName": "DeskCue",
@@ -442,7 +442,7 @@ class ReleaseContractTests(unittest.TestCase):
         self.fake_dotnet.write_text("@exit /b 19\n", encoding="ascii")
         self.fake_iscc = self.root / "unused-iscc.cmd"
         self.fake_iscc.write_text("@exit /b 27\n", encoding="ascii")
-        for args in [("init", "-b", "main"), ("add", "."),
+        for args in [("init", "-b", "main"), ("config", "core.autocrlf", "true"), ("add", "."),
                      ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")]:
             subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
         self.release_root = self.root / ".artifacts/deskcue-release/win-x64"
@@ -563,6 +563,8 @@ class ReleaseContractTests(unittest.TestCase):
                                   capture_output=True, text=True, encoding="utf-8", check=True).stdout
         paths = [Path(line.removeprefix("worktree ")) for line in worktrees.splitlines() if line.startswith("worktree ")]
         frozen = next(path for path in paths if path != self.root)
+        source_bytes = subprocess.check_output(["git", "-C", str(self.root), "show", "HEAD:DeskCue.sln"])
+        self.assertEqual((frozen / "DeskCue.sln").read_bytes(), source_bytes)
         relative = frozen.relative_to(self.root)
         self.assertEqual(relative.parts[:2], (".artifacts", "b"))
         self.assertEqual(len(relative.parts), 3)

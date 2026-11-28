@@ -14,6 +14,10 @@ The local tool bootstrap verified the Microsoft SDK archive, Rust 1.96.0 and
 Inno Setup 6.7.3. The template contract and localization checks covered 13
 languages. The fork uses its own application artwork and GitHub catalog endpoints.
 The retail contract checks the QuickJS engine, its license and its native ABI.
+An isolated x64 pass ran all 7,825 application tests. A separate run exposed
+a test that read the live keyboard during a synthetic file drop. The copy test
+now supplies its intended operation explicitly. Retail builds check out source
+with LF so that the files shipped as licenses match the bytes in Git.
 
 ## 2026-10-31 · DeskCue 1.5.9.7 startup elevation repair
 

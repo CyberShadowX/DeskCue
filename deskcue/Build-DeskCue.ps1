@@ -175,7 +175,8 @@ try {
     Assert-SafeDeskCuePath $repoRoot $frozenRoot
     New-Item -ItemType Directory -Path $shortSourceParent -Force | Out-Null
     Assert-SafeDeskCuePath $repoRoot $frozenRoot
-    Invoke-CheckedCommand 'freeze-source' 'git' @('-C', $repoRoot, 'worktree', 'add', '--detach', $frozenRoot, $head) $repoRoot
+    Invoke-CheckedCommand 'freeze-source' 'git' @('-C', $repoRoot, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf',
+        'worktree', 'add', '--detach', $frozenRoot, $head) $repoRoot
     $null = Assert-CleanSource $frozenRoot $head
     $validator = Join-Path $frozenRoot 'deskcue\release_contract.py'
     Assert-SafeDeskCuePath $frozenRoot $validator

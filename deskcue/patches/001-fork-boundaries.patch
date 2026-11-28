@@ -5349,6 +5349,30 @@ index eb15dc3b5154362cd492be14468b9048b28ace31..db2b1f817ae224c17af03bd8240b9c48
      [Fact]
      public void QuotedPathQuery_ScoresExactFullPathAndSuppressesQuickCreateNoise()
      {
+diff --git a/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs b/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs
+index fe55c28d77e6f51003971e645ad0338c6f581cda..460f31b9f980d8d99b128a559c76e914d079dba8 100644
+--- a/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs
++++ b/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs
+@@ -1,5 +1,6 @@
+ using DeskCue.Controls;
+ using DeskCue.Controls.WidgetContents;
++using DeskCue.Helpers;
+ using DeskCue.Models;
+ using DeskCue.Platform;
+ using DeskCue.Services;
+@@ -296,10 +297,11 @@ public sealed class FileStackPopoverAndGroupDropRoutingTests
+             int feedbackCount = 0;
+             adapter.FeedbackRequested += (_, _) => feedbackCount++;
+ 
++            // Supply the resolved gesture independently of the desktop modifier keys.
+             bool imported = await adapter.ImportNativeDroppedFilesAsync(
+                 [sourceFile],
+                 containsTemporaryFiles: false,
+-                copyWhenMapped: true);
++                forcedIntent: FileDropIntent.Copy);
+ 
+             Assert.True(imported);
+             Assert.False(adapter.HasMaterializedView);
 diff --git a/tests/DeskCue.Tests/GlanceCalendarAndImageServiceTests.cs b/tests/DeskCue.Tests/GlanceCalendarAndImageServiceTests.cs
 index b40b8e70a50b465d330b4db478490abadf3a29bc..8d8a8ccbb4df5e2b2f3ba37202a747dc972e67c0 100644
 --- a/tests/DeskCue.Tests/GlanceCalendarAndImageServiceTests.cs
