@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 
@@ -47,14 +48,57 @@ class BootstrapEnvironmentTests(unittest.TestCase):
 
     def test_pins_are_exact_reviewed_official_distributions(self):
         value = self.invoke("Get-DeskCueBootstrapPins | ConvertTo-Json -Depth 5 -Compress\n")
-        self.assertEqual(value["DotNet"]["Version"], "10.0.402")
+        self.assertEqual(value["DotNet"]["Version"], "10.0.404")
         self.assertEqual(value["DotNet"]["Algorithm"], "SHA512")
-        self.assertEqual(len(value["DotNet"]["Hash"]), 128)
+        self.assertEqual(value["DotNet"]["Hash"].lower(),
+                         "330ddd2665b43cd2e428216a0d8ea1ac7bb19b5434fdc530e62010dc3b52823a"
+                         "620bf95489d628e1ed6f5122401793ee4887cca4a019122361a1231497f632ee")
         self.assertTrue(value["DotNet"]["Uri"].startswith("https://builds.dotnet.microsoft.com/"))
         self.assertEqual(value["Rustup"]["Version"], "1.29.2")
         self.assertEqual(value["Rustup"]["Hash"].upper(), "00F139DA614DCED87D3C3D4121C43EEBDAC3C1BF8A5EE86B9D80DFD71C8D70FD")
         self.assertEqual(value["RustVersion"], "1.96.0")
         self.assertEqual(value["Inno"]["Version"], "6.7.3")
+
+    def test_new_pinned_sdk_coexists_with_previous_installation_and_reuses_its_receipt(self):
+        archive = self.root / "sdk-fixture.zip"
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("dotnet.exe", b"verified new fixture")
+        legacy = self.root / ".deskcue-tools/dotnet"
+        legacy.mkdir(parents=True)
+        (legacy / "dotnet.exe").write_bytes(b"previous SDK")
+        receipt = self.root / ".deskcue-tools/bootstrap/dotnet.json"
+        receipt.parent.mkdir()
+        receipt.write_bytes(b"previous receipt")
+        result = self.invoke("""
+$script:pins = Get-DeskCueBootstrapPins
+$zip = Join-Path $case.root 'sdk-fixture.zip'
+$script:pins.DotNet.Hash = (Get-FileHash -Algorithm SHA512 -LiteralPath $zip).Hash
+function Get-DeskCueBootstrapPins { $script:pins }
+$script:downloads = 0
+$script:versionProbes = 0
+$download = {
+    param($Uri,$Destination,$Proxy)
+    if ($Uri -ne $script:pins.DotNet.Uri) { throw 'End of SDK fixture' }
+    $script:downloads++
+    [IO.File]::Copy($zip, $Destination)
+}
+$execute = {
+    param($Command,$Arguments)
+    if ([IO.File]::ReadAllText($Command) -cne 'verified new fixture') { throw 'Unexpected SDK bytes' }
+    $script:versionProbes++
+    @{ExitCode=0; Output=$script:pins.DotNet.Version}
+}
+foreach ($attempt in 1..2) {
+    try { Invoke-DeskCueBootstrapInitialization -Environment $context -DownloadOperation $download -ExecuteOperation $execute | Out-Null }
+    catch { if ($_.Exception.Message -cne 'End of SDK fixture') { throw } }
+}
+@{downloads=$script:downloads; versionProbes=$script:versionProbes; sdk=$context.Paths.DotNetRoot} | ConvertTo-Json -Compress
+""")
+        self.assertEqual(result["downloads"], 1)
+        self.assertEqual(result["versionProbes"], 3)
+        self.assertEqual((Path(result["sdk"]) / "dotnet.exe").read_bytes(), b"verified new fixture")
+        self.assertEqual((legacy / "dotnet.exe").read_bytes(), b"previous SDK")
+        self.assertEqual(receipt.read_bytes(), b"previous receipt")
 
     def test_verified_cache_is_promoted_once_and_reused(self):
         digest = hashlib.sha256(b"complete fixture").hexdigest()

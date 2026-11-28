@@ -24,6 +24,15 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 OWN_REPOSITORY = "CyberShadowX/DeskCue"
 UPSTREAM_REPOSITORY = "Tianyu199509/DeskBox"
 CANDIDATE_REF = "refs/heads/deskcue-candidate"
+FORK_ARTWORK = {"docs/images/brand/logo-200.png"} | {"src/DeskCue/Assets/" + name for name in (
+    "deskcue.svg", "deskcue.ico", "deskcue-tray-dark.svg", "deskcue-tray-light.svg",
+    "deskcue-tray-dark.ico", "deskcue-tray-light.ico", "deskcue-mark-slab-0.svg",
+    "deskcue-mark-slab-1.svg", "deskcue-mark-slab-2.svg", "Store/SplashScreen.png",
+    "Store/Square150x150Logo.png", "Store/Square310x310Logo.png", "Store/Square44x44Logo.png",
+    "Store/Square44x44Logo.targetsize-24_altform-unplated.png",
+    "Store/Square44x44Logo.targetsize-48_altform-lightunplated.png", "Store/StoreLogo.png",
+    "Store/Wide310x150Logo.png",
+)}
 SHA = re.compile(r"^[0-9a-f]{40}$")
 HASH = re.compile(r"^[0-9a-f]{64}$")
 PROVENANCE_KEYS = ("repository", "upstreamRepository", "upstreamRef", "upstreamCommit",
@@ -421,12 +430,12 @@ def new_path(path, root):
 
 
 def tracked_overlay(root, ref):
-    prefixes = ("deskcue/", "tools/", "docs/superpowers/")
+    prefixes = ("deskcue/", "tools/", "docs/superpowers/", ".github/workflows/")
     fork_policies = {"SECURITY.md", "CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "SUPPORT.md",
                      ".github/PULL_REQUEST_TEMPLATE.md", "docs/code-signing.md",
-                     ".github/workflows/distribution-audit.yml"}
+                     ".github/workflows/distribution-audit.yml", ".github/workflows/arm64-runtime.yml"}
     single = {".gitignore", "AGENTS.md", "README.md", "README.zh-CN.md", "UPSTREAM.md", "docs/HANDOFF.md",
-              ".github/workflows/deskcue-upstream.yml", ".github/workflows/ci.yml", "global.json"} | fork_policies
+              "global.json"} | fork_policies | FORK_ARTWORK
     entries = []
     for entry in git(root, "ls-tree", "-rz", ref).split(b"\0"):
         if not entry:
@@ -440,8 +449,11 @@ def tracked_overlay(root, ref):
         if mode not in {"100644", "100755"} or kind != "blob":
             raise DeliveryError("Management overlay contains a symlink or non-file entry.")
         entries.append((path, blob))
-    if not fork_policies.issubset(path for path, _ in entries):
+    paths = {path for path, _ in entries}
+    if not fork_policies.issubset(paths):
         raise DeliveryError("A required tracked fork policy is missing; upstream policy defaults cannot be released.")
+    if not FORK_ARTWORK.issubset(paths):
+        raise DeliveryError("The fork's application artwork is incomplete.")
     return entries
 
 
@@ -502,6 +514,12 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             source = git_text(root, "rev-parse", tag_ref + "^{commit}")
             if source != plan["upstreamCommit"]:
                 raise DeliveryError("Fetched release tag disagrees with the detected commit.")
+            overlay = tracked_overlay(root, base)
+            owned_paths = {path for path, _ in overlay}
+            incoming_workflows = git(root, "ls-tree", "-rz", "--name-only", source, "--", ".github/workflows/")
+            for raw_path in incoming_workflows.split(b"\0"):
+                if raw_path and raw_path.decode("utf-8") not in owned_paths:
+                    raise DeliveryError("New upstream workflow requires fork review: " + ascii(raw_path.decode("utf-8")))
         git(root, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
             "worktree", "add", "--detach", str(destination), source)
         created_worktree = True
@@ -520,8 +538,15 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             else:
                 result = subprocess.run(command, capture_output=True)
                 if result.returncode:
-                    raise DeliveryError(f"Branding recipe failed (exit {result.returncode}); candidate was not promoted.")
-            for path, blob in tracked_overlay(root, base):
+                    # Show repository-relative contract failures in Actions without logging arbitrary child output.
+                    reason = result.stderr.decode("utf-8", errors="replace").strip().removeprefix("branding error: ")
+                    contract_error = re.fullmatch(r"(?:missing critical upstream anchor|missing or ambiguous [a-z ]+ anchor|"
+                                                  r"unexpected project version override|unsupported project version declaration|"
+                                                  r"all four project version properties|project version in |invalid project XML in )"
+                                                  r"[a-zA-Z0-9 ./:_-]{0,220}", reason)
+                    detail = f": {reason}" if contract_error else ""
+                    raise DeliveryError(f"Branding recipe failed (exit {result.returncode}){detail}.")
+            for path, blob in overlay:
                 target = destination / path
                 if any(is_link(parent) for parent in (target, *target.parents)):
                     raise DeliveryError("Overlay target traverses a symlink.")

@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from xml.etree import ElementTree
 
 
 IDENTITIES = (
@@ -31,12 +32,15 @@ TEXT_SUFFIXES = {
     ".cs", ".xaml", ".xml", ".json", ".resw", ".props", ".targets", ".csproj",
     ".sln", ".h", ".rs", ".toml", ".lock", ".ps1", ".md", ".txt", ".yml",
     ".yaml", ".iss", ".isl", ".islu", ".config", ".manifest", ".appxmanifest",
-    ".csv", ".c", ".cpp", ".bat", ".cmd", ".pubxml", ".ruleset", ".svg",
+    ".csv", ".c", ".cpp", ".bat", ".cmd", ".pubxml", ".ruleset", ".svg", ".js", ".py",
 }
 NAMES = (("DeskBox", "DeskCue"), ("Deskbox", "DeskCue"), ("deskBox", "deskCue"), ("deskbox", "deskcue"), ("DESKBOX", "DESKCUE"))
+MAIN_PROJECT = "src/DeskBox/DeskBox.csproj"
+SHARED_PROPS = "src/Directory.Build.props"
+VERSION_FIELDS = ("Version", "AssemblyVersion", "FileVersion", "InformationalVersion")
 CRITICAL = {
     "DeskBox.sln": "src\\DeskBox\\DeskBox.csproj",
-    "src/DeskBox/DeskBox.csproj": "<Version>",
+    MAIN_PROJECT: "<Project",
     "src/DeskBox/Package.appxmanifest": "D1FC332A.DeskBoxWidgets",
     "src/DeskBox/Services/DeskBoxDataPathService.cs": '"7F3A9B2E"',
     "src/DeskBox/Services/AppUpdateService.cs": "https://deskbox.fun/update/stable.json",
@@ -131,7 +135,7 @@ def excluded(name: str) -> bool:
 def protected(name: str) -> bool:
     parts = PurePosixPath(name).parts
     return (any(p.lower() in {"thirdparty", "third-party", "third_party", "vendor", "licenses"} for p in parts)
-            or bool(re.match(r"(?:licen[cs]e|notice|copyright|third[-_]?party)(?:[._-]|$)", parts[-1], re.I)))
+            or bool(re.match(r"(?:licen[cs](?:e|ing)|notice|copyright|third[-_]?party)(?:[._-]|$)", parts[-1], re.I)))
 
 
 def rename(value: str) -> str:
@@ -193,14 +197,45 @@ def transform_line(line: str, config: dict) -> str:
     return re.sub(r"\x01(\d+)\x02", lambda m: held[int(m[1])], line)
 
 
-def transform_text(name: str, text: str, config: dict) -> str:
+def project_version_source(originals: dict[str, bytes], upstream_version: str) -> str:
+    """Locate the one unconditional set of release properties used by the product."""
+    declarations: dict[str, str] = {}
+    fields = {field.lower(): field for field in VERSION_FIELDS}
+    for name, data in originals.items():
+        if name not in (SHARED_PROPS, "Directory.Build.props") and not (
+                name.startswith("src/DeskBox") and name.endswith(".csproj") and not protected(name)):
+            continue
+        try:
+            project = ElementTree.fromstring(data)
+        except ElementTree.ParseError as error:
+            raise BrandingError(f"invalid project XML in {name}") from error
+        for group in project.iter("PropertyGroup"):
+            for element in group:
+                field = fields.get(element.tag.lower())
+                if field is None:
+                    continue
+                if name not in (MAIN_PROJECT, SHARED_PROPS) or field in declarations:
+                    raise BrandingError(f"unexpected project version override in {name}: {field}")
+                if (field != element.tag or group not in project or group.get("Condition")
+                        or element.attrib or len(element)):
+                    raise BrandingError(f"unsupported project version declaration in {name}: {field}")
+                if (element.text or "").strip() not in (upstream_version, upstream_version + ".0"):
+                    raise BrandingError(f"project version in {name} disagrees with the upstream release: {field}")
+                declarations[field] = name
+    sources = set(declarations.values())
+    if declarations.keys() != set(VERSION_FIELDS) or len(sources) != 1:
+        raise BrandingError(f"all four project version properties must be declared together in {MAIN_PROJECT} or {SHARED_PROPS}")
+    return sources.pop()
+
+
+def transform_text(name: str, text: str, config: dict, version_source: str = MAIN_PROJECT) -> str:
     text = "".join(transform_line(line, config) for line in text.splitlines(keepends=True))
     version = config["productVersion"]
     publisher = config["repository"].split("/", 1)[0]
     upstream = re.escape(config["upstreamVersion"])
-    if name == "src/DeskBox/DeskBox.csproj":
-        for tag in ("Version", "AssemblyVersion", "FileVersion", "InformationalVersion"):
-            pattern = rf"(<{tag}>){upstream}(?:\.0)?(</{tag}>)"
+    if name == version_source:
+        for tag in VERSION_FIELDS:
+            pattern = rf"(<{tag}>\s*){upstream}(?:\.0)?(\s*</{tag}>)"
             text, count = re.subn(pattern, lambda m: m[1] + version + m[2], text)
             if count != 1:
                 raise BrandingError(f"missing or ambiguous project version anchor: {tag}")
@@ -211,11 +246,9 @@ def transform_text(name: str, text: str, config: dict) -> str:
         text, count = re.subn(r"(<PublisherDisplayName>)[^<]*(</PublisherDisplayName>)", lambda m: m[1] + publisher + m[2], text)
         if count != 1:
             raise BrandingError("missing or ambiguous package publisher display anchor")
-    if name == "src/DeskBox.Updater/DeskBox.Updater.csproj":
-        # Upstream leaves updater version metadata at the SDK default 1.0.0.
-        metadata = "".join(f"<{tag}>{version}</{tag}>" for tag in ("Version", "AssemblyVersion", "FileVersion", "InformationalVersion"))
-        if any(f"<{tag}>" in text for tag in ("Version", "AssemblyVersion", "FileVersion", "InformationalVersion")):
-            raise BrandingError("updater metadata changed upstream; review version recipe")
+    if name == "src/DeskBox.Updater/DeskBox.Updater.csproj" and version_source == MAIN_PROJECT:
+        # The original project-local layout left the updater at the SDK default.
+        metadata = "".join(f"<{tag}>{version}</{tag}>" for tag in VERSION_FIELDS)
         text, count = re.subn(r"(<PropertyGroup(?:\s[^>]*)?>)", lambda m: m[1] + metadata, text, count=1)
         if count != 1:
             raise BrandingError("missing updater property group")
@@ -272,6 +305,7 @@ def brand(root: Path, config: dict, config_bytes: bytes) -> dict:
         decoded = decode_text(name, originals.get(name, b""))
         if name not in originals or decoded is None or anchor not in decoded[0]:
             raise BrandingError(f"missing critical upstream anchor: {name}")
+    version_source = project_version_source(originals, config["upstreamVersion"])
     package = decode_text("src/DeskBox/Package.appxmanifest", originals["src/DeskBox/Package.appxmanifest"])[0]
     for identity, expected_count in ((IDENTITIES[1], 1), (IDENTITIES[2], 1), (IDENTITIES[3], 2)):
         if len(re.findall(re.escape(identity), package, re.I)) != expected_count:
@@ -282,17 +316,21 @@ def brand(root: Path, config: dict, config_bytes: bytes) -> dict:
     outputs: dict[str, bytes] = {}
     destination_keys: set[str] = set()
     for name, data in originals.items():
-        destination = rename(name)
+        if name.startswith("docs/images/brand/readme-hero-"):
+            continue
+        # Downloaded catalog data is signed over its original schema, IDs and bytes.
+        signed_catalog = name.startswith("catalog/") and not name.endswith(".md")
+        destination = name if signed_catalog else rename(name)
         key = destination.casefold()
         if key in destination_keys:
             raise BrandingError(f"branding path collision: {destination}")
         destination_keys.add(key)
         if destination != name and (root / destination).exists():
             raise BrandingError(f"branding destination already exists: {destination}")
-        decoded = None if protected(name) else decode_text(name, data)
+        decoded = None if signed_catalog or protected(name) else decode_text(name, data)
         if decoded is not None:
             text, encoding, bom = decoded
-            data = bom + transform_text(name, text, config).encode(encoding)
+            data = bom + transform_text(name, text, config, version_source).encode(encoding)
         outputs[destination] = data
     current_notes = f'docs/releases/v{config["productVersion"]}.md'
     upstream_notes = f'docs/releases/v{config["upstreamVersion"]}.md'

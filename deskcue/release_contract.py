@@ -28,15 +28,14 @@ class ReleaseContractError(ValueError):
 
 HASH = re.compile(r"[0-9a-fA-F]{64}\Z")
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
-REQUIRED_PE = (
+COMMON_PE = (
     "DeskCue.exe", "DeskCue.Updater.exe", "DeskCue.ThumbnailProxy.exe",
-    "deskcue_native.dll", "EverythingSdk.dll",
-    "Microsoft.WindowsAppRuntime.Insights.Resource.dll",
+    "deskcue_native.dll", "Microsoft.WindowsAppRuntime.Insights.Resource.dll",
 )
-REQUIRED_PAYLOAD = (*REQUIRED_PE, "DeskCue.pri", "Microsoft.UI.Input.dll",
-                    "Microsoft.ui.xaml.dll", "Microsoft.WindowsAppRuntime.dll",
-                    "DeskCue.InstallManifest.txt", "ThirdParty/Everything/LICENSE.txt",
-                    "LICENSE", "UPSTREAM.md")
+COMMON_RUNTIME = ("DeskCue.pri", "Microsoft.UI.Input.dll", "Microsoft.ui.xaml.dll",
+                  "Microsoft.WindowsAppRuntime.dll", "DeskCue.InstallManifest.txt")
+QJS_EXPORTS = {"deskcue_qjs_abi_version", "deskcue_qjs_compile_module",
+               "deskcue_qjs_invoke_bytecode", "deskcue_qjs_free_buffer"}
 FORBIDDEN = {name.casefold() for name in (
     "coreclr.dll", "clrjit.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll",
     "DeskCue.dll", "DeskCue.deps.json", "DeskCue.runtimeconfig.json",
@@ -287,6 +286,19 @@ def check_retail_snapshot(evidence_path):
             "payload changed during installer packaging")
 
 
+def validate_quickjs(proof, published_sha256):
+    require(isinstance(proof, dict), "QuickJS native evidence missing")
+    require(type(proof.get("abiVersion")) is int and proof["abiVersion"] == 1,
+            "QuickJS ABI version mismatch")
+    require(proof.get("crtLinkage") == "Static", "QuickJS must use the static CRT")
+    exports = proof.get("requiredExports")
+    require(isinstance(exports, list) and all(isinstance(name, str) for name in exports)
+            and len(set(exports)) == len(exports) and QJS_EXPORTS.issubset(exports),
+            "QuickJS required export evidence incomplete")
+    require(proof.get("publishMatchesStaging") is True and isinstance(proof.get("sha256"), str)
+            and proof["sha256"].lower() == published_sha256, "QuickJS native staging/hash mismatch")
+
+
 def validate_retail(source_root, summary_path, platform, source_commit):
     source_root = safe_path(source_root, source_root)
     summary_path = safe_path(summary_path, source_root)
@@ -311,7 +323,20 @@ def validate_retail(source_root, summary_path, platform, source_commit):
     require(isinstance(summary.get("installManifest"), str) and safe_path(summary["installManifest"], payload) == manifest,
             "retail install manifest location mismatch")
     inventory = payload_inventory(payload)
-    for name in REQUIRED_PAYLOAD:
+    # 1.6 moved Everything integration to Win32 IPC and introduced the QuickJS engine.
+    # Select the contract from the source provenance, independently of the build summary.
+    metadata = validate_metadata(source_root, source_commit)
+    uses_quickjs = tuple(map(int, metadata["upstreamVersion"].split("."))) >= (1, 6, 0)
+    source_notices = {"LICENSE": "LICENSE", "UPSTREAM.md": "UPSTREAM.md"}
+    if uses_quickjs:
+        required_pe = (*COMMON_PE, "deskcue_qjs.dll")
+        additional_file = "Microsoft.UI.Xaml.Phone.dll"
+        source_notices.update({"LICENSING.md": "LICENSING.md",
+                               "ThirdParty/QuickJS/LICENSE.txt": "native/deskcue-qjs/vendor/LICENSE"})
+    else:
+        required_pe = (*COMMON_PE, "EverythingSdk.dll")
+        additional_file = "ThirdParty/Everything/LICENSE.txt"
+    for name in (*required_pe, *COMMON_RUNTIME, additional_file, *source_notices):
         require(name in inventory, f"required retail file missing: {name}")
     manifest_names = safe_path(manifest, payload).read_text(encoding="utf-8-sig").splitlines()
     for name in manifest_names:
@@ -322,10 +347,11 @@ def validate_retail(source_root, summary_path, platform, source_commit):
             "retail manifest file count differs")
     for name in inventory:
         basename = PurePosixPath(name).name.casefold()
+        require(not uses_quickjs or basename != "everythingsdk.dll", "obsolete EverythingSdk.dll in retail")
         require(basename not in FORBIDDEN and not basename.endswith(".pdb"), "retail includes managed/JIT/symbol files")
         require(not (basename.endswith((".exe", ".dll")) and "deskbox" in basename), "foreign DeskBox executable in retail")
-    for name in ("LICENSE", "UPSTREAM.md"):
-        require(sha256(Path(source_root) / name) == inventory[name]["sha256"], f"retail {name} differs from source")
+    for packaged, source in source_notices.items():
+        require(sha256(source_root / source) == inventory[packaged]["sha256"], f"retail {packaged} differs from source")
     license_text = safe_path(payload / "LICENSE", payload).read_text(encoding="utf-8-sig")
     require("GNU GENERAL PUBLIC LICENSE" in license_text and "Version 3" in license_text, "GPL-3 license missing")
     require("Tianyu199509/DeskBox" in safe_path(payload / "UPSTREAM.md", payload).read_text(encoding="utf-8-sig"),
@@ -333,7 +359,7 @@ def validate_retail(source_root, summary_path, platform, source_commit):
     entries = summary.get("peFiles")
     require(isinstance(entries, list) and all(isinstance(entry, dict) for entry in entries), "retail PE evidence missing")
     names = [entry.get("file") for entry in entries]
-    require(len(set(names)) == len(names) and set(REQUIRED_PE).issubset(names), "retail PE evidence incomplete")
+    require(len(set(names)) == len(names) and set(required_pe).issubset(names), "retail PE evidence incomplete")
     for entry in entries:
         name = entry["file"]
         _relative_name(name)
@@ -344,8 +370,10 @@ def validate_retail(source_root, summary_path, platform, source_commit):
         require(isinstance(entry.get("sha256"), str) and entry["sha256"].lower() == inventory[name]["sha256"],
                 f"PE hash mismatch: {name}")
     native = summary.get("rustNative", {})
-    require(native.get("publishMatchesStaging") is True and isinstance(native.get("sha256"), str)
+    require(isinstance(native, dict) and native.get("publishMatchesStaging") is True and isinstance(native.get("sha256"), str)
             and native["sha256"].lower() == inventory["deskcue_native.dll"]["sha256"], "Rust native staging/hash mismatch")
+    if uses_quickjs:
+        validate_quickjs(summary.get("qjsNative"), inventory["deskcue_qjs.dll"]["sha256"])
     return {"sourceRoot": str(source_root), "payloadDirectory": str(payload), "files": inventory}
 
 
@@ -556,7 +584,6 @@ def main(argv=None):
             layout = release_run_layout(args.output.parent, args.source_root, args.platform)
             args.source_root = layout["frozenSource"]
             assert_clean_source(args.source_root, args.commit)
-            validate_metadata(args.source_root, args.commit)
             evidence = validate_retail(args.source_root, args.retail_summary, args.platform, args.commit)
             atomic_write(args.output, json_bytes(evidence))
         elif args.command == "complete":

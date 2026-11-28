@@ -72,8 +72,14 @@ function Get-DeskCueLocalEnvironment {
     Assert-DeskCueLocalPath -Root $canonical -Path $common
     Assert-DeskCueLocalPath -Root $canonical -Path $source
     $toolRoot = Join-Path $canonical '.deskcue-tools'
+    $sdkConfig = Join-Path $source 'global.json'
+    Assert-DeskCueLocalPath -Root $source -Path $sdkConfig
+    $sdkVersion = (Get-Content -LiteralPath $sdkConfig -Raw -ErrorAction Stop | ConvertFrom-Json).sdk.version
+    if ($sdkVersion -isnot [string] -or $sdkVersion -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z') {
+        throw 'global.json must declare an exact numeric SDK version.'
+    }
     $paths = [ordered]@{
-        DotNetRoot = Join-Path $toolRoot 'dotnet'
+        DotNetRoot = Join-Path $toolRoot "dotnet-$sdkVersion"
         DotNetHome = Join-Path $toolRoot 'dotnet-home'
         NuGetPackages = Join-Path $toolRoot 'nuget/packages'
         NuGetHttpCache = Join-Path $toolRoot 'nuget/http-cache'
@@ -123,7 +129,7 @@ function Get-DeskCueLocalEnvironment {
         PATH = (@($paths.DotNetRoot, $paths.CargoBin, $env:PATH) -join [IO.Path]::PathSeparator)
     }
     [pscustomobject]@{
-        SourceRoot = $source; CanonicalRoot = $canonical; ToolRoot = $toolRoot
+        SourceRoot = $source; CanonicalRoot = $canonical; ToolRoot = $toolRoot; SdkVersion = $sdkVersion
         Paths = $paths; ProcessValues = $processValues
     }
 }

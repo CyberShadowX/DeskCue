@@ -8,13 +8,20 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: '1'
+  DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0'
+
 concurrency:
-  group: deskcue-stable-delivery
+  group: deskcue-stable-delivery-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   candidate:
-    if: github.repository == 'CyberShadowX/DeskCue' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'CyberShadowX/DeskCue' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/codex/')))
     runs-on: windows-2022
     timeout-minutes: 30
     outputs:
@@ -123,7 +130,7 @@ jobs:
       - name: Install pinned .NET SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.402
+          dotnet-version: 10.0.404
 
       - name: Install pinned native Rust toolchain and components
         shell: pwsh
@@ -151,7 +158,7 @@ jobs:
           Push-Location ./candidate
           try {
             $selectedSdk = & dotnet --version
-            if ($LASTEXITCODE -ne 0 -or $selectedSdk.Trim() -ne '10.0.402') { throw "Expected selected .NET SDK 10.0.402; found $selectedSdk." }
+            if ($LASTEXITCODE -ne 0 -or $selectedSdk.Trim() -ne '10.0.404') { throw "Expected selected .NET SDK 10.0.404; found $selectedSdk." }
             Write-Host "Selected .NET SDK: $selectedSdk"
           } finally { Pop-Location }
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'

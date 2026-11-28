@@ -131,7 +131,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $runRoot 'logs'), (Join-Path $runRoot 'tmp') -Force | Out-Null
     $toolRoot = $localEnvironment.ToolRoot
     Assert-SafeDeskCuePath $localEnvironment.CanonicalRoot $toolRoot
-    $dotnet = Resolve-Tool $DotNetPath @((Join-Path $toolRoot 'dotnet\dotnet.exe')) 'dotnet'
+    $dotnet = Resolve-Tool $DotNetPath @((Join-Path $localEnvironment.Paths.DotNetRoot 'dotnet.exe')) 'dotnet'
     $isccCandidates = @((Join-Path $toolRoot 'inno\ISCC.exe'))
     foreach ($programRoot in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
         if ($programRoot) { $isccCandidates += Join-Path $programRoot 'Inno Setup 6\ISCC.exe' }

@@ -20,6 +20,7 @@ COMMON = Path(subprocess.check_output(
     ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
     text=True).strip()).parent
 SCRIPT = ROOT / "tools/Repair-DeskCueStartup.ps1"
+SDK_VERSION = json.loads((ROOT / "global.json").read_bytes())["sdk"]["version"]
 SID = "S-1-5-21-111-222-333-500"
 USER = "TEST\\小 café 日本語 😀"
 LEGACY = "DeskCue-Logon-" + SID
@@ -30,12 +31,12 @@ ET.register_namespace("", NS)
 
 
 def pinned_sdk_available():
-    hosts = [COMMON / ".deskcue-tools/dotnet/dotnet.exe"]
+    hosts = [COMMON / ".deskcue-tools" / f"dotnet-{SDK_VERSION}" / "dotnet.exe"]
     if os.environ.get("DOTNET_ROOT"):
         hosts.append(Path(os.environ["DOTNET_ROOT"]) / "dotnet.exe")
     if shutil.which("dotnet"):
         hosts.append(Path(shutil.which("dotnet")))
-    return any(host.is_file() and (host.parent / "sdk/10.0.402").is_dir() for host in hosts)
+    return any(host.is_file() and (host.parent / "sdk" / SDK_VERSION).is_dir() for host in hosts)
 
 
 def xml(*, canonical=False, **changes):
@@ -415,7 +416,7 @@ class StartupRepairTests(unittest.TestCase):
         self.assertNotIn("delete:new:1", value["Events"])
 
 
-@unittest.skipUnless(os.name == "nt" and pinned_sdk_available(), "requires the pinned SDK 10.0.402 host")
+@unittest.skipUnless(os.name == "nt" and pinned_sdk_available(), f"requires the pinned SDK {SDK_VERSION} host")
 class StartupPureContractTests(unittest.TestCase):
     """Freshly build before invoking recognized pure modes; never run old flags."""
     @classmethod

@@ -8,9 +8,9 @@ fixed pins below and the ordinary HTTP, archive and executable implementations.
 function Get-DeskCueBootstrapPins {
     [ordered]@{
         DotNet = [ordered]@{
-            Version = '10.0.402'; FileName = 'dotnet-sdk-10.0.402-win-x64.zip'; Algorithm = 'SHA512'
-            Uri = 'https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.402/dotnet-sdk-10.0.402-win-x64.zip'
-            Hash = 'AE4FD528CB7E9F6AF6AAF7DE36715A69F761F183744F1BB3025D19F5A92447090EC561410E46266C1D10A63781ED6F3DE771760BC76C876D87DAABC367B898CD'
+            Version = '10.0.404'; FileName = 'dotnet-sdk-10.0.404-win-x64.zip'; Algorithm = 'SHA512'
+            Uri = 'https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-win-x64.zip'
+            Hash = '330DDD2665B43CD2E428216A0D8EA1AC7BB19B5434FDC530E62010DC3B52823A620BF95489D628E1ED6F5122401793EE4887CCA4A019122361A1231497F632EE'
             Source = 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json'
         }
         Rustup = [ordered]@{
@@ -365,10 +365,11 @@ function Invoke-DeskCueBootstrapInitialization {
                 }
             }
             $dotnetDirectories = @($Environment.Paths.DotNetRoot)
+            $dotnetReceipt = "dotnet-$($pins.DotNet.Version)"
             $rustDirectories = @((Join-Path $Environment.Paths.CargoHome 'bin'),
                 (Join-Path $Environment.Paths.RustupHome "toolchains/$($pins.RustVersion)-$($pins.RustHost)"))
             $innoRoot = Join-Path $root 'inno'
-            if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name 'dotnet' -Version $pins.DotNet.Version -ArchiveHash $pins.DotNet.Hash -Directories $dotnetDirectories)) {
+            if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name $dotnetReceipt -Version $pins.DotNet.Version -ArchiveHash $pins.DotNet.Hash -Directories $dotnetDirectories)) {
                 if ($ValidateOnly) { throw 'The pinned project-local SDK is missing or changed.' }
                 $archive = Get-DeskCueBootstrapDownload -Root $root -Pin $pins.DotNet -Proxy $Proxy -DownloadOperation $DownloadOperation
                 $stage = New-DeskCueBootstrapStage -Environment $Environment -Name 'dotnet'
@@ -377,7 +378,7 @@ function Invoke-DeskCueBootstrapInitialization {
                 Expand-Archive -LiteralPath $archive -DestinationPath $candidate
                 Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'dotnet' -Pins $pins -DotNetRoot $candidate -ExecuteOperation $ExecuteOperation
                 Move-DeskCueBootstrapDirectories -Root $root -Directories ([ordered]@{ $Environment.Paths.DotNetRoot = $candidate })
-                Save-DeskCueBootstrapInstallation -Root $root -Name 'dotnet' -Version $pins.DotNet.Version -Pin $pins.DotNet -Directories $dotnetDirectories
+                Save-DeskCueBootstrapInstallation -Root $root -Name $dotnetReceipt -Version $pins.DotNet.Version -Pin $pins.DotNet -Directories $dotnetDirectories
             }
             Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'dotnet' -Pins $pins -DotNetRoot $Environment.Paths.DotNetRoot -ExecuteOperation $ExecuteOperation
             if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name 'rust' -Version $pins.RustVersion -ArchiveHash $pins.Rustup.Hash -Directories $rustDirectories)) {

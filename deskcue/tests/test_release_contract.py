@@ -65,6 +65,7 @@ class ReleaseContractTests(unittest.TestCase):
             "sourceTreeSha256": "c" * 64, "sourceFileCount": 25,
         }
         self.write_provenance()
+        self.source_notices = ["LICENSE", "UPSTREAM.md"]
         (self.root / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", encoding="utf-8")
         (self.root / "UPSTREAM.md").write_text("Derived from https://github.com/Tianyu199509/DeskBox\n", encoding="utf-8")
         self.payload = self.root / "payload"
@@ -80,7 +81,7 @@ class ReleaseContractTests(unittest.TestCase):
             path = self.payload / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"runtime fixture\n")
-        for name in ("LICENSE", "UPSTREAM.md"):
+        for name in self.source_notices:
             (self.payload / name).write_bytes((self.root / name).read_bytes())
         self.manifest = self.payload / "DeskCue.InstallManifest.txt"
         self.write_manifest()
@@ -109,9 +110,46 @@ class ReleaseContractTests(unittest.TestCase):
     def write_provenance(self):
         write_json(self.root / "deskcue/provenance.json", self.provenance)
 
-    def pe_entry(self, name):
+    def pe_entry(self, name, machine=0x8664):
         path = self.payload / name
-        return {"file": name, "machine": "0x8664", "bytes": path.stat().st_size, "sha256": digest(path)}
+        return {"file": name, "machine": f"0x{machine:04x}", "bytes": path.stat().st_size, "sha256": digest(path)}
+
+    def use_quickjs_payload(self, upstream="1.6.2", platform="x64"):
+        self.config.update(upstreamVersion=upstream, upstreamRef="v" + upstream, productVersion=upstream + ".1")
+        write_json(self.root / "deskcue/config.json", self.config)
+        self.provenance.update(self.config, configSha256=digest(self.root / "deskcue/config.json"))
+        self.write_provenance()
+        arch = platform.lower()
+        self.installer = self.installer.rename(self.root / f"DeskCue_Setup_{upstream}.1_{arch}.exe")
+        (self.payload / "EverythingSdk.dll").unlink()
+        (self.payload / "ThirdParty/Everything/LICENSE.txt").unlink()
+        self.pe_names.remove("EverythingSdk.dll")
+        self.pe_names.append("deskcue_qjs.dll")
+        machine = 0xAA64 if platform == "ARM64" else 0x8664
+        for name in self.pe_names:
+            write_pe(self.payload / name, machine)
+        with (self.payload / "deskcue_qjs.dll").open("ab") as stream:
+            stream.write(b"QuickJS native fixture")
+        (self.payload / "Microsoft.UI.Xaml.Phone.dll").write_bytes(b"WinUI picker resource")
+        for source, packaged, notice in (
+                ("LICENSING.md", "LICENSING.md", b"upstream licensing fixture\n"),
+                ("native/deskcue-qjs/vendor/LICENSE", "ThirdParty/QuickJS/LICENSE.txt", b"QuickJS MIT fixture\n")):
+            self.source_notices.append(source)
+            (self.root / source).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / source).write_bytes(notice)
+            (self.payload / packaged).parent.mkdir(parents=True, exist_ok=True)
+            (self.payload / packaged).write_bytes(notice)
+        self.summary.update(platform=platform, runtimeIdentifier=f"win-{arch}",
+                            peFiles=[self.pe_entry(name, machine) for name in self.pe_names])
+        self.summary["rustNative"]["sha256"] = digest(self.payload / "deskcue_native.dll")
+        self.summary["qjsNative"] = {
+            "abiVersion": 1, "crtLinkage": "Static", "publishMatchesStaging": True,
+            "sha256": digest(self.payload / "deskcue_qjs.dll").upper(),
+            "requiredExports": ["deskcue_qjs_abi_version", "deskcue_qjs_compile_module",
+                                "deskcue_qjs_invoke_bytecode", "deskcue_qjs_free_buffer"],
+        }
+        self.write_manifest()
+        self.write_summary()
 
     def write_manifest(self):
         names = {p.relative_to(self.payload).as_posix() for p in self.payload.rglob("*") if p.is_file()}
@@ -144,6 +182,75 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertEqual(value["installer"]["path"], self.installer.name)
         self.assertEqual(value["installer"]["sha256"], digest(self.installer))
         self.assertNotIn(str(self.root), json.dumps(value))
+
+    def test_16_native_arm64_receipt_accepts_quickjs_in_place_of_everything_sdk(self):
+        self.use_quickjs_payload(upstream="1.6.0", platform="ARM64")
+        value = contract.create_receipt(self.root, self.summary_path, self.installer, [self.trx],
+                                        self.management, "ARM64", self.commit)
+        self.assertEqual((value["version"], value["runtimeIdentifier"]), ("1.6.0.1", "win-arm64"))
+        self.assertEqual(value["retailSummarySha256"], digest(self.summary_path))
+
+    def test_162_x64_local_staging_preserves_quickjs_and_new_source_notices(self):
+        self.use_quickjs_payload()
+        result = self.local_run_result()
+        staging = result.parent / "staged"
+        contract.stage_local(result, staging)
+        for name in ("deskcue_qjs.dll", "ThirdParty/QuickJS/LICENSE.txt", "LICENSING.md"):
+            self.assertEqual((staging / name).read_bytes(), (self.payload / name).read_bytes())
+        self.assertEqual(json.loads((staging / "receipt.json").read_bytes())["version"], "1.6.2.1")
+        self.assertFalse((staging / "EverythingSdk.dll").exists())
+
+    def test_16_quickjs_summary_must_attest_the_native_contract_and_actual_bytes(self):
+        self.use_quickjs_payload()
+        valid_proof = self.summary["qjsNative"]
+        for field, invalid in (("abiVersion", 2), ("abiVersion", True), ("crtLinkage", "Dynamic"),
+                               ("publishMatchesStaging", False), ("sha256", "0" * 64),
+                               ("requiredExports", valid_proof["requiredExports"][:-1])):
+            with self.subTest(field=field, invalid=invalid):
+                self.summary["qjsNative"] = {**valid_proof, field: invalid}
+                self.write_summary()
+                with self.assertRaisesRegex(contract.ReleaseContractError, "QuickJS"):
+                    self.receipt()
+        del self.summary["qjsNative"]
+        self.write_summary()
+        with self.assertRaisesRegex(contract.ReleaseContractError, "QuickJS"):
+            self.receipt()
+
+    def test_16_quickjs_must_have_native_architecture_evidence(self):
+        self.use_quickjs_payload()
+        self.summary["peFiles"] = [entry for entry in self.summary["peFiles"] if entry["file"] != "deskcue_qjs.dll"]
+        self.write_summary()
+        with self.assertRaisesRegex(contract.ReleaseContractError, "PE evidence"):
+            self.receipt()
+
+    def test_16_notices_must_match_their_source_bytes(self):
+        self.use_quickjs_payload()
+        for name in ("LICENSING.md", "ThirdParty/QuickJS/LICENSE.txt"):
+            with self.subTest(name=name):
+                path = self.payload / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"changed")
+                with self.assertRaisesRegex(contract.ReleaseContractError, "differs from source"):
+                    self.receipt()
+                path.write_bytes(original)
+
+    def test_16_rejects_obsolete_everything_sdk_anywhere_in_the_payload(self):
+        self.use_quickjs_payload()
+        directory = self.payload / "extra"
+        directory.mkdir()
+        write_pe(directory / "EverythingSDK.dll")
+        self.write_manifest()
+        self.write_summary()
+        with self.assertRaisesRegex(contract.ReleaseContractError, "EverythingSdk"):
+            self.receipt()
+
+    def test_legacy_source_still_requires_everything_sdk_with_a_quickjs_summary(self):
+        (self.payload / "EverythingSdk.dll").unlink()
+        self.summary["qjsNative"] = {"abiVersion": 1}
+        self.write_manifest()
+        self.write_summary()
+        with self.assertRaisesRegex(contract.ReleaseContractError, "EverythingSdk"):
+            self.receipt()
 
     def test_changed_pe_bytes_fail_even_when_summary_claims_success(self):
         with (self.payload / "DeskCue.exe").open("ab") as stream:
@@ -256,7 +363,8 @@ class ReleaseContractTests(unittest.TestCase):
         run = self.root / ".artifacts/deskcue-release/win-x64/runs" / run_id
         frozen = self.root / ".artifacts/b" / run_id
         (frozen / "deskcue").mkdir(parents=True)
-        for name in ("deskcue/config.json", "deskcue/provenance.json", "deskcue/brand.py", "LICENSE", "UPSTREAM.md"):
+        for name in ("deskcue/config.json", "deskcue/provenance.json", "deskcue/brand.py", *self.source_notices):
+            (frozen / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.root / name, frozen / name)
         payload = frozen / "payload"
         shutil.copytree(self.payload, payload)
@@ -322,6 +430,7 @@ class ReleaseContractTests(unittest.TestCase):
         (self.root / "deskcue/Build-DeskCue.ps1").write_bytes(wrapper.read_bytes())
         (self.root / "deskcue/LocalEnvironment.ps1").write_bytes(MODULE.with_name("LocalEnvironment.ps1").read_bytes())
         (self.root / "deskcue/release_contract.py").write_bytes(MODULE.read_bytes())
+        shutil.copyfile(MODULE.parents[1] / "global.json", self.root / "global.json")
         (self.root / ".gitignore").write_text(".artifacts/\n.deskcue-tools/\n", encoding="utf-8")
         (self.root / "DeskCue.sln").write_text("fixture solution\n", encoding="utf-8")
         for name in ("src/DeskCue/DeskCue.csproj", "scripts/publish-aot-retail.ps1", "installer/DeskCue.iss"):

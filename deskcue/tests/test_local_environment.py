@@ -32,6 +32,7 @@ class LocalEnvironmentTests(unittest.TestCase):
         self.root.mkdir()
         self.git("init", "-b", "main")
         (self.root / ".gitignore").write_text(".artifacts/\n.deskcue-tools/\n", encoding="utf-8")
+        shutil.copyfile(MODULE.parents[1] / "global.json", self.root / "global.json")
         self.git("add", ".")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "-qm", "fixture")
@@ -61,6 +62,7 @@ class LocalEnvironmentTests(unittest.TestCase):
         result = self.layout()
         self.assertEqual(Path(result["CanonicalRoot"]), self.root)
         self.assertEqual(Path(result["ToolRoot"]), self.root / ".deskcue-tools")
+        self.assertEqual(Path(result["Paths"]["DotNetRoot"]), self.root / ".deskcue-tools/dotnet-10.0.404")
         for value in result["Paths"].values():
             Path(value).relative_to(self.root / ".deskcue-tools")
         self.assertEqual(result["ProcessValues"]["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"], "0")

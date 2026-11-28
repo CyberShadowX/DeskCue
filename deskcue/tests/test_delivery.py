@@ -24,6 +24,7 @@ OWNED_POLICY_FIXTURE = {
     ".github/PULL_REQUEST_TEMPLATE.md": "Use your own configured Git author identity.\n",
     "docs/code-signing.md": "No DeskCue signing service or certificate is configured.\n",
     ".github/workflows/distribution-audit.yml": "name: Legacy audit\njobs:\n  distribution:\n    if: ${{ false }}\n",
+    ".github/workflows/arm64-runtime.yml": "name: Reviewed ARM64 runtime workflow\n",
 }
 if MODULE.exists():
     spec = importlib.util.spec_from_file_location("deskcue_delivery", MODULE)
@@ -161,6 +162,10 @@ c.update(recipeSha256=hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdig
 (r/'deskcue/provenance.json').write_text(json.dumps(c))
 '''
         (self.root / "deskcue/brand.py").write_text(recipe, encoding="utf-8")
+        for path in delivery.FORK_ARTWORK:
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"fork mark")
         for path, content in OWNED_POLICY_FIXTURE.items():
             target = self.root / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -203,9 +208,22 @@ c.update(recipeSha256=hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdig
 
 
 class CandidateTests(SourceCase):
+    def test_new_upstream_workflow_requires_review_before_promotion(self):
+        plan = self.next_upstream({".github/workflows/new.yml": "name: New upstream workflow\n"})
+        with self.assertRaisesRegex(delivery.DeliveryError, "New upstream workflow requires fork review"):
+            delivery.prepare(self.root, plan, self.destination, self.output, upstream_url=str(self.upstream))
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), plan["baseCommit"])
+        self.assertFalse((self.output / "candidate.json").exists())
+
+    def test_upstream_artwork_is_replaced_with_the_reviewed_fork_artwork(self):
+        icon = "src/DeskCue/Assets/deskcue.ico"
+        plan = self.next_upstream({icon: "upstream mark"})
+        delivery.prepare(self.root, plan, self.destination, self.output, upstream_url=str(self.upstream))
+        self.assertEqual((self.destination / icon).read_bytes(), b"fork mark")
+
     def test_sdk_pin_and_own_ci_survive_new_upstream_overlay(self):
-        owned = {"global.json": '{"sdk":{"version":"10.0.402","rollForward":"disable","allowPrerelease":false}}\n',
-                 ".github/workflows/ci.yml": 'name: Own pinned CI\nsdk: 10.0.402\n'}
+        owned = {"global.json": '{"sdk":{"version":"10.0.404","rollForward":"disable","allowPrerelease":false}}\n',
+                 ".github/workflows/ci.yml": 'name: Own pinned CI\nsdk: 10.0.404\n'}
         for name, content in owned.items():
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -213,11 +231,28 @@ class CandidateTests(SourceCase):
         git(self.root, "add", ".")
         git(self.root, "commit", "-m", "own SDK and CI policy")
         self.head = git(self.root, "rev-parse", "HEAD")
-        plan = self.next_upstream(policies={"global.json": '{"sdk":{"version":"10.0.403","rollForward":"latestPatch"}}\n',
+        plan = self.next_upstream(policies={"global.json": '{"sdk":{"version":"10.0.405","rollForward":"latestPatch"}}\n',
                                              ".github/workflows/ci.yml": 'name: Upstream latest SDK\nsdk: 10.0.x\n'})
         delivery.prepare(self.root, plan, self.destination, self.output, upstream_url=str(self.upstream))
         for name, expected in owned.items():
             self.assertEqual((self.destination / name).read_text(encoding="utf-8"), expected)
+
+    def test_manual_branch_rehearsal_cannot_promote_a_release(self):
+        workflow = (MODULE.parents[1] / ".github/workflows/deskcue-upstream.yml").read_text(encoding="utf-8")
+        settings, jobs = workflow.split("\njobs:\n", 1)
+        candidate, rest = jobs.split("\n  build:\n", 1)
+        build, deliver = rest.split("\n  deliver:\n", 1)
+        candidate_guard = " ".join(candidate.split("    if: >-", 1)[1].split("    runs-on:", 1)[0].split())
+        self.assertEqual(candidate_guard, "github.repository == 'CyberShadowX/DeskCue' && "
+                         "(github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && "
+                         "startsWith(github.ref, 'refs/heads/codex/')))")
+        self.assertIn("contents: read", settings)
+        self.assertIn("contents: read", build)
+        self.assertNotIn("contents: write", settings + candidate + build)
+        deliver_guard = " ".join(deliver.split("    if: >-", 1)[1].split("    runs-on:", 1)[0].split())
+        self.assertIn("github.repository == 'CyberShadowX/DeskCue' && github.ref == 'refs/heads/main' &&", deliver_guard)
+        self.assertIn("needs.build.result == 'success'", deliver_guard)
+        self.assertIn("contents: write", deliver)
 
     def test_first_candidate_preserves_exact_reviewed_head_and_bundle(self):
         metadata = delivery.prepare(self.root, self.plan(), self.destination, self.output)
@@ -226,6 +261,18 @@ class CandidateTests(SourceCase):
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.head)
         verified = delivery.verify_candidate(metadata, self.output / "candidate.bundle")
         self.assertEqual(verified["sourceTree"], git(self.root, "rev-parse", "HEAD^{tree}"))
+
+    def test_rejected_version_layout_identifies_the_source_file_in_the_workflow_log(self):
+        (self.root / "deskcue/brand.py").write_text(
+            "import sys\nprint('branding error: missing critical upstream anchor: src/DeskBox/DeskBox.csproj', file=sys.stderr)\nsys.exit(2)\n",
+            encoding="utf-8")
+        git(self.root, "add", "deskcue/brand.py")
+        git(self.root, "commit", "-m", "reject changed source fixture")
+        self.head = git(self.root, "rev-parse", "HEAD")
+        plan = self.next_upstream()
+        with self.assertRaisesRegex(delivery.DeliveryError, "missing critical upstream anchor: src/DeskBox/DeskBox.csproj"):
+            delivery.prepare(self.root, plan, self.destination, self.output, upstream_url=str(self.upstream))
+        self.assertFalse((self.output / "candidate.json").exists())
 
     def test_new_upstream_receives_reviewed_overlay_and_patch_with_two_parents(self):
         plan = self.next_upstream()
@@ -261,6 +308,7 @@ class CandidateTests(SourceCase):
 
     def test_upstream_contacts_and_signing_cannot_replace_owned_policy(self):
         upstream_policies = {
+            ".github/workflows/arm64-runtime.yml": "name: Upstream ARM64 runtime workflow\n",
             "SECURITY.md": "Report DeskBox security to 1047078635@qq.com.\n",
             "CODE_OF_CONDUCT.md": "Conduct contact: 1047078635@qq.com.\n",
             "CONTRIBUTING.md": "Only original maintainer contributions accepted.\n",

@@ -51,6 +51,7 @@ class BrandingTests(unittest.TestCase):
             "docs/releases/v1.5.9.md": '# DeskBox 1.5.9\nUpstream fixes.\n',
             "README.md": '# DeskBox\nhttps://github.com/Tianyu199509/DeskBox/releases\nhttps://deskbox.fun\n[DeskBox](https://deskbox.fun)\nCopyright (c) 2026 Tianyu199509 DeskBox\nHistorical example: 1.5.9\n',
             "LICENSE": 'DeskBox Copyright (c) Tianyu199509\nSPDX-License-Identifier: GPL-3.0-only\n',
+            "LICENSING.md": '# DeskBox Licensing & Commercial Terms\nDeskBox maintains its original licensing terms.\n',
             "src/DeskBox/ThirdParty/NOTICE.txt": 'DeskBox third-party copyright, do not change.\n',
             "src/DeskBox/Assets/LICENSE-images.txt": 'Licensed for DeskBox, original copyright.\n',
             "AGENTS.md": 'DeskBox governance must stay literal.\n',
@@ -111,6 +112,21 @@ class BrandingTests(unittest.TestCase):
         self.assertIn('name = "deskcue-native"', self.read("native/deskcue-native/Cargo.toml"))
         self.assertIn('// deskCue', self.read("src/DeskCue/Services/DeskCueDataPathService.cs"))
 
+    def test_signed_catalog_preserves_wire_ids_names_and_bytes(self):
+        filename = "catalog/deskbox-sample.json"
+        payload = b'{"id":"deskbox.example","name":"DeskBox example"}\n'
+        self.write(filename, payload)
+        self.write("docs/images/brand/readme-hero-example.png", b"upstream promotional artwork")
+        self.write("src/DeskBox/Assets/widget/logic.js", b"const cli = 'DeskBox.exe';\n")
+        self.write("scripts/check_widget.py", b"project = 'src/DeskBox'\n")
+        self.git("add", ".")
+        self.commit()
+        self.run_recipe()
+        self.assertEqual((self.root / filename).read_bytes(), payload)
+        self.assertFalse((self.root / "docs/images/brand/readme-hero-example.png").exists())
+        self.assertIn("DeskCue.exe", self.read("src/DeskCue/Assets/widget/logic.js"))
+        self.assertIn("src/DeskCue", self.read("scripts/check_widget.py"))
+
     def test_fixed_product_identities_leave_platform_guids_intact(self):
         self.run_recipe()
         manifest = self.read("src/DeskCue/Package.appxmanifest")
@@ -145,11 +161,60 @@ class BrandingTests(unittest.TestCase):
         self.assertTrue((self.root / "docs/releases/v1.5.9.1.md").is_file())
         self.assertIn("Historical example: 1.5.9", self.read("README.md"))
 
+    def shared_version_fixture(self):
+        project = self.fixture["src/DeskBox/DeskBox.csproj"]
+        fields = project[project.index("<Version>"):project.index("</PropertyGroup>")]
+        shared = f"<Project><PropertyGroup>{fields}</PropertyGroup></Project>\n"
+        return project.replace(fields, ""), shared
+
+    def test_shared_version_properties_are_inherited_by_product_projects(self):
+        project, shared = self.shared_version_fixture()
+        self.write("src/DeskBox/DeskBox.csproj", project.encode())
+        self.write("src/Directory.Build.props", shared.encode())
+        self.write("src/DeskBox.Helper/DeskBox.Helper.csproj",
+                   b'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>')
+        self.git("add", ".")
+        self.commit()
+        self.run_recipe()
+        props = self.read("src/Directory.Build.props")
+        for tag in ("Version", "AssemblyVersion", "FileVersion", "InformationalVersion"):
+            self.assertEqual(props.count(f"<{tag}>1.5.9.1</{tag}>"), 1)
+            for path in ("src/DeskCue/DeskCue.csproj", "src/DeskCue.Updater/DeskCue.Updater.csproj",
+                         "src/DeskCue.Helper/DeskCue.Helper.csproj"):
+                self.assertNotIn(f"<{tag}>", self.read(path))
+
+    def test_ambiguous_incomplete_and_unexpected_version_sources_fail_before_mutation(self):
+        empty_project, shared = self.shared_version_fixture()
+        empty_shared = "<Project/>"
+        file_version = "<FileVersion>1.5.9.0</FileVersion>"
+        updater = self.fixture["src/DeskBox.Updater/DeskBox.Updater.csproj"]
+        duplicate = shared.replace(file_version, file_version + "<FileVersion>9.0.0.0</FileVersion>")
+        conditional = shared.replace("<PropertyGroup>", "<PropertyGroup Condition=\"'$(Platform)' == 'x64'\">")
+        for reason, project, props, updater_source in (
+                ("no version source", empty_project, empty_shared, updater),
+                ("version sources in both files", self.fixture["src/DeskBox/DeskBox.csproj"], shared, updater),
+                ("split properties", empty_project.replace("</PropertyGroup>", file_version + "</PropertyGroup>"),
+                 shared.replace(file_version, ""), updater),
+                ("wrong version", empty_project, shared.replace(file_version, "<FileVersion>9.0.0.0</FileVersion>"), updater),
+                ("duplicate different value", empty_project, duplicate, updater),
+                ("conditional properties", empty_project, conditional, updater),
+                ("updater override", empty_project, shared, updater.replace("</PropertyGroup>", file_version + "</PropertyGroup>"))):
+            with self.subTest(reason=reason):
+                self.write("src/DeskBox/DeskBox.csproj", project.encode())
+                self.write("src/Directory.Build.props", props.encode())
+                self.write("src/DeskBox.Updater/DeskBox.Updater.csproj", updater_source.encode())
+                self.git("add", ".")
+                self.commit()
+                before = self.snapshot()
+                result = self.run_recipe(expected=2)
+                self.assertIn("version", result.stderr.lower())
+                self.assertEqual(self.snapshot(), before)
+
     def test_legal_binary_encoding_and_management_preservation(self):
         before = self.snapshot()
         self.write("untracked-DeskBox.txt", b"DeskBox personal data")
         self.run_recipe()
-        for name in ("LICENSE", "AGENTS.md", "deskcue/overlay.txt", "docs/superpowers/plan.md", "artifacts/DeskBox.txt", "src/DeskBox/bin/DeskBox.txt"):
+        for name in ("LICENSE", "LICENSING.md", "AGENTS.md", "deskcue/overlay.txt", "docs/superpowers/plan.md", "artifacts/DeskBox.txt", "src/DeskBox/bin/DeskBox.txt"):
             self.assertEqual((self.root / name).read_bytes(), before[name])
         for name in ("ThirdParty/NOTICE.txt", "Assets/LICENSE-images.txt", "Assets/deskbox.ico"):
             self.assertEqual((self.root / ("src/DeskCue/" + name.replace("deskbox.ico", "deskcue.ico"))).read_bytes(), before["src/DeskBox/" + name])

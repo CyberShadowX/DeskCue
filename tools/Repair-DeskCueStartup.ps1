@@ -221,7 +221,7 @@ function Initialize-PureHelper([string]$SharedDotnet = '') {
                ('-p:BaseIntermediateOutputPath=' + (Join-Path $run 'obj/')), "-p:NuGetLockFilePath=$lockPath")
     Invoke-WithDeskCueEnvironment -Values $helperEnv.ProcessValues -Operation {
         $version = & $dotnet --version
-        if ($LASTEXITCODE -ne 0 -or $version -cne '10.0.402') { throw 'Pinned SDK 10.0.402 is required.' }
+        if ($LASTEXITCODE -ne 0 -or $version -cne $helperEnv.SdkVersion) { throw "Pinned SDK $($helperEnv.SdkVersion) is required." }
         & $dotnet restore $project --locked-mode @props *> (Join-Path $run 'restore.log')
         if ($LASTEXITCODE -ne 0) { throw "Pure helper restore failed; see $run" }
         & $dotnet build $project --no-restore -c Release @props -o (Join-Path $run 'bin') *> (Join-Path $run 'build.log')
