@@ -19,6 +19,23 @@ a test that read the live keyboard during a synthetic file drop. The copy test
 now supplies its intended operation explicitly. Retail builds check out source
 with LF so that the files shipped as licenses match the bytes in Git.
 
+A Windows x64 and ARM64 rehearsal reached both native builds. On x64 the
+storage tests reproduced a source edit with the same size, write time and USN.
+The cross-volume migration now records a content digest and checks every data
+stream. When the volume supports named streams, automatic removal requires a
+file-wide transaction. If the required protection is unavailable, DeskCue
+retains the file for the user. These checks also cover interrupted copies and
+directories that acquire a stream after the original scan.
+
+Shortcut tests cover two real files distinguished by a trailing dot. The
+application preserves verbatim names, including when only a shortcut argument
+was truncated. ARM64 exposed tests that assumed a second local drive and a fixed
+UTC+8 offset. The tests now use the actual Windows system drive and the local
+calendar date. The five original date failures reproduced under Pacific time.
+All seven related tests passed under both local and Pacific time.
+The startup repair helper accepts the two verified empty lock-file layouts and
+performs a locked restore for the selected native architecture.
+
 ## 2026-10-31 · DeskCue 1.5.9.7 startup elevation repair
 
 Approved with `方案确认，开始执行`. Product source
