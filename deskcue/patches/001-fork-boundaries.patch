@@ -6059,6 +6059,19 @@ index f02502f8a46d8820d7d6d117ba790b7763da4aec..a7cec382dfaadc4f7f3cbc29cc89d7fa
      public ReleaseNotesService(string? cacheRootPath = null, HttpClient? httpClient = null)
      {
          _cacheRootPath = string.IsNullOrWhiteSpace(cacheRootPath)
+diff --git a/src/DeskCue/Services/SettingsSearchCatalog.cs b/src/DeskCue/Services/SettingsSearchCatalog.cs
+index 4e8b10c32f564035a81d0a0e8931a83ceda7cc1f..02be89b2e6265bd03dd0b7e64825e580627fc511 100644
+--- a/src/DeskCue/Services/SettingsSearchCatalog.cs
++++ b/src/DeskCue/Services/SettingsSearchCatalog.cs
+@@ -123,7 +123,7 @@ internal static class SettingsSearchCatalog
+         new("Interaction", "Settings.Caption.Opacity", null),
+         new("Interaction", "Settings.ShowHoverButtons.Title", null),
+         new("Interaction", "Settings.Interaction.Hover.ButtonsHeader", "Settings.Interaction.Hover.Description"),
+-        new("Interaction", "Settings.ShellContextMenu.Title", "Settings.ShellContextMenu.Description"),
++        new("Interaction", "Settings.ShellContextMenu.Title", null),
+         new("Interaction", "Settings.Section.WidgetGroups", null),
+         new("Interaction", "Settings.Displays.Title", "Settings.Displays.Description"),
+         new("Interaction", "Settings.CollapseBehavior.Title", null),
 diff --git a/src/DeskCue/Services/Shell/StartupElevationPolicy.cs b/src/DeskCue/Services/Shell/StartupElevationPolicy.cs
 new file mode 100644
 index 0000000000000000000000000000000000000000..0f839afad47c5d9dce5add2bce607c3b0e1fff2d
