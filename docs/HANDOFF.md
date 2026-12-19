@@ -1,5 +1,38 @@
 # DeskCue migration handoff
 
+## 2026-12-19 · DeskCue 1.6.3.7
+
+### Source and compatibility
+
+[Scheduled run 125](https://github.com/CyberShadowX/DeskCue/actions/runs/50447390754) stopped before the build. The previous fork patch conflicted with DeskBox v1.6.3 in 41 files. [Run 130](https://github.com/CyberShadowX/DeskCue/actions/runs/50485120527) used the same old main commit while validation was in progress. The rebased patch covers all 106 previous paths, 164 in total. When a patch no longer applies, the delivery helper now reports the operation and filtered file locations without printing Git arguments or remote URLs.
+
+The reviewed [source](https://github.com/CyberShadowX/DeskCue/commit/901713a084fbba79be3a259a888bb42965d1478f) has tree `0c60e71a20893a39f4e91033c5a6a384cb2b1432`. Its parents are `55555fac8225c87f1db6cbb22ebe74d4fd59bf5b` and [DeskBox v1.6.3](https://github.com/Tianyu199509/DeskBox/commit/b5f95f664934e6c9c125b6a37d46ed9ed9116b40). The fork patch SHA-256 is `120ea54f40b592f35d9fc5f4ad76ffc978ad34d14d3676ad574da3f242623f10` and the source provenance file SHA-256 is `de291694571db31a253e3bcb160e7f19469eeef0f095263786b2a56ed9d78769`.
+
+The fork keeps its separate application and data identities, MyDockFinder menu, startup elevation checks, long shortcut paths, adaptive Todo height and two-line note previews that open for editing on click. Signed widget formats and upstream catalog bytes are preserved. Both installers protect existing `.dbxwidget` associations. Native AOT builds stage Rust inputs for the UIAccess and Explorer helpers under shorter architecture-specific paths.
+
+### Verification
+
+[Branch rehearsal](https://github.com/CyberShadowX/DeskCue/actions/runs/50484600625) produced the same commit and tree as the local reconstruction. The x64 and ARM64 installers, receipts, source bundle and frozen delivery passed verification. Locale tests cover the RSS prompt and regional reminder times. In [run 128](https://github.com/CyberShadowX/DeskCue/actions/runs/50480963005), the ARM64 command test timed out with no output from its PowerShell child. The test now uses a native Windows child that emits progress for longer than the four-second idle window, with separate checks for silence and cancellation. The production command runner is unchanged by this test fix. An isolated version-only simulation also replayed the complete patch. Future upstream edits may still require review.
+
+Local x64 run `r-a992dca8c23c4c54` passed all 10,490 application and 184 delivery tests. All 479 runtime files matched their lengths and SHA-256 hashes. The local installer SHA-256 was `2f1bd9fc0a81d2f41532f3e0927383941c556cbc0b3b28998e2596dc96d57634`. The locked Rust workspace passed 144 tests with one Windows shell smoke test ignored. An isolated Native AOT `--mcp` process answered initialization, ping and catalog requests, reported 27 tools and exited normally. The check invoked no MCP tools.
+
+### Public release and updates
+
+[Main CI](https://github.com/CyberShadowX/DeskCue/actions/runs/50490875926) passed 10,490 tests. Three opt-in live-model benchmarks were skipped. [Stable delivery](https://github.com/CyberShadowX/DeskCue/actions/runs/50492979156) rebuilt the reviewed commit for both architectures. Each release receipt records 10,674 passing tests with zero skipped or failed. GitHub Actions published [v1.6.3.7](https://github.com/CyberShadowX/DeskCue/releases/tag/v1.6.3.7) on 2026-12-19T14:14:47Z.
+
+| Public file | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `DeskCue_Setup_1.6.3.7_x64.exe` | 42,128,633 | `c15fd6fa331a9757b3a5ac07522d3b13d74dfc881e502c5f5e7cbdc3c80b8fd5` |
+| `DeskCue_Setup_1.6.3.7_arm64.exe` | 40,756,075 | `25f56c859a88d8bcae5fad03caeb4ac05554be126ebba9035944691528aefccf` |
+| `DeskCue_Source_1.6.3.7.bundle` | 190,927,322 | `a02f18dde800557cefcbb6c3f4566a1e45a02579c3d5317c93ab14402aaaa207` |
+| `DeskCue_Delivery_1.6.3.7.zip` | 273,818,368 | `1c32660e559ff2e0afcce409bbcf59383f5c8922780a3bf136c6c285340cfbff` |
+
+All nine public assets downloaded successfully. Their sizes and digests matched GitHub. Restoring the frozen delivery reproduced the other eight files byte for byte. [Repeat detection](https://github.com/CyberShadowX/DeskCue/actions/runs/50497778692) returned `already-published` and skipped build and delivery.
+
+In isolated x64 checks, the 1.6.2.7 and 1.6.3.7 update services detected the upgrade from 1.6.2.7, downloaded the published installer, verified its digest and reported 1.6.3.7 as current. The installer selectors in both clients matched the live x64 and ARM64 URLs, sizes and hashes to the downloaded files. The new application and standalone updater accepted the published file and rejected an incorrect hash and the separately built local installer. No installer was executed.
+
+Independent product, delivery and source reviews passed after corrections. Pre-publication review confirmed both rehearsal receipts and the exact source with no blocking findings. This release is unsigned. Protected UIAccess and Explorer integration remain unavailable on the direct distribution. XAML binding warnings remain. No live desktop, installation, reboot, file-association migration, notification or ARM64 GUI acceptance is claimed.
+
 ## 2026-11-28–29 · DeskCue 1.6.2.7
 
 GitHub scheduled runs 73 through 82 failed during candidate preparation. DeskBox 1.6 moved the four MSBuild version fields from the main project into `src/Directory.Build.props`. The fork now accepts both layouts and checks that one unconditional declaration supplies each expected value. Duplicate, missing, split, conditional and mismatched declarations stop the build. The scheduled check still runs on the existing six-hour cron. [Last scheduled failure](https://github.com/CyberShadowX/DeskCue/actions/runs/46122802991)
