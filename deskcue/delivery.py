@@ -45,10 +45,33 @@ class DeliveryError(RuntimeError):
 
 def git(root, *args, data=None, env=None):
     command = ["git", "-C", str(root), "-c", "core.hooksPath=", *map(str, args)]
+    # -c values, arbitrary Git error text and remote URLs may contain credentials.
+    index = 0
+    while index + 1 < len(args) and args[index] == "-c":
+        index += 2
+    operation = str(args[index]) if index < len(args) else ""
+    if not re.fullmatch(r"[a-z][a-z-]{0,30}", operation):
+        operation = "command"
+    if operation == "apply":
+        env = {**(os.environ if env is None else env), "LC_ALL": "C"}
     result = subprocess.run(command, input=data, capture_output=True, env=env)
     if result.returncode:
-        # Do not echo command arguments: authenticated remote URLs must not leak.
-        raise DeliveryError(f"Git {args[0]} failed (exit {result.returncode}).")
+        label = "git " + operation
+        detail = ""
+        if operation == "apply":
+            if "--check" in args[index + 1:]:
+                label += " --check"
+            name = Path(args[-1]).name
+            if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,120}\.patch", name):
+                label += " " + name
+            locations = []
+            for line in result.stderr.decode("utf-8", errors="replace").splitlines():
+                match = re.fullmatch(r"error: patch failed: ([a-zA-Z0-9_][a-zA-Z0-9_./-]{0,238}):([0-9]{1,8})", line)
+                if match and ".." not in match[1].split("/"):
+                    locations.append(f"{match[1]}:{match[2]}")
+            if locations:
+                detail = " Conflicting patch locations: " + ", ".join(locations[:64])
+        raise DeliveryError(f"{label} failed (exit {result.returncode}).{detail}")
     return result.stdout
 
 

@@ -147,6 +147,7 @@ try {
         MSBUILDUSEREXTENSIONSPATH = $localEnvironment.Paths.MSBuildUserExtensions
         RestoreLockedMode = 'true'; PYTHONUTF8 = '1'
         TEMP = Join-Path $runRoot 'tmp'; TMP = Join-Path $runRoot 'tmp'
+        DESKCUE_ISCC = $iscc
         DESKCUE_TEST_TEMP_ROOT = Join-Path $runRoot 'tmp\release-tests'
     }
     # Local builds always own their caches, including when an explicit SDK is
@@ -208,6 +209,8 @@ try {
         Assert-SafeDeskCuePath $runRoot $testOutput
         Invoke-CheckedCommand "test-$index" $dotnet (@('test', $testProjects[$index], '--configuration', 'Release',
             '--no-restore', '-p:WindowsAppSdkBootstrapInitialize=false', '--blame-hang', '--blame-hang-dump-type', 'mini', '--blame-hang-timeout', '5m',
+            # The three manually invoked network benchmarks require a live model and credentials.
+            '--filter', 'Category!=LiveModelBenchmark',
             '--logger', 'trx;LogFileName=results.trx', '--results-directory', $testOutput, '-v:minimal') + $common) $frozenRoot
         if (-not (Test-Path -LiteralPath (Join-Path $testOutput 'results.trx') -PathType Leaf)) { throw "Test project $index produced no TRX." }
     }
@@ -234,7 +237,7 @@ try {
     $installerName = "DeskCue_Setup_$($config.productVersion)_$architecture"
     Assert-SafeDeskCuePath $frozenRoot $evidence.payloadDirectory
     Assert-SafeDeskCuePath $frozenRoot (Join-Path $frozenRoot "installer\$installerScript")
-    Invoke-CheckedCommand 'installer' $iscc @('/DDeskCueNativeAot=1', '/DDeskCueBundledRuntime=1',
+    Invoke-CheckedCommand 'installer' $iscc @('/DDeskCueNativeAot=1', '/DDeskCueBundledRuntime=1', '/DDeskCueVerifiedForkRelease=1',
         "/DMyAppReleaseDir=$($evidence.payloadDirectory)", "/F$installerName", "/O$packages", '/Qp',
         (Join-Path $frozenRoot "installer\$installerScript")) $frozenRoot
     $null = Assert-CleanSource $repoRoot $head

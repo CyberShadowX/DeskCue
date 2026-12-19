@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 
 MODULE = Path(__file__).resolve().parents[1] / "release_contract.py"
@@ -199,6 +200,42 @@ class ReleaseContractTests(unittest.TestCase):
             self.assertEqual((staging / name).read_bytes(), (self.payload / name).read_bytes())
         self.assertEqual(json.loads((staging / "receipt.json").read_bytes())["version"], "1.6.2.1")
         self.assertFalse((staging / "EverythingSdk.dll").exists())
+
+    def write_shell_package(self, arch="x64", publisher="CN=CyberShadowX", version="1.6.3.1"):
+        with zipfile.ZipFile(self.payload / "DeskCue.Shell.msix", "w") as package:
+            package.writestr("AppxManifest.xml", f"""
+                <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+                         xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10">
+                <Identity Name="CyberShadowX.DeskCue.Shell" Publisher="{publisher}"
+                          Version="{version}" ProcessorArchitecture="{arch}" />
+                <Applications><Application Executable="DeskCue.ThumbnailProxy.exe">
+                <com:Class Id="4995EC9C-59CE-554A-955B-17AD08F8CCB4" Path="deskcue_shell_ext.dll" />
+                <com:Class Id="11552D65-22AA-55F5-B8E5-8CBD24515F28" Path="deskcue_shell_ext.dll" />
+                </Application></Applications></Package>""")
+        self.write_manifest()
+        self.write_summary()
+
+    def test_163_requires_native_helpers_and_consistent_sparse_package(self):
+        self.use_quickjs_payload(upstream="1.6.3")
+        for name in ("DeskCue.UIAccess.exe", "deskcue_shell_ext.dll"):
+            with self.assertRaisesRegex(contract.ReleaseContractError, "required retail file missing"):
+                self.receipt()
+            write_pe(self.payload / name)
+            self.summary["peFiles"].append(self.pe_entry(name))
+            self.write_manifest()
+            self.write_summary()
+        with self.assertRaisesRegex(contract.ReleaseContractError, "DeskCue.Shell.msix"):
+            self.receipt()
+        for invalid in ({"arch": "arm64"}, {"publisher": "CN=Other"}, {"version": "1.6.2.1"}):
+            with self.subTest(invalid=invalid):
+                self.write_shell_package(**invalid)
+                with self.assertRaisesRegex(contract.ReleaseContractError, "shell package"):
+                    self.receipt()
+        self.write_shell_package()
+        self.assertEqual(self.receipt()["version"], "1.6.3.1")
+        (self.payload / "DeskCue.Shell.msix").write_bytes(b"not a package")
+        with self.assertRaisesRegex(contract.ReleaseContractError, "shell package"):
+            self.receipt()
 
     def test_16_quickjs_summary_must_attest_the_native_contract_and_actual_bytes(self):
         self.use_quickjs_payload()

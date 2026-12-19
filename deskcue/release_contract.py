@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 
 
 class ReleaseContractError(ValueError):
@@ -299,6 +300,32 @@ def validate_quickjs(proof, published_sha256):
             and proof["sha256"].lower() == published_sha256, "QuickJS native staging/hash mismatch")
 
 
+def validate_shell_package(path, version, platform):
+    """Validate the sparse package on disk, independently of the PE build report."""
+    try:
+        with zipfile.ZipFile(path) as package:
+            manifests = [e for e in package.infolist() if e.filename.casefold() == "appxmanifest.xml"]
+            require(len(manifests) == 1 and manifests[0].file_size <= 1024 * 1024,
+                    "shell package manifest missing, ambiguous or oversized")
+            root = ET.fromstring(package.read(manifests[0]))
+    except (OSError, RuntimeError, zipfile.BadZipFile, ET.ParseError) as error:
+        raise ReleaseContractError("invalid shell package") from error
+    ns = "{http://schemas.microsoft.com/appx/manifest/foundation/windows10}"
+    identities = root.findall(ns + "Identity")
+    require(root.tag == ns + "Package" and len(identities) == 1 and identities[0].attrib == {
+        "Name": "CyberShadowX.DeskCue.Shell", "Publisher": "CN=CyberShadowX",
+        "Version": version, "ProcessorArchitecture": platform.lower(),
+    }, "shell package identity, version or architecture mismatch")
+    apps = root.findall(f"{ns}Applications/{ns}Application")
+    require(len(apps) == 1 and apps[0].get("Executable") == "DeskCue.ThumbnailProxy.exe",
+            "shell package host mismatch")
+    classes = apps[0].findall(".//{http://schemas.microsoft.com/appx/manifest/com/windows10}Class")
+    require(len(classes) == 2 and all(c.get("Path") == "deskcue_shell_ext.dll" for c in classes)
+            and {c.get("Id") for c in classes} == {"4995EC9C-59CE-554A-955B-17AD08F8CCB4",
+                                                    "11552D65-22AA-55F5-B8E5-8CBD24515F28"},
+            "shell package handler mismatch")
+
+
 def validate_retail(source_root, summary_path, platform, source_commit):
     source_root = safe_path(source_root, source_root)
     summary_path = safe_path(summary_path, source_root)
@@ -326,7 +353,8 @@ def validate_retail(source_root, summary_path, platform, source_commit):
     # 1.6 moved Everything integration to Win32 IPC and introduced the QuickJS engine.
     # Select the contract from the source provenance, independently of the build summary.
     metadata = validate_metadata(source_root, source_commit)
-    uses_quickjs = tuple(map(int, metadata["upstreamVersion"].split("."))) >= (1, 6, 0)
+    upstream = tuple(map(int, metadata["upstreamVersion"].split(".")))
+    uses_quickjs = upstream >= (1, 6, 0)
     source_notices = {"LICENSE": "LICENSE", "UPSTREAM.md": "UPSTREAM.md"}
     if uses_quickjs:
         required_pe = (*COMMON_PE, "deskcue_qjs.dll")
@@ -336,8 +364,13 @@ def validate_retail(source_root, summary_path, platform, source_commit):
     else:
         required_pe = (*COMMON_PE, "EverythingSdk.dll")
         additional_file = "ThirdParty/Everything/LICENSE.txt"
+    if upstream >= (1, 6, 3):
+        required_pe = (*required_pe, "DeskCue.UIAccess.exe", "deskcue_shell_ext.dll")
     for name in (*required_pe, *COMMON_RUNTIME, additional_file, *source_notices):
         require(name in inventory, f"required retail file missing: {name}")
+    if upstream >= (1, 6, 3):
+        require("DeskCue.Shell.msix" in inventory, "required retail file missing: DeskCue.Shell.msix")
+        validate_shell_package(safe_path(payload / "DeskCue.Shell.msix", payload), metadata["productVersion"], platform)
     manifest_names = safe_path(manifest, payload).read_text(encoding="utf-8-sig").splitlines()
     for name in manifest_names:
         _relative_name(name)

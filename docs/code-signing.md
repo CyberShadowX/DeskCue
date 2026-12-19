@@ -10,6 +10,14 @@ The authoritative delivery workflow is [deskcue-upstream.yml](../.github/workflo
 
 The original SignPath organization, API credentials, certificates, project identity, and Store identities are not owned or reused by this fork. Introducing signing later requires separate authorization and configuration owned by the fork maintainer.
 
+## GitHub delivery and Windows policy
+
+The local and GitHub release entry points select `DeskCueVerifiedForkRelease` only for the offline Native AOT payload. The compiler rejects a mixture of this mode with audit-only output or a signing tool. The optional `New-DeskCueWingetManifest.ps1` script requires signed files. The delivery workflow does not submit to WinGet or the Microsoft Store.
+
+For updates from 1.6.3.7 onward the app and standalone updater each check the latest public [DeskCue release](https://github.com/CyberShadowX/DeskCue/releases/latest) through the GitHub API. They require the release and asset to be published by GitHub Actions, the exact version, architecture, name, URL, byte count and SHA-256, and an unsigned PE without a certificate table. An unavailable API, an older release or any mismatch prevents automatic installation. The installed application remains in place. This relies on GitHub, HTTPS and the security of this repository and its workflows.
+
+Windows policy still applies. On devices requiring signed installers, contact the device administrator. UIAccess and the sparse Explorer integration require trusted signatures. Their components are included, but unsigned builds cannot activate those protected features. No certificate is installed or trusted by the release process.
+
 ## Historical upstream evidence
 
 The upstream signing document reported a test-certificate verification dated **2026-10-08** and listed Tianyu Zhu (Simon) as its committer, reviewer, and approver. Those statements describe the upstream project only. They have not been reverified here and are not evidence of DeskCue signing, fork team roles, or service authorization. The upstream author's signature and signing-service sponsorship do not transfer to DeskCue.

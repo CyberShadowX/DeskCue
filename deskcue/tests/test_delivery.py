@@ -293,6 +293,36 @@ class CandidateTests(SourceCase):
         self.assertEqual(json.loads((self.destination / "deskcue/config.json").read_text())["productVersion"], "1.6.0.1")
         self.assertEqual(metadata["upstreamCommit"], plan["upstreamCommit"])
 
+    def test_source_drift_identifies_the_reviewed_patch_file_and_line_without_promoting(self):
+        plan = self.next_upstream()
+        (self.root / "deskcue/patches/001-own.patch").write_text(
+            "diff --git a/source.txt b/source.txt\n--- a/source.txt\n+++ b/source.txt\n"
+            "@@ -1 +1 @@\n-obsolete\n+fork\n", encoding="utf-8")
+        git(self.root, "add", "deskcue/patches")
+        git(self.root, "commit", "-m", "outdated source context")
+        plan["baseCommit"] = git(self.root, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(delivery.DeliveryError, r"git apply --check.*001-own\.patch.*source\.txt:1"):
+            delivery.prepare(self.root, plan, self.destination, self.output, upstream_url=str(self.upstream))
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), plan["baseCommit"])
+        self.assertFalse((self.output / "candidate.json").exists())
+
+    def test_git_diagnostics_never_print_config_urls_raw_stderr_or_workflow_commands(self):
+        error = (b"error: patch failed: src/DeskCue/App.Tray.cs:405\n"
+                 b"error: patch failed: ::warning::fake.txt:1\n"
+                 b"error: patch failed: ../../personal.log:2\n"
+                 b"error: unexpected response from https://private.example/secret\n")
+        result = subprocess.CompletedProcess([], 1, b"", error)
+        with patch.object(delivery.subprocess, "run", return_value=result):
+            with self.assertRaises(delivery.DeliveryError) as failure:
+                delivery.git(self.root, "-c", "private=secret", "apply", "--check", "001-own.patch")
+            self.assertIn("src/DeskCue/App.Tray.cs:405", str(failure.exception))
+            with self.assertRaises(delivery.DeliveryError) as other:
+                delivery.git(self.root, "-c", "private=secret", "fetch", "https://private.example/secret")
+            self.assertIn("fetch", str(other.exception))
+            self.assertNotIn("App.Tray", str(other.exception))
+            for marker in ("personal", "secret", "private", "warning", "fake", str(self.root)):
+                self.assertNotIn(marker, str(failure.exception) + str(other.exception))
+
     def test_conflicting_replay_does_not_advance_source_or_emit_success_metadata(self):
         plan = self.next_upstream()
         patchdir = self.root / "deskcue/patches"
