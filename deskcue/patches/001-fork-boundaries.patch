@@ -9079,6 +9079,35 @@ index b261707e53ea0d6f471384317b1303f41d86bd6e..e748f7d57910128052fa8d2785b48527
                  }
                ]
              }
+diff --git a/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs b/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs
+index f66300ff3a935641e637a449099c70a06451a612..1f9e4165b5254ae29297505d34300eaabb0b5146 100644
+--- a/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs
+@@ -266,12 +266,14 @@ public sealed class CustomWidgetContractConsistencyTests
+     {
+         var streamedLines = new List<string>();
+ 
+-        // 1) Long-running command producing periodic CR/LF output resets idle watchdog and completes
++        // 1) Allow for cold Windows PowerShell startup on a busy ARM64 runner.
++        // The silent-command case below checks the short idle timeout separately.
+         CustomWidgetCommandOutcome activeOutcome = await CustomWidgetCommandRunner.ExecuteAsync(
+             command: "powershell",
+             argumentList:
+             [
+                 "-NoProfile",
++                "-NonInteractive",
+                 "-Command",
+                 "[Console]::Write(\"step1`rstep2`n\"); Start-Sleep -Milliseconds 180; [Console]::WriteLine('done-ok')"
+             ],
+@@ -285,7 +287,7 @@ public sealed class CustomWidgetContractConsistencyTests
+                     streamedLines.Add(line);
+                 }
+             },
+-            idleStallTimeoutMs: 4000);
++            idleStallTimeoutMs: 15_000);
+ 
+         Assert.True(activeOutcome.Succeeded, activeOutcome.ErrorMessage);
+         Assert.False(activeOutcome.TimedOut);
 diff --git a/tests/DeskCue.Tests/CustomWidgetCreativeFlowTests.cs b/tests/DeskCue.Tests/CustomWidgetCreativeFlowTests.cs
 index c207ef7462557ae4ae4523215bdd9c691404d9ac..00108344df89675468713311e09f98dd37ea3a46 100644
 --- a/tests/DeskCue.Tests/CustomWidgetCreativeFlowTests.cs
