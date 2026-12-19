@@ -11658,6 +11658,21 @@ index 3176305b7f62a355a2d01a90bcf97ab0c28941a4..892474a5e2bf5f6dbf1f3785d1cb7857
          DateTime originalWriteUtc = File.GetLastWriteTimeUtc(filePath);
          bool mutatedDuringVerify = false;
          tamperService.PhaseObserver = phase =>
+diff --git a/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs b/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs
+index cb7bae43cad08684d4e58b653ca48305888c8228..805a295ee077fbf1a12b8aa8deae6d463a983e6c 100644
+--- a/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs
++++ b/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs
+@@ -529,7 +529,9 @@ public sealed class StudioModelSyncAndAgentDiagnosticsTests
+     public void FirstPreviewPrompt_IncludesOnlyTheMatchingBuiltInExcerpt(string request, string templateId, string primary, string interaction)
+     {
+         string prompt = CustomWidgetArchetypeCatalog.SelectPromptBlueprintBlock(null, request, true);
+-        using var manifest = JsonDocument.Parse(CustomWidgetTemplates.GetTemplateBundle(templateId).ManifestJson);
++        // The excerpt is taken from the zh-CN bundle. Other locales rewrite the RSS
++        // defaults and reserialize the manifest, including its whitespace.
++        using var manifest = JsonDocument.Parse(CustomWidgetTemplates.GetTemplateBundle(templateId, "zh-CN").ManifestJson);
+         var elements = manifest.RootElement.GetProperty("elements");
+         Assert.Contains(elements.GetProperty(primary).GetRawText(), prompt);
+         Assert.Contains(elements.GetProperty(interaction).GetRawText(), prompt);
 diff --git a/tests/DeskCue.Tests/TestEnvironment.cs b/tests/DeskCue.Tests/TestEnvironment.cs
 index 5adfa71d01307aa03e87e27f71d956fec0dd2c91..5ec5b5cf9dac663c4b1030f06b4f2e09b17b675a 100644
 --- a/tests/DeskCue.Tests/TestEnvironment.cs
@@ -11713,6 +11728,59 @@ index 5adfa71d01307aa03e87e27f71d956fec0dd2c91..5ec5b5cf9dac663c4b1030f06b4f2e09
 +        DeskCue.Updater.Program.TestLogPath = DeskCueDataPathService.Current.UpdaterLogFilePath;
      }
  }
+diff --git a/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs b/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs
+index 2628564c2863c897cf26f3b382f265961cde4263..2435fcc4174385e0cd008935c433ca7c9522ca62 100644
+--- a/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs
++++ b/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs
+@@ -333,24 +333,38 @@ public sealed class TodoNaturalScheduleTests
+     public void InlineLeadDoesNotSilentlyClampOrDisable(string input, bool valid) =>
+         Assert.Equal(valid, TodoScheduleInput.TryNumber(input, 0, TodoReminderOptions.MaximumLeadMinutes, out _));
+ 
+-    [Fact]
+-    public void OnlyTomorrowShowsTheScheduledClockWithoutLoadingSettingsPageStrings()
++    [Theory]
++    [InlineData("zh-CN", "{0} 提醒", "提醒已关闭", "不提醒")]
++    [InlineData("zh-TW", "{0} 提醒", "提醒已關閉", "不提醒")]
++    [InlineData("en-US", "Remind at {0}", "Reminders off", "No reminder")]
++    public void OnlyTomorrowShowsTheScheduledClockWithoutLoadingSettingsPageStrings(
++        string language, string atClock, string disabled, string off)
+     {
+         var plan = TodoNaturalDateParser.Parse("明天", Now);
+         Assert.True(plan.Due.HasValue);
+         Assert.False(plan.Timed);
+         var prefs = new TodoSettingsSlice();
+         Assert.False(LocalizationService.IsPureSettingsUiKey("Todo.Reminder.AtClock"));
+-        Assert.Equal("09:00 提醒", TodoSchedulePresenter.ReminderLabel(plan, prefs, "zh-CN"));
++
++        // Windows locale data may use either a 24-hour or a day-period clock for zh-CN.
++        var culture = CultureInfo.GetCultureInfo(language);
++        string Expected(int minute, bool previousDay = false)
++        {
++            string format = culture.DateTimeFormat.ShortTimePattern.Contains('H') ? "HH:mm" : "t";
++            string clock = new TimeOnly(9, minute).ToString(format, culture);
++            string stamp = previousDay ? $"{Now.ToString("d", culture)} {clock}" : clock;
++            return string.Format(culture, atClock, stamp);
++        }
++
++        Assert.Equal(Expected(0), TodoSchedulePresenter.ReminderLabel(plan, prefs, language));
+         prefs.TodoAllDayReminderTimeMinutes = 585;
+-        Assert.Equal("09:45 提醒", TodoSchedulePresenter.ReminderLabel(plan, prefs, "zh-CN"));
+-        Assert.Equal("09:15 提醒", TodoSchedulePresenter.ReminderLabel(plan with { Offset = 30 }, prefs, "zh-CN"));
+-        var previousDay = TodoSchedulePresenter.ReminderLabel(plan with { Offset = 1440 }, prefs, "zh-CN");
+-        Assert.Contains("09:45", previousDay);
+-        Assert.NotEqual("09:45 提醒", previousDay);
++        Assert.Equal(Expected(45), TodoSchedulePresenter.ReminderLabel(plan, prefs, language));
++        Assert.Equal(Expected(15), TodoSchedulePresenter.ReminderLabel(plan with { Offset = 30 }, prefs, language));
++        Assert.Equal(Expected(45, previousDay: true),
++            TodoSchedulePresenter.ReminderLabel(plan with { Offset = 1440 }, prefs, language));
+         prefs.TodoAllDayReminderEnabled = false;
+-        Assert.Equal("提醒已关闭", TodoSchedulePresenter.ReminderLabel(plan, prefs, "zh-CN"));
+-        Assert.Equal("不提醒", TodoSchedulePresenter.ReminderLabel(plan with { Offset = -1 }, prefs, "zh-CN"));
++        Assert.Equal(disabled, TodoSchedulePresenter.ReminderLabel(plan, prefs, language));
++        Assert.Equal(off, TodoSchedulePresenter.ReminderLabel(plan with { Offset = -1 }, prefs, language));
+     }
+ 
+     [Theory]
 diff --git a/tests/DeskCue.Tests/TodoNotesGestureTests.cs b/tests/DeskCue.Tests/TodoNotesGestureTests.cs
 new file mode 100644
 index 0000000000000000000000000000000000000000..0c10d374f6b378231d448880c73bd5350ba7d93e
