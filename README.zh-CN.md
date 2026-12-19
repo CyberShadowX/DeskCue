@@ -8,6 +8,8 @@ DeskCue 是基于 [DeskBox](https://github.com/Tianyu199509/DeskBox) 的非官�
 
 软件更新仅下载本仓库发布的 DeskCue 安装包。上游版本经过统一改名、测试、构建与校验后，才成为可安装更新。软件不需要 GitHub 凭据来下载公开更新。原作者的商店、付款及反馈服务器不作为 DeskCue 的服务。
 
+直装版未签名。资源管理器菜单和管理员窗口中的 UIAccess 功能需要受信任的签名，详见[安装与更新说明](deskcue/使用与更新.md)。
+
 本地零售构建的统一入口：
 
 ```powershell
