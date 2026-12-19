@@ -7,6 +7,7 @@
 use std::mem::size_of;
 
 mod explorer_shell_launch;
+mod input_hook;
 mod music_volume;
 mod quick_access;
 mod recycle_bin;
@@ -14,6 +15,7 @@ mod shortcut;
 
 pub const DESKCUE_NATIVE_ABI_VERSION: u32 = 2;
 pub const DESKCUE_EXPLORER_SHELL_LAUNCH_STRUCT_VERSION_1: u32 = 1;
+pub const DESKCUE_INPUT_HOOK_STRUCT_VERSION_1: u32 = 1;
 pub const DESKCUE_MUSIC_VOLUME_STRUCT_VERSION_1: u32 = 1;
 pub const DESKCUE_QUICK_ACCESS_STRUCT_VERSION_1: u32 = 1;
 pub const DESKCUE_RECYCLE_BIN_STRUCT_VERSION_1: u32 = 1;
@@ -28,8 +30,9 @@ pub const DESKCUE_NATIVE_CAPABILITY_MUSIC_VOLUME_V1: u64 = 1 << 5;
 pub const DESKCUE_NATIVE_CAPABILITY_EXPLORER_SHELL_LAUNCH_V1: u64 = 1 << 6;
 pub const DESKCUE_NATIVE_CAPABILITY_QUICK_ACCESS_V1: u64 = 1 << 7;
 pub const DESKCUE_NATIVE_CAPABILITY_RECYCLE_BIN_V1: u64 = 1 << 8;
+pub const DESKCUE_NATIVE_CAPABILITY_INPUT_HOOK_V1: u64 = 1 << 9;
 
-/// Stage 4D-4B enables every prior operation plus the Quick Access boundary.
+/// Stage 5C enables every prior operation plus the native low-level input hook boundary.
 pub const DESKCUE_NATIVE_CAPABILITIES: u64 = DESKCUE_NATIVE_CAPABILITY_SHORTCUT_READ_STORED_RAW_V2
     | DESKCUE_NATIVE_CAPABILITY_SHORTCUT_READ_EFFECTIVE_DIAGNOSTIC_V2
     | DESKCUE_NATIVE_CAPABILITY_SHORTCUT_RESOLVE_NO_UI_V2
@@ -38,7 +41,8 @@ pub const DESKCUE_NATIVE_CAPABILITIES: u64 = DESKCUE_NATIVE_CAPABILITY_SHORTCUT_
     | DESKCUE_NATIVE_CAPABILITY_MUSIC_VOLUME_V1
     | DESKCUE_NATIVE_CAPABILITY_EXPLORER_SHELL_LAUNCH_V1
     | DESKCUE_NATIVE_CAPABILITY_QUICK_ACCESS_V1
-    | DESKCUE_NATIVE_CAPABILITY_RECYCLE_BIN_V1;
+    | DESKCUE_NATIVE_CAPABILITY_RECYCLE_BIN_V1
+    | DESKCUE_NATIVE_CAPABILITY_INPUT_HOOK_V1;
 
 pub const DESKCUE_NATIVE_STATUS_OK: u32 = 0;
 pub const DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT: u32 = 1;
@@ -152,6 +156,11 @@ pub const DESKCUE_RECYCLE_BIN_PHASE_PROPERTY: u32 = 1 << 6;
 pub const DESKCUE_RECYCLE_BIN_PHASE_INVOKE: u32 = 1 << 7;
 pub const DESKCUE_RECYCLE_BIN_MAX_INPUT_CHARS: u32 = 32_767;
 
+pub const DESKCUE_INPUT_HOOK_OPERATION_START_MOUSE_LL: u32 = 1;
+pub const DESKCUE_INPUT_HOOK_OPERATION_STOP_MOUSE_LL: u32 = 2;
+pub const DESKCUE_INPUT_HOOK_OPERATION_QUERY_AND_DRAIN_MOUSE_LL: u32 = 3;
+pub const DESKCUE_INPUT_HOOK_MAX_SAMPLE_CAPACITY: u32 = 32;
+
 pub const DESKCUE_SHORTCUT_READ_REQUEST_V2_SIZE_64: u32 = 144;
 pub const DESKCUE_SHORTCUT_READ_RESULT_V2_SIZE_64: u32 = 136;
 pub const DESKCUE_SHORTCUT_RESOLVE_REQUEST_V2_SIZE_64: u32 = 192;
@@ -168,6 +177,9 @@ pub const DESKCUE_QUICK_ACCESS_REQUEST_V1_SIZE_64: u32 = 96;
 pub const DESKCUE_QUICK_ACCESS_RESULT_V1_SIZE_64: u32 = 112;
 pub const DESKCUE_RECYCLE_BIN_REQUEST_V1_SIZE_64: u32 = 80;
 pub const DESKCUE_RECYCLE_BIN_RESULT_V1_SIZE_64: u32 = 104;
+pub const DESKCUE_MOUSE_DOWN_SAMPLE_V1_SIZE_64: u32 = 16;
+pub const DESKCUE_INPUT_HOOK_REQUEST_V1_SIZE_64: u32 = 64;
+pub const DESKCUE_INPUT_HOOK_RESULT_V1_SIZE_64: u32 = 80;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -455,6 +467,47 @@ pub struct DeskCueRecycleBinResultV1 {
     pub reserved: [u64; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeskCueMouseDownSampleV1 {
+    pub pt_x: i32,
+    pub pt_y: i32,
+    pub event_time: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeskCueInputHookRequestV1 {
+    pub struct_size: u32,
+    pub struct_version: u32,
+    pub operation: u32,
+    pub flags: u32,
+    pub notify_event_handle: u64,
+    pub samples_buffer: *mut DeskCueMouseDownSampleV1,
+    pub sample_capacity: u32,
+    pub reserved0: u32,
+    pub reserved: [u64; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeskCueInputHookResultV1 {
+    pub struct_size: u32,
+    pub struct_version: u32,
+    pub status: u32,
+    pub operation_hresult: i32,
+    pub win32_error: u32,
+    pub is_active: u32,
+    pub thread_id: u32,
+    pub drained_sample_count: u32,
+    pub last_callback_ticks: u64,
+    pub mouse_down_count: u64,
+    pub injected_count: u64,
+    pub dropped_count: u64,
+    pub reserved: [u64; 2],
+}
+
 const fn empty_result() -> DeskCueShortcutReadResultV2 {
     DeskCueShortcutReadResultV2 {
         struct_size: DESKCUE_SHORTCUT_READ_RESULT_V2_SIZE_64,
@@ -614,6 +667,24 @@ const fn empty_recycle_bin_result() -> DeskCueRecycleBinResultV1 {
         reserved0: 0,
         reserved1: 0,
         reserved: [0; 4],
+    }
+}
+
+const fn empty_input_hook_result() -> DeskCueInputHookResultV1 {
+    DeskCueInputHookResultV1 {
+        struct_size: DESKCUE_INPUT_HOOK_RESULT_V1_SIZE_64,
+        struct_version: DESKCUE_INPUT_HOOK_STRUCT_VERSION_1,
+        status: DESKCUE_NATIVE_STATUS_OK,
+        operation_hresult: DESKCUE_NATIVE_S_OK,
+        win32_error: 0,
+        is_active: 0,
+        thread_id: 0,
+        drained_sample_count: 0,
+        last_callback_ticks: 0,
+        mouse_down_count: 0,
+        injected_count: 0,
+        dropped_count: 0,
+        reserved: [0; 2],
     }
 }
 
@@ -1038,6 +1109,64 @@ unsafe fn validate_recycle_bin_request(request: *const DeskCueRecycleBinRequestV
         || !unsafe { is_valid_recycle_bin_input_string(&request_ref.original_parent) }
         // SAFETY: Request pointer readability is an ABI caller contract.
         || !unsafe { is_valid_recycle_bin_input_string(&request_ref.original_name) }
+    {
+        return DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+
+    DESKCUE_NATIVE_STATUS_OK
+}
+
+unsafe fn validate_input_hook_result_envelope(result: *mut DeskCueInputHookResultV1) -> u32 {
+    if result.is_null() {
+        return DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+
+    // SAFETY: The exported ABI requires a valid, readable result pointer.
+    let result_ref = unsafe { &*result };
+    if result_ref.struct_size != size_of::<DeskCueInputHookResultV1>() as u32
+        || result_ref.struct_version != DESKCUE_INPUT_HOOK_STRUCT_VERSION_1
+    {
+        return DESKCUE_NATIVE_STATUS_INCOMPATIBLE_STRUCT;
+    }
+
+    DESKCUE_NATIVE_STATUS_OK
+}
+
+unsafe fn validate_input_hook_request(request: *const DeskCueInputHookRequestV1) -> u32 {
+    if request.is_null() {
+        return DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+
+    // SAFETY: The exported ABI requires a valid, readable request pointer.
+    let request_ref = unsafe { &*request };
+    if request_ref.struct_size != size_of::<DeskCueInputHookRequestV1>() as u32
+        || request_ref.struct_version != DESKCUE_INPUT_HOOK_STRUCT_VERSION_1
+    {
+        return DESKCUE_NATIVE_STATUS_INCOMPATIBLE_STRUCT;
+    }
+
+    let valid_buffer = match request_ref.operation {
+        DESKCUE_INPUT_HOOK_OPERATION_START_MOUSE_LL => {
+            request_ref.samples_buffer.is_null() && request_ref.sample_capacity == 0
+        }
+        DESKCUE_INPUT_HOOK_OPERATION_STOP_MOUSE_LL => {
+            request_ref.notify_event_handle == 0
+                && request_ref.samples_buffer.is_null()
+                && request_ref.sample_capacity == 0
+        }
+        DESKCUE_INPUT_HOOK_OPERATION_QUERY_AND_DRAIN_MOUSE_LL => {
+            request_ref.notify_event_handle == 0
+                && request_ref.sample_capacity <= DESKCUE_INPUT_HOOK_MAX_SAMPLE_CAPACITY
+                && ((request_ref.sample_capacity == 0 && request_ref.samples_buffer.is_null())
+                    || (request_ref.sample_capacity > 0 && !request_ref.samples_buffer.is_null()))
+        }
+        _ => false,
+    };
+
+    if request_ref.flags != 0
+        || request_ref.reserved0 != 0
+        || request_ref.reserved != [0; 3]
+        || !valid_buffer
     {
         return DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT;
     }
@@ -1493,6 +1622,45 @@ unsafe fn deskcue_recycle_bin_v1_inner(
     let result_ref = unsafe { &mut *result };
     // SAFETY: Input pointer lifetimes are guaranteed by the ABI caller.
     unsafe { recycle_bin::execute(request_ref, result_ref) }
+}
+
+/// Starts, stops, or drains the CLR-free low-level mouse hook pump hosted on a
+/// pure native thread inside `deskcue_native.dll`.
+///
+/// # Safety
+///
+/// `request` must point to a readable `DeskCueInputHookRequestV1`; any non-null
+/// `samples_buffer` must remain writable for `sample_capacity` elements.
+/// `result` must remain readable and writable for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn deskcue_input_hook_v1(
+    request: *const DeskCueInputHookRequestV1,
+    result: *mut DeskCueInputHookResultV1,
+) -> u32 {
+    ffi_status_guard(|| unsafe { deskcue_input_hook_v1_inner(request, result) })
+}
+
+unsafe fn deskcue_input_hook_v1_inner(
+    request: *const DeskCueInputHookRequestV1,
+    result: *mut DeskCueInputHookResultV1,
+) -> u32 {
+    let result_status = unsafe { validate_input_hook_result_envelope(result) };
+    if result_status != DESKCUE_NATIVE_STATUS_OK {
+        return result_status;
+    }
+
+    unsafe { result.write(empty_input_hook_result()) };
+    let request_status = unsafe { validate_input_hook_request(request) };
+    if request_status != DESKCUE_NATIVE_STATUS_OK {
+        let result_ref = unsafe { &mut *result };
+        result_ref.status = request_status;
+        result_ref.operation_hresult = DESKCUE_NATIVE_E_INVALIDARG;
+        return request_status;
+    }
+
+    let request_ref = unsafe { &*request };
+    let result_ref = unsafe { &mut *result };
+    unsafe { input_hook::execute(request_ref, result_ref) }
 }
 
 #[cfg(test)]
@@ -1992,11 +2160,47 @@ mod tests {
     #[test]
     fn exported_contract_matches_abi_v2() {
         assert_eq!(deskcue_native_abi_version(), 2);
-        assert_eq!(deskcue_native_capabilities(), 511);
+        assert_eq!(deskcue_native_capabilities(), 1023);
     }
 
     #[test]
     fn x64_struct_layout_is_frozen() {
+        assert_eq!(
+            size_of::<DeskCueMouseDownSampleV1>(),
+            DESKCUE_MOUSE_DOWN_SAMPLE_V1_SIZE_64 as usize
+        );
+        assert_eq!(
+            size_of::<DeskCueInputHookRequestV1>(),
+            DESKCUE_INPUT_HOOK_REQUEST_V1_SIZE_64 as usize
+        );
+        assert_eq!(
+            size_of::<DeskCueInputHookResultV1>(),
+            DESKCUE_INPUT_HOOK_RESULT_V1_SIZE_64 as usize
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskCueInputHookRequestV1, notify_event_handle),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskCueInputHookRequestV1, samples_buffer),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskCueInputHookRequestV1, sample_capacity),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskCueInputHookRequestV1, reserved),
+            40
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskCueInputHookResultV1, last_callback_ticks),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskCueInputHookResultV1, reserved),
+            64
+        );
         assert_eq!(size_of::<DeskCueNativeUtf16BufferV1>(), 16);
         assert_eq!(
             size_of::<DeskCueNativeUtf16StringV1>(),

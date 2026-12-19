@@ -18,6 +18,7 @@ namespace DeskCue.Features.Weather;
     nameof(CitySearchText),
     nameof(CitySuggestionItems),
     nameof(IsManualLocationSelected),
+    nameof(IsAutomaticLocationSelected),
     nameof(LocationStatusText),
     nameof(NoCityResultsText),
     nameof(SelectedDataSource),

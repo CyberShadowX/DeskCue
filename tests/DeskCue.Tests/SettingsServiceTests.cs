@@ -24,6 +24,67 @@ public sealed class SettingsServiceTests : IDisposable
         _settingsRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "settings")).FullName;
     }
 
+    [Theory]
+    [InlineData("Up")]
+    [InlineData("Down")]
+    [InlineData("Auto")]
+    public async Task CapsuleDirectionOnly_IsListedAndCanBeResetAfterReopen(string direction)
+    {
+        var service = new SettingsService(_settingsRoot);
+        await service.LoadAsync();
+        var widget = new WidgetConfig { Id = "one", Name = "One", WidgetKind = WidgetKind.Todo };
+        WidgetCompactExpansionDirectionPolicy.SetOverride(widget, direction);
+        service.Settings.Widgets.Add(widget);
+        await service.SaveAsync();
+
+        var reopened = new SettingsService(_settingsRoot);
+        await reopened.LoadAsync();
+        var state = Assert.Single(CapsuleOverrideState.Enumerate(reopened.Settings));
+        Assert.Equal("Settings.Capsule.ExpansionDirection." + direction, state.DirectionLabelKey);
+        var reset = new CapsuleOverrideReset(CapsuleOverrideResetScope.WidgetAndGroup, state.Widget.Id);
+        Assert.True(CapsuleOverrideResetter.Run(reopened.Settings, reset));
+        Assert.False(CapsuleOverrideResetter.Run(reopened.Settings, reset));
+        await reopened.SaveAsync();
+
+        var final = new SettingsService(_settingsRoot);
+        await final.LoadAsync();
+        Assert.Contains(final.Settings.Widgets, w => w.Id == state.Widget.Id);
+        Assert.Empty(CapsuleOverrideState.Enumerate(final.Settings));
+    }
+
+    [Fact]
+    public void GroupOnlyOverrides_ShowOnMembersAndRespectPartialResets()
+    {
+        var other = new WidgetConfig { Id = "other" };
+        WidgetCompactExpansionDirectionPolicy.SetOverride(other, "Down");
+        var settings = new AppSettings
+        {
+            Widgets = [new() { Id = "a" }, new() { Id = "b" }, other],
+            WidgetGroups = [new() { MemberIds = ["a", "b"], CollapseBehavior = "Smart",
+                CompactExpansionDirection = "Up", CompactWidth = 180, CompactPlacement = new() }]
+        };
+        var states = CapsuleOverrideState.Enumerate(settings).ToArray();
+        Assert.Equal(3, states.Length);
+        Assert.All(states.Take(2), state =>
+        {
+            Assert.Equal("Settings.Capsule.ExpansionDirection.Up", state.DirectionLabelKey);
+            Assert.Equal(WidgetCollapseBehavior.Smart, state.Behavior);
+            Assert.Equal(180d, state.Width);
+            Assert.True(state.HasPlacement);
+        });
+        Assert.True(CapsuleOverrideResetter.Run(settings, new(CapsuleOverrideResetScope.WidthsOnly)));
+        Assert.True(CapsuleOverrideResetter.Run(settings, new(CapsuleOverrideResetScope.BehaviorOnly)));
+        var member = CapsuleOverrideState.Enumerate(settings).First();
+        Assert.Null(member.Width);
+        Assert.Equal(WidgetCollapseBehavior.System, member.Behavior);
+        Assert.True(member.HasPlacement);
+        Assert.NotNull(member.DirectionLabelKey);
+        Assert.True(CapsuleOverrideResetter.Run(settings, new(CapsuleOverrideResetScope.WidgetAndGroup, "b")));
+        Assert.Same(other, Assert.Single(CapsuleOverrideState.Enumerate(settings)).Widget);
+        Assert.True(CapsuleOverrideResetter.Run(settings, new(CapsuleOverrideResetScope.All)));
+        Assert.Empty(CapsuleOverrideState.Enumerate(settings));
+    }
+
     [Fact]
     public async Task LoadAsync_MissingSettingsKeepsInitialFileWidgetSetupPending()
     {
@@ -132,7 +193,8 @@ public sealed class SettingsServiceTests : IDisposable
         await service.LoadAsync();
 
         Assert.Equal(5 * 60, service.Settings.HiddenCacheCleanupDelaySeconds);
-        Assert.Equal(15 * 60, service.Settings.VisibleIdleCacheCleanupDelaySeconds);
+        // -1 is the visible-idle cleanup's explicit Off choice at the current schema.
+        Assert.Equal(PerformanceSettingsPolicy.CleanupNever, service.Settings.VisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(10 * 60, service.Settings.TransientWindowReleaseDelaySeconds);
         using JsonDocument persisted = JsonDocument.Parse(
             await File.ReadAllTextAsync(settingsPath));
@@ -202,7 +264,7 @@ public sealed class SettingsServiceTests : IDisposable
 
         Assert.Equal(SettingsLoadRecoveryState.Primary, service.LastLoadRecoveryState);
         Assert.Equal(SettingsMigrationPipeline.CurrentSchemaVersion, service.Settings.SchemaVersion);
-        Assert.Equal(19, service.Settings.SchemaVersion);
+        Assert.Equal(22, service.Settings.SchemaVersion);
 
         // Widgets survive the chain (and the layout-store adoption): both
         // instances keep their identity, kind, and legacy geometry — the 5→6
@@ -263,7 +325,7 @@ public sealed class SettingsServiceTests : IDisposable
         // The migrated profile is persisted back at the current schema.
         using JsonDocument persisted = JsonDocument.Parse(
             await File.ReadAllTextAsync(settingsPath));
-        Assert.Equal(19, persisted.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(SettingsMigrationPipeline.CurrentSchemaVersion, persisted.RootElement.GetProperty("schemaVersion").GetInt32());
         Assert.True(persisted.RootElement.GetProperty("fileStacksEnabled").GetBoolean());
         Assert.False(persisted.RootElement.GetProperty("fileStackAutoStacking").GetBoolean());
 
@@ -272,7 +334,7 @@ public sealed class SettingsServiceTests : IDisposable
         var reloaded = new SettingsService(_settingsRoot);
         await reloaded.LoadAsync();
         Assert.Equal(SettingsLoadRecoveryState.Primary, reloaded.LastLoadRecoveryState);
-        Assert.Equal(19, reloaded.Settings.SchemaVersion);
+        Assert.Equal(SettingsMigrationPipeline.CurrentSchemaVersion, reloaded.Settings.SchemaVersion);
         Assert.True(reloaded.Settings.FileStacksEnabled);
         Assert.False(reloaded.Settings.FileStackAutoStacking);
         Assert.Equal(2, reloaded.Settings.Widgets.Count);
@@ -1398,6 +1460,7 @@ public sealed class SettingsServiceTests : IDisposable
             GlobalHotkeyModifiers = (int)HotkeyModifierKeys.Control,
             GlobalHotkeyKey = (int)Windows.System.VirtualKey.A,
             ShowFileItemPathTooltips = false,
+            ShowFileWidgetScrollBar = false,
             WidgetHoverButtonActions = SettingsService.WidgetHoverActionAdd
         };
 
@@ -1484,6 +1547,7 @@ public sealed class SettingsServiceTests : IDisposable
         Assert.Equal(newUserDefaults.GlobalHotkeyModifiers, restoredDefaults.GlobalHotkeyModifiers);
         Assert.Equal(newUserDefaults.GlobalHotkeyKey, restoredDefaults.GlobalHotkeyKey);
         Assert.Equal(newUserDefaults.ShowFileItemPathTooltips, restoredDefaults.ShowFileItemPathTooltips);
+        Assert.Equal(newUserDefaults.ShowFileWidgetScrollBar, restoredDefaults.ShowFileWidgetScrollBar);
         Assert.Equal(SettingsService.DefaultWidgetHoverButtonActions, newUserDefaults.WidgetHoverButtonActions);
         Assert.Equal(newUserDefaults.WidgetHoverButtonActions, restoredDefaults.WidgetHoverButtonActions);
         Assert.Equal(SettingsService.WeatherSkinStandard, newUserDefaults.WeatherSkin);
@@ -1909,6 +1973,8 @@ public sealed class SettingsServiceTests : IDisposable
 
     private static object? CreateNonDefaultSettingValue(Type type, object? defaultValue)
     {
+        if (type == typeof(DeskCue.Contracts.FileIconProfile))
+            return DeskCue.Contracts.FileIconProfile.FromPreset(DeskCue.Contracts.LayoutDensityKinds.DesktopMedium);
         if (Nullable.GetUnderlyingType(type) is { IsEnum: true } enumType)
             return Enum.GetValues(enumType).Cast<object>().First(value => !Equals(value, defaultValue));
         if (type == typeof(string))

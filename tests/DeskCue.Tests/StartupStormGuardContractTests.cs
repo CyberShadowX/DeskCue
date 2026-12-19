@@ -19,8 +19,12 @@ public sealed class StartupStormGuardContractTests
         string app = File.ReadAllText(TestPaths.FromRepository(AppSource));
 
         // The shared shutdown sequence and end-session flush close the ledger.
-        // Elevation relaunch now uses normal shutdown rather than a separate
-        // constructor Environment.Exit path with a third literal call site.
+        // Only the early handoff may exit without a ledger. Once initialized,
+        // the late relaunch must go through the shared shutdown sequence.
+        int handoff = app.IndexOf("if (TryRelaunchForStartupElevation())", StringComparison.Ordinal);
+        int ledger = app.IndexOf("_startupSessionLedger = new StartupSessionLedger(", StringComparison.Ordinal);
+        Assert.True(handoff >= 0 && handoff < ledger);
+        Assert.Contains("Environment.Exit(0);", app[handoff..ledger], StringComparison.Ordinal);
         Assert.Equal(2, Count(app, "_startupSessionLedger?.MarkCleanExit();"));
         string elevation = File.ReadAllText(TestPaths.FromRepository("src/DeskCue/App.Elevation.cs"));
         Assert.Contains("await ShutdownForRestartAsync();", elevation, StringComparison.Ordinal);

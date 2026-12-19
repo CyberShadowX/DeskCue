@@ -24,6 +24,9 @@ internal sealed record DirectStartupTaskRegistration(
     string TaskName = "")
 {
     internal string? Xml { get; init; }
+    internal bool RunOnlyIfNetworkAvailable { get; init; }
+    internal int? LastResult { get; init; }
+    internal DateTime? LastRunLocal { get; init; }
 
     public string CommandLine =>
         $"\"{ExecutablePath}\" {Arguments}".TrimEnd();
@@ -42,11 +45,18 @@ internal interface IDirectStartupTaskBackend
 
     bool HasCurrentUserLegacyTask(string executablePath);
 
+    DirectStartupTaskRegistration? ReadLegacy() => null;
+
+    bool TryDeleteEnabledTwin(DirectStartupTaskRegistration active, DirectStartupTaskRegistration disabled) => false;
+
     bool IsPreferred(
         DirectStartupTaskRegistration registration,
         string executablePath);
 
     bool TryRegister(string executablePath);
+
+    bool TryRegisterChecked(string executablePath, DirectStartupTaskRegistration? expected) =>
+        TryRegister(executablePath);
 
     bool TryDelete(string? ownedExecutablePath = null);
 
@@ -96,6 +106,12 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
             out string currentError, out bool currentReadFailed);
         if (currentTask is not null)
         {
+            if (!IsCurrentUserRegistration(currentTask, currentUserSid))
+            {
+                ReadFailed = true;
+                LastError = "The logon task does not belong to the current Windows user.";
+                return null;
+            }
             return currentTask;
         }
         if (currentReadFailed)
@@ -132,6 +148,34 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
         ReadFailed = legacyReadFailed;
         LastError = legacyReadFailed ? legacyError : string.Empty;
         return null;
+    }
+
+    public DirectStartupTaskRegistration? ReadLegacy()
+    {
+        DirectStartupTaskRegistration? legacy = ReadTask(LegacyTaskName, out string error,
+            out bool failed, out bool denied);
+        if (failed && !denied)
+        {
+            ReadFailed = true;
+            LastError = error;
+        }
+        return legacy is not null && IsCurrentUserRegistration(legacy, GetCurrentUserSid()) ? legacy : null;
+    }
+
+    public bool TryDeleteEnabledTwin(DirectStartupTaskRegistration active, DirectStartupTaskRegistration disabled)
+    {
+        string sid = GetCurrentUserSid();
+        if (!active.Enabled || disabled.Enabled || active.TaskName == disabled.TaskName ||
+            !IsCurrentUserRegistration(active, sid) || !IsCurrentUserRegistration(disabled, sid) ||
+            (active.TaskName != GetTaskName(sid) && active.TaskName != LegacyTaskName) ||
+            (disabled.TaskName != GetTaskName(sid) && disabled.TaskName != LegacyTaskName))
+            return false;
+
+        // Never delete both. The disabled task is the user's durable opt-out.
+        if (ReadTask(disabled.TaskName, out _)?.Xml != disabled.Xml ||
+            ReadTask(active.TaskName, out _)?.Xml != active.Xml)
+            return false;
+        return TryDeleteTask(active.TaskName, out _);
     }
 
     public bool HasCurrentUserLegacyTask(string executablePath)
@@ -196,6 +240,7 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
                registration.StartWhenAvailable &&
                !registration.DisallowStartIfOnBatteries &&
                !registration.StopIfGoingOnBatteries &&
+               !registration.RunOnlyIfNetworkAvailable &&
                !registration.RunOnlyIfIdle &&
                (string.IsNullOrWhiteSpace(registration.TriggerDelay) ||
                 string.Equals(
@@ -220,7 +265,10 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
              StringComparison.OrdinalIgnoreCase) &&
             registration.RestartOnFailureCount == TaskRestartCount);
 
-    public bool TryRegister(string executablePath)
+    public bool TryRegister(string executablePath) =>
+        TryRegisterChecked(executablePath, Read());
+
+    public bool TryRegisterChecked(string executablePath, DirectStartupTaskRegistration? expected)
     {
         LastError = string.Empty;
         string currentUserSid;
@@ -245,6 +293,15 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
         if (previousTask.Succeeded && !IsParseableXml(previousTask.Xml))
         {
             LastError = "The previous startup task returned invalid XML; registration was left unchanged.";
+            return false;
+        }
+
+        // Revalidate the snapshot authorized by the caller after the UI round trip.
+        string? expectedXml = expected?.TaskName == taskName ? expected.Xml : null;
+        if (previousTask.Succeeded != (expectedXml is not null) ||
+            (previousTask.Succeeded && !string.Equals(previousTask.Xml, expectedXml, StringComparison.Ordinal)))
+        {
+            LastError = "Startup task changed during registration.";
             return false;
         }
 
@@ -311,7 +368,15 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
 
         List<string> failures = [];
         string taskName = GetTaskName(currentUserSid);
-        if (!TryDeleteTask(taskName, out string currentError))
+        DirectStartupTaskRegistration? current = ReadTask(taskName, out string readError, out bool readFailed);
+        if (readFailed)
+        {
+            LastError = readError;
+            return false;
+        }
+        if (current is not null && IsCurrentUserRegistration(current, currentUserSid) &&
+            (ownedExecutablePath is null || IsOwnedOrCompanionOrOrphaned(current, ownedExecutablePath)) &&
+            !TryDeleteTask(taskName, out string currentError))
         {
             failures.Add($"Current task cleanup failed: {currentError}");
         }
@@ -367,7 +432,7 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
         error = string.Empty;
         readFailed = false;
         accessDenied = false;
-        TaskXmlSnapshot result = QueryTaskXml(taskName);
+        TaskXmlSnapshot result = QueryTaskXml(taskName, includeHistory: true);
         if (!result.Succeeded)
         {
             error = result.Error;
@@ -385,7 +450,12 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
 
         try
         {
-            return ParseTaskXml(result.Xml) with { TaskName = taskName };
+            return ParseTaskXml(result.Xml) with
+            {
+                TaskName = taskName,
+                LastResult = result.LastResult,
+                LastRunLocal = result.LastRun is { } date ? DateTime.FromOADate(date) : null
+            };
         }
         catch (Exception ex)
         {
@@ -475,11 +545,12 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
 
     private const int ErrorAccessDeniedHr = unchecked((int)0x80070005);
 
-    private static TaskXmlSnapshot QueryTaskXml(string taskName)
+    private static TaskXmlSnapshot QueryTaskXml(string taskName, bool includeHistory = false)
     {
         try
         {
-            return new(DirectStartupTaskXmlReader.Read(taskName), string.Empty, false, false);
+            var task = DirectStartupTaskXmlReader.Read(taskName, includeHistory);
+            return new(task.Xml, string.Empty, false, false, task.LastResult, task.LastRun);
         }
         catch (Exception ex)
         {
@@ -492,7 +563,8 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
         }
     }
 
-    private readonly record struct TaskXmlSnapshot(string Xml, string Error, bool IsMissing, bool IsAccessDenied)
+    private readonly record struct TaskXmlSnapshot(string Xml, string Error, bool IsMissing, bool IsAccessDenied,
+        int? LastResult = null, double? LastRun = null)
     {
         public bool Succeeded => string.IsNullOrEmpty(Error);
     }
@@ -533,7 +605,7 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
         string executablePath) =>
         task.IsOwnedBy(executablePath) ||
         AppExecutablePath.IsSameInstallCompanionExecutable(task.ExecutablePath, executablePath) ||
-        (!string.IsNullOrWhiteSpace(task.ExecutablePath) && !File.Exists(task.ExecutablePath));
+        StartupTargetPolicy.Classify(task.ExecutablePath, executablePath) == StartupTarget.Missing;
 
     private static bool TryDeleteOwnedLegacyTask(
         string executablePath,
@@ -658,10 +730,13 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
             XElement? parent,
             XNamespace ns,
             string name,
-            bool defaultValue = false) =>
-            bool.TryParse(Value(parent, ns, name), out bool value)
-                ? value
-                : defaultValue;
+            bool defaultValue = false) => Value(parent, ns, name) switch
+            {
+                "1" => true,
+                "0" => false,
+                string text when bool.TryParse(text, out bool value) => value,
+                _ => defaultValue
+            };
 
         string runLevel = Value(principal, ns, "RunLevel");
         if (string.IsNullOrWhiteSpace(runLevel))
@@ -695,13 +770,17 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
             Value(settings, ns, "ExecutionTimeLimit"),
             Value(settings, ns, "MultipleInstancesPolicy"),
             BooleanValue(settings, ns, "StartWhenAvailable"),
-            BooleanValue(settings, ns, "DisallowStartIfOnBatteries"),
-            BooleanValue(settings, ns, "StopIfGoingOnBatteries"),
+            BooleanValue(settings, ns, "DisallowStartIfOnBatteries", defaultValue: true),
+            BooleanValue(settings, ns, "StopIfGoingOnBatteries", defaultValue: true),
             BooleanValue(settings, ns, "RunOnlyIfIdle"),
             Value(trigger, ns, "Delay"),
             Value(restartOnFailure, ns, "Interval"),
             restartCount,
-            Value(registrationInfo, ns, "URI").TrimStart('\\')) { Xml = taskXml };
+            Value(registrationInfo, ns, "URI").TrimStart('\\'))
+        {
+            Xml = taskXml,
+            RunOnlyIfNetworkAvailable = BooleanValue(settings, ns, "RunOnlyIfNetworkAvailable")
+        };
     }
 
     internal static bool PathsEqual(string? first, string? second)
@@ -745,6 +824,7 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
             $"startWhenAvailable={registration.StartWhenAvailable} " +
             $"disallowBattery={registration.DisallowStartIfOnBatteries} " +
             $"stopOnBattery={registration.StopIfGoingOnBatteries} " +
+            $"networkRequired={registration.RunOnlyIfNetworkAvailable} " +
             $"runOnlyIfIdle={registration.RunOnlyIfIdle} " +
             $"delay='{registration.TriggerDelay}' " +
             $"restartInterval='{registration.RestartOnFailureInterval}' " +
@@ -788,6 +868,7 @@ internal sealed partial class DirectStartupTaskBackend : IDirectStartupTaskBacke
             $"startWhenAvailable={registration.StartWhenAvailable} " +
             $"disallowBattery={!registration.DisallowStartIfOnBatteries} " +
             $"stopOnBattery={!registration.StopIfGoingOnBatteries} " +
+            $"networkUnrestricted={!registration.RunOnlyIfNetworkAvailable} " +
             $"runOnlyIfIdle={!registration.RunOnlyIfIdle} " +
             $"delay={triggerDelayOk} " +
             $"restart={IsRestartPolicySatisfied(registration)}";

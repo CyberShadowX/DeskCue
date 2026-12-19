@@ -1,3 +1,4 @@
+using DeskCue.Platform;
 using DeskCue.Helpers;
 
 namespace DeskCue.Services;
@@ -45,120 +46,79 @@ internal static class ShortcutTargetProbe
                 TargetIsDirectory: false);
         }
 
-        if (string.IsNullOrWhiteSpace(targetPath))
-        {
-            if (DeskCue.Helpers.ShortcutHelper.IsShellLinkPath(shortcutPath) &&
-                DeskCue.Helpers.ShortcutHelper.TryReadEffectiveTargetPath(shortcutPath) is
-                    { Length: > 0 } pidlEffectiveTarget)
-            {
-                return ProbeEffectiveTargetOnly(pidlEffectiveTarget);
-            }
-
-            return new(
-                ShortcutTargetKind.UriOrShellNamespace,
-                ShortcutTargetStatus.Unverifiable,
-                TargetIsDirectory: false);
-        }
-
-        string expandedTarget;
         try
         {
-            expandedTarget = Environment.ExpandEnvironmentVariables(
-                targetPath.Trim());
+            string expanded = ShortcutLaunchPolicy.ExpandTargetPath(targetPath);
+            var result = ProbeCandidate(expanded);
+            if (!result.IsBroken && expanded.Length > 0)
+            {
+                return result;
+            }
+
+            // WOW64 links can store the 64-bit path alongside a KnownFolderDataBlock.
+            if (result.IsBroken && TryResolveProgramFilesX86Counterpart(targetPath, expanded, out string x86Path))
+            {
+                result = ProbeCandidate(x86Path);
+                if (!result.IsBroken)
+                {
+                    return result;
+                }
+            }
+
+            string? effective = ShortcutHelper.TryReadEffectiveTargetPath(shortcutPath);
+            if (!string.IsNullOrWhiteSpace(effective) &&
+                !string.Equals(effective, targetPath, StringComparison.OrdinalIgnoreCase))
+            {
+                result = ProbeCandidate(ShortcutLaunchPolicy.ExpandTargetPath(effective));
+            }
+
+            // Start-menu links can expose a stale filesystem hint while their
+            // authoritative PIDL identifies an application in the Shell namespace.
+            if (result.IsBroken && IsAppsFolderTarget(shortcutPath))
+            {
+                return new(ShortcutTargetKind.UriOrShellNamespace, ShortcutTargetStatus.Unverifiable, false);
+            }
+
+            return result;
         }
         catch
         {
-            return new(
-                ShortcutTargetKind.Unknown,
-                ShortcutTargetStatus.Unverifiable,
-                TargetIsDirectory: false);
-        }
-
-        ShortcutTargetKind kind = Classify(expandedTarget);
-        if (kind is ShortcutTargetKind.Unc or ShortcutTargetKind.NetworkDrive or
-            ShortcutTargetKind.UriOrShellNamespace or ShortcutTargetKind.Unknown)
-        {
-            return new(kind, ShortcutTargetStatus.Unverifiable, TargetIsDirectory: false);
-        }
-
-        try
-        {
-            // Target existence is the dispatch input (#459, feedback 246):
-            // a shortcut to an existing local target — file or directory —
-            // uses the default verb.
-            bool targetIsDirectory = Directory.Exists(expandedTarget);
-            if (File.Exists(expandedTarget) || targetIsDirectory)
-            {
-                return new(kind, ShortcutTargetStatus.Existing, targetIsDirectory);
-            }
-
-            // 32-bit installers running under WOW64 often store raw "%ProgramFiles%\..."
-            // or "C:\Program Files\..." alongside a KnownFolderDataBlock pointing to
-            // ProgramFilesX86. Check the x86 counterpart before declaring the link broken.
-            if (TryResolveProgramFilesX86Counterpart(targetPath, expandedTarget, out string x86Counterpart))
-            {
-                bool x86IsDirectory = Directory.Exists(x86Counterpart);
-                if (File.Exists(x86Counterpart) || x86IsDirectory)
-                {
-                    return new(kind, ShortcutTargetStatus.Existing, x86IsDirectory);
-                }
-            }
-
-            // Also consult the non-raw IShellLinkW::GetPath(flags: 0) target so
-            // KnownFolderDataBlock / PIDL-backed shortcuts resolve accurately without UI.
-            if (DeskCue.Helpers.ShortcutHelper.TryReadEffectiveTargetPath(shortcutPath) is
-                { Length: > 0 } effectiveTarget &&
-                !string.Equals(effectiveTarget, targetPath, StringComparison.OrdinalIgnoreCase))
-            {
-                string expandedEffective = Environment.ExpandEnvironmentVariables(effectiveTarget.Trim());
-                ShortcutTargetKind effectiveKind = Classify(expandedEffective);
-                if (effectiveKind is ShortcutTargetKind.Unc or ShortcutTargetKind.NetworkDrive or
-                    ShortcutTargetKind.UriOrShellNamespace)
-                {
-                    return new(effectiveKind, ShortcutTargetStatus.Unverifiable, TargetIsDirectory: false);
-                }
-
-                if (effectiveKind == ShortcutTargetKind.LocalFileSystem)
-                {
-                    bool effectiveIsDirectory = Directory.Exists(expandedEffective);
-                    if (File.Exists(expandedEffective) || effectiveIsDirectory)
-                    {
-                        return new(effectiveKind, ShortcutTargetStatus.Existing, effectiveIsDirectory);
-                    }
-                }
-            }
-
-            return new(kind, ShortcutTargetStatus.Missing, TargetIsDirectory: false);
-        }
-        catch
-        {
-            return new(kind, ShortcutTargetStatus.Unverifiable, TargetIsDirectory: false);
+            return new(ShortcutTargetKind.Unknown, ShortcutTargetStatus.Unverifiable, false);
         }
     }
 
-    private static ShortcutTargetProbeResult ProbeEffectiveTargetOnly(string effectiveTarget)
+    private static bool IsAppsFolderTarget(string shortcutPath)
     {
+        // A child of AppsFolder often reports just its AppUserModelID as its
+        // parsing name. Check the root SHITEMID, never a GUID in child data.
+        return ShellLinkVtableInterop.TryReadRawPidlBytes(shortcutPath, out byte[] pidl) &&
+               pidl.Length >= 22 && pidl[0] == 20 && pidl[1] == 0 && pidl[2] == 0x1f &&
+               new Guid(pidl.AsSpan(4, 16)) == new Guid("4234D49B-0245-4DF3-B780-3893943456E1");
+    }
+
+    private static ShortcutTargetProbeResult ProbeCandidate(string expanded)
+    {
+        if (expanded.Length == 0)
+        {
+            return new(ShortcutTargetKind.UriOrShellNamespace, ShortcutTargetStatus.Unverifiable, false);
+        }
+
+        ShortcutTargetKind kind = Classify(expanded);
+        if (kind != ShortcutTargetKind.LocalFileSystem)
+        {
+            return new(kind, ShortcutTargetStatus.Unverifiable, false);
+        }
+
         try
         {
-            string expandedEffective = Environment.ExpandEnvironmentVariables(effectiveTarget.Trim());
-            ShortcutTargetKind effectiveKind = Classify(expandedEffective);
-            if (effectiveKind is ShortcutTargetKind.Unc or ShortcutTargetKind.NetworkDrive or
-                ShortcutTargetKind.UriOrShellNamespace or ShortcutTargetKind.Unknown)
-            {
-                return new(effectiveKind, ShortcutTargetStatus.Unverifiable, TargetIsDirectory: false);
-            }
-
-            bool effectiveIsDirectory = Directory.Exists(expandedEffective);
-            if (File.Exists(expandedEffective) || effectiveIsDirectory)
-            {
-                return new(effectiveKind, ShortcutTargetStatus.Existing, effectiveIsDirectory);
-            }
-
-            return new(effectiveKind, ShortcutTargetStatus.Missing, TargetIsDirectory: false);
+            // Exists() hides access failures, including RedirectionGuard rejecting
+            // traversal of a junction. Only definite absence should start repair.
+            FileAttributes attributes = File.GetAttributes(expanded);
+            return new(kind, ShortcutTargetStatus.Existing, (attributes & FileAttributes.Directory) != 0);
         }
-        catch
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            return new(ShortcutTargetKind.UriOrShellNamespace, ShortcutTargetStatus.Unverifiable, TargetIsDirectory: false);
+            return new(kind, ShortcutTargetStatus.Missing, false);
         }
     }
 
@@ -289,9 +249,9 @@ internal static class ShortcutTargetProbe
             : null;
         hasStoredArguments = !string.IsNullOrWhiteSpace(storedMetadata?.Arguments);
 
-        string? rawCandidate = !string.IsNullOrWhiteSpace(targetPathHint)
-            ? targetPathHint
-            : storedMetadata?.TargetPath;
+        string? rawCandidate = string.IsNullOrWhiteSpace(targetPathHint) ||
+            (shortcutExists && targetPathHint.Length is 258 or 259)
+            ? storedMetadata?.TargetPath : targetPathHint;
 
         string? fallbackMissingLocalExpanded = null;
         if (!string.IsNullOrWhiteSpace(rawCandidate))
@@ -396,7 +356,7 @@ internal static class ShortcutTargetProbe
 
         if (!string.IsNullOrWhiteSpace(rawTargetPath))
         {
-            string trimmedRaw = rawTargetPath.Trim();
+            string trimmedRaw = ShortcutShellPath.Unquote(rawTargetPath);
             if (!string.IsNullOrWhiteSpace(commonX86) &&
                 HasPrefixWithPathBoundary(trimmedRaw, "%CommonProgramFiles%"))
             {
@@ -470,15 +430,21 @@ internal static class ShortcutTargetProbe
         string candidate;
         try
         {
-            candidate = Environment.ExpandEnvironmentVariables(targetPath.Trim());
+            candidate = Environment.ExpandEnvironmentVariables(ShortcutShellPath.Unquote(targetPath));
         }
         catch
         {
-            candidate = targetPath.Trim();
+            candidate = ShortcutShellPath.Unquote(targetPath);
         }
         if (IsUncPath(candidate))
         {
             return ShortcutTargetKind.Unc;
+        }
+
+        if ((candidate.StartsWith(@"\\?\", StringComparison.Ordinal) && !ShortcutShellPath.IsExtendedDrive(candidate)) ||
+            candidate.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            return ShortcutTargetKind.Unknown;
         }
 
         if (Uri.TryCreate(candidate, UriKind.Absolute, out Uri? uri) &&
@@ -502,16 +468,16 @@ internal static class ShortcutTargetProbe
 
     internal static bool IsUncPath(string? path)
     {
-        return !string.IsNullOrWhiteSpace(path) &&
-               (path.StartsWith(@"\\", StringComparison.Ordinal) ||
-                path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase));
+        return path?.StartsWith(@"\\", StringComparison.Ordinal) == true &&
+            (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ||
+             (!path.StartsWith(@"\\?\", StringComparison.Ordinal) && !path.StartsWith(@"\\.\", StringComparison.Ordinal)));
     }
 
     private static bool IsNetworkDrive(string path)
     {
         try
         {
-            string? root = Path.GetPathRoot(path);
+            string? root = ShortcutShellPath.IsExtendedDrive(path) ? path.Substring(4, 3) : Path.GetPathRoot(path);
             if (string.IsNullOrWhiteSpace(root))
             {
                 return true;

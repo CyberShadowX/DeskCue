@@ -15,7 +15,7 @@ public sealed partial class ContentWidgetWindow
             QuickCaptureWidgetContentAdapter or
             ClipboardWidgetContentAdapter ||
         (CurrentContent is CustomWidgetContentAdapter custom &&
-         custom.ViewModel.AcceptsDrops) ||
+         (custom.ViewModel.AcceptsDrops || custom.HasRecycleBinDropTarget)) ||
         AnyGroupedMemberAcceptsFileDrops() ||
         base.SupportsCompactDropExpansion;
 
@@ -100,6 +100,10 @@ public sealed partial class ContentWidgetWindow
 
             WidgetItem? navFolderItem =
                 fileAdapter.TryResolveFolderNavigationDropTarget(screenX, screenY);
+            if (fileAdapter.Surface?.AllowsNavigationDrop(navFolderItem) == false)
+            {
+                return string.Empty;
+            }
             WidgetItem? hitItem = navFolderItem ??
                 FindNativeDropDataContext<WidgetItem>(
                     screenX,
@@ -285,11 +289,27 @@ public sealed partial class ContentWidgetWindow
             return _config.Name;
         }
 
-        if (CurrentContent is CustomWidgetContentAdapter customAdapter &&
-            customAdapter.ViewModel.AcceptsFileDrops)
+        if (CurrentContent is CustomWidgetContentAdapter customAdapter)
         {
-            canDrop = true;
-            return _config.Name;
+            if (customAdapter.HasRecycleBinDropTarget &&
+                customAdapter.UpdateNativeRecycleBinDragHover(
+                    screenX,
+                    screenY,
+                    HWnd,
+                    canAcceptRecyclePayload: true))
+            {
+                _nativeCustomRecycleBinHovered = true;
+                canDrop = true;
+                return localizationService.T("Widget.DropOnRecycleBinHint");
+            }
+
+            customAdapter.ClearNativeRecycleBinDragHover();
+            _nativeCustomRecycleBinHovered = false;
+            if (customAdapter.ViewModel.AcceptsFileDrops)
+            {
+                canDrop = true;
+                return _config.Name;
+            }
         }
 
         return string.Empty;
@@ -351,6 +371,10 @@ public sealed partial class ContentWidgetWindow
             WidgetItem? capturedTarget =
                 fileAdapter.TryResolveFolderNavigationDropTarget(screenX, screenY) ??
                 _nativeFileDropItemTarget;
+            if (fileAdapter.Surface?.AllowsNavigationDrop(capturedTarget) == false)
+            {
+                return false;
+            }
 
             if (isSecondaryButtonDrag)
             {
@@ -402,7 +426,7 @@ public sealed partial class ContentWidgetWindow
                     _ => null,
                 };
                 NotifyCompactDropCompletedFromHost();
-                await ImportNativeFileDropAsync(
+                return await ImportNativeFileDropAsync(
                     sourcePaths,
                     containsTemporaryFiles: false,
                     copyWhenMapped: choice != NativeRightDropChoice.Move,
@@ -412,7 +436,6 @@ public sealed partial class ContentWidgetWindow
                     allowedEffects: allowedEffects,
                     capturedItemTarget: effectiveTarget,
                     hasCapturedItemTarget: effectiveTarget is not null);
-                return true;
             }
 
             if (launchItem is not null)
@@ -457,7 +480,7 @@ public sealed partial class ContentWidgetWindow
                 : snapshotIntent;
             NotifyCompactDropCompletedFromHost();
             LeaveElevatedPointerDrag();
-            await ImportNativeFileDropAsync(
+            return await ImportNativeFileDropAsync(
                 sourcePaths,
                 containsTemporaryFiles: false,
                 copyWhenMapped: null,
@@ -467,7 +490,6 @@ public sealed partial class ContentWidgetWindow
                 allowedEffects: allowedEffects,
                 capturedItemTarget: capturedTarget,
                 hasCapturedItemTarget: capturedTarget is not null);
-            return true;
         }
 
         if (!CurrentContentAcceptsFileDrops())
@@ -478,6 +500,7 @@ public sealed partial class ContentWidgetWindow
 
         if (isSecondaryButtonDrag)
         {
+            bool wasSecondaryRecycleBinHovered = _nativeCustomRecycleBinHovered;
             var rightArgs = new NativeDropIntentEventArgs(
                 Paths: sourcePaths,
                 ScreenX: screenX,
@@ -490,6 +513,7 @@ public sealed partial class ContentWidgetWindow
                 KeyState: 0,
                 AllowedEffects: allowedEffects);
             LeaveElevatedPointerDrag();
+            _nativeCustomRecycleBinHovered = wasSecondaryRecycleBinHovered;
             NativeRightDropChoice choice = await ShowNativeRightButtonDropChoiceAsync(
                 rightArgs,
                 launchTarget: null,
@@ -497,10 +521,12 @@ public sealed partial class ContentWidgetWindow
             NotifyCompactDropCompletedFromHost();
             if (choice == NativeRightDropChoice.Cancel)
             {
+                _nativeCustomRecycleBinHovered = false;
+                (CurrentContent as CustomWidgetContentAdapter)?.ClearNativeRecycleBinDragHover();
                 return false;
             }
 
-            await ImportNativeFileDropAsync(
+            return await ImportNativeFileDropAsync(
                 sourcePaths,
                 containsTemporaryFiles: false,
                 copyWhenMapped: choice != NativeRightDropChoice.Move,
@@ -514,12 +540,13 @@ public sealed partial class ContentWidgetWindow
                     _ => null,
                 },
                 allowedEffects: allowedEffects);
-            return true;
         }
 
+        bool wasRecycleBinHovered = _nativeCustomRecycleBinHovered;
         NotifyCompactDropCompletedFromHost();
         LeaveElevatedPointerDrag();
-        await ImportNativeFileDropAsync(
+        _nativeCustomRecycleBinHovered = wasRecycleBinHovered;
+        return await ImportNativeFileDropAsync(
             sourcePaths,
             containsTemporaryFiles: false,
             copyWhenMapped: null,
@@ -527,7 +554,6 @@ public sealed partial class ContentWidgetWindow
             screenY: screenY,
             forcedIntent: null,
             allowedEffects: allowedEffects);
-        return true;
     }
 
     private bool TryLaunchElevatedShortcutDrop(

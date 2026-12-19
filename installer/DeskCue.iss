@@ -2,12 +2,12 @@
 ; 零售安装包由 scripts\build-stage-7c1-distribution.ps1 产出（Full Native AOT 载荷）。
 ; 载荷必须由 ..\scripts\publish-aot-retail.ps1 -Platform x64 生成，
 ; 以便同时生成 DeskCue.InstallManifest.txt。
-; 手动编译安装器示例：
-; ISCC /DDeskCueNativeAot=1 /DDeskCueBundledRuntime=1 /DMyAppReleaseDir=<publish 目录> DeskCue.iss
+; 手动编译安装器示例（这样编出的安装器未签名，仅用于本机自测，不得分发）：
+; ISCC /DDeskCueNativeAot=1 /DDeskCueBundledRuntime=1 /DDeskCueAllowUnsignedOutput=1 /DMyAppReleaseDir=<publish 目录> DeskCue.iss
 
 #define MyAppName "DeskCue"
-#define MyAppVersion "1.6.2.7"
-#define MyAppVersionInfo "1.6.2.7"
+#define MyAppVersion "1.6.3.7"
+#define MyAppVersionInfo "1.6.3.7"
 #define MyAppPublisher "CyberShadowX"
 #define MyAppExeName "DeskCue.exe"
 #define MyAppOutputBaseName "DeskCue_Setup"
@@ -27,6 +27,26 @@
 #define MyAppReleaseDir "..\artifacts\publish\DeskCue\x64"
 #endif
 
+; DeskCue 由独立的 GitHub 发布流程提供 SHA-256 和来源核验。
+; 该流程不提供代码签名，不能与本地审计包或签名包混用。
+#ifdef DeskCueVerifiedForkRelease
+  #if Str(DeskCueVerifiedForkRelease) != "1" || MyAppName != "DeskCue" || MyAppPublisher != "CyberShadowX" || Str(DeskCueNativeAot) != "1" || Str(DeskCueBundledRuntime) != "1"
+    #error The DeskCue fork requires a complete, offline Native AOT payload.
+  #endif
+  #ifdef DeskCueUseSignTool
+    #error Conflicting signing modes.
+  #endif
+  #ifdef DeskCueAllowUnsignedOutput
+    #error Audit output cannot be used for a DeskCue release.
+  #endif
+#else
+#ifndef DeskCueUseSignTool
+  #ifndef DeskCueAllowUnsignedOutput
+    #error Compiling a retail installer without signing. Use /DDeskCueUseSignTool=1 with /Sdeskcuesign for release builds (build-stage-7c1-distribution.ps1 -SignThumbprint or Repackage-SignedDirectInstaller.ps1), or /DDeskCueAllowUnsignedOutput=1 for CI audit, contract-test and local-test builds whose output is never distributed.
+  #endif
+#endif
+#endif
+
 [Setup]
 ; AppId 用于唯一标识同一个应用。
 AppId={{F90973DE-39B2-508A-8DEC-088C53758F37}
@@ -42,8 +62,11 @@ AppComments={cm:RuntimeDependencyComment}
 #endif
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
 UninstallDisplayIcon={app}\Assets\deskcue.ico
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; The 32-bit Setup loader must reach InitializeSetup on Win10 ARM64 to
+; explain misdirected legacy downloads. Never install x64 without the
+; IsX64Compatible check in PrepareDirectInstallPlan.
+ArchitecturesAllowed=x64compatible or arm64
+ArchitecturesInstallIn64BitMode=x64compatible or arm64
 MinVersion=10.0.19041
 DefaultDirName={code:GetDefaultInstallDir}
 DisableProgramGroupPage=yes
@@ -69,10 +92,13 @@ UsePreviousPrivileges=yes
 CloseApplications=force
 ; The short-lived thumbnail proxy batches can outlive a killed host when a
 ; shell handler hangs, so Restart Manager must cover it as well.
-CloseApplicationsFilter={#MyAppExeName},DeskCue.Settings.exe,DeskCue.ThumbnailProxy.exe
+CloseApplicationsFilter={#MyAppExeName},DeskCue.Settings.exe,DeskCue.ThumbnailProxy.exe,DeskCue.UIAccess.exe,deskcue_shell_ext.dll
 RestartApplications=no
 SetupLogging=yes
 UninstallLogging=yes
+; Legacy DeskCue uninstall logs recursively removed the shared .dbxwidget key.
+; Regenerate this installation's log from the full payload and owned entries.
+UninstallLogMode=overwrite
 ChangesAssociations=yes
 OutputDir=..\Output
 #if DeskCueBundledRuntime
@@ -122,6 +148,7 @@ Name: "arabic"; MessagesFile: "Languages\Arabic.isl"
 Name: "bengali"; MessagesFile: "Languages\Bengali.islu"
 Name: "russian"; MessagesFile: "Languages\Russian.isl"
 Name: "korean"; MessagesFile: "Languages\Korean.islu"
+Name: "turkish"; MessagesFile: "Languages\Turkish.isl"
 
 [Messages]
 #include "DeskCue.HindiBengaliMessages.iss"
@@ -269,13 +296,15 @@ brazilianportuguese.DependencyVerificationFailed=O ambiente de execução necess
 
 #include "DeskCue.NewLanguageCustomMessages.iss"
 #include "DeskCue.UninstallCustomMessages.iss"
+#include "DeskCue.MigrationCustomMessages.iss"
+#include "DeskCue.UpdateMessages.iss"
 #include "DeskCue.DependencyCustomMessages.iss"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
-Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"; Tasks: desktopicon
+Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"; Tasks: desktopicon; Check: InstallDesktopShortcut
 ; Legacy startup shortcuts are ownership-checked and migrated/cleaned by
 ; DeskCue's startup service and uninstaller rather than deleted blindly here.
 ; Remove retired settings companion payload from older installations.
@@ -289,26 +318,27 @@ Type: files; Name: "{app}\DeskCue.Settings.runtimeconfig.json"
 #if DeskCueBundledRuntime
 Source: "DeskCue.LegacyBundledRuntimeFiles.txt"; Flags: dontcopy
 Source: "{#MyAppReleaseDir}\DeskCue.InstallManifest.txt"; DestDir: "{tmp}"; DestName: "DeskCue.InstallManifest.current.txt"; Flags: ignoreversion deleteafterinstall
-Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskCue.Updater.*,deskcue_native.dll,*.pdb,DeskCue.InstallManifest.txt,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,*.pdb,DeskCue.InstallManifest.txt,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 #if DeskCueNativeAot
 Source: "{#MyAppReleaseDir}\deskcue_native.dll"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 Source: "{#MyAppReleaseDir}\DeskCue.Updater.*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion
 Source: "{#MyAppReleaseDir}\DeskCue.InstallManifest.txt"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: CleanupDeskCueInstall
 #else
-Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskCue.Updater.*,deskcue_native.dll,*.pdb,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,*.pdb,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 #if DeskCueNativeAot
 Source: "{#MyAppReleaseDir}\deskcue_native.dll"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 Source: "{#MyAppReleaseDir}\DeskCue.Updater.*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion
 #endif
+Source: "{#MyAppReleaseDir}\DeskCue.ThumbnailProxy.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Assets\deskcue.ico"; AppUserModelID: "DeskCue.DeskCue"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Assets\deskcue.ico"; AppUserModelID: "DeskCue.DeskCue"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Assets\deskcue.ico"; AppUserModelID: "DeskCue.DeskCue"; Tasks: desktopicon; Check: InstallDesktopShortcut
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunchVerifiedDeskCue
 
 #include "DeskCue.Installation.iss"
 #include "DeskCue.Migration.iss"
@@ -326,7 +356,10 @@ Root: HKA; Subkey: "Software\Classes\deskcue"; ValueType: string; ValueName: "";
 Root: HKA; Subkey: "Software\Classes\deskcue"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\deskcue\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\deskcue\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\.dbxwidget"; ValueType: string; ValueName: ""; ValueData: "DeskCue.WidgetPackage"; Flags: uninsdeletekey
+; Leave other handlers and the user's default intact in both installation scopes.
+Root: HKA; Subkey: "Software\Classes\.dbxwidget"; ValueType: string; ValueName: ""; ValueData: "DeskCue.WidgetPackage"; Flags: createvalueifdoesntexist uninsdeletekeyifempty; Check: CanSetWidgetPackageDefault
+Root: HKA; Subkey: "Software\Classes\.dbxwidget\OpenWithProgids"; ValueType: string; ValueName: "DeskCue.WidgetPackage"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\DeskCue\DirectInstall"; ValueType: string; ValueName: "WidgetAssociationMode"; ValueData: "OpenWith-v1"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage"; ValueType: string; ValueName: ""; ValueData: "DeskCue Widget Package"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
@@ -344,6 +377,7 @@ begin
   else if ActiveLanguage = 'bengali' then Result := 'bn-BD'
   else if ActiveLanguage = 'russian' then Result := 'ru-RU'
   else if ActiveLanguage = 'korean' then Result := 'ko-KR'
+  else if ActiveLanguage = 'turkish' then Result := 'tr-TR'
   else if ActiveLanguage = 'chinesesimplified' then Result := 'zh-CN'
   else if ActiveLanguage = 'chinesetraditional' then Result := 'zh-TW'
   else Result := 'en-US';
@@ -360,4 +394,11 @@ begin
       'Software\DeskCue',
       'InstallLanguage',
       InstallLanguageCode(''));
+
+  if CurStep = ssPostInstall then
+  begin
+    VerifyInstalledThumbnailProxy;
+    if not InstalledProxyCheckFailed then
+      RestoreMigratedPerUserAutoStart(WizardDirValue);
+  end;
 end;

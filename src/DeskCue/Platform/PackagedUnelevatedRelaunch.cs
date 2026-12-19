@@ -1,6 +1,17 @@
+// Shared source file: compiled into DeskCue AND DeskCue.Updater (linked in
+// DeskCue.Updater.csproj). Keep it self-contained — BCL and P/Invoke only,
+// no app-project types. The updater compiles this source under the
+// DeskCue.UpdaterPlatform namespace so test code that references both
+// assemblies never sees two internals-visible copies of the same full type
+// name (CS0433).
+
 using System.Runtime.InteropServices;
 
+#if DESKCUE_UPDATER
+namespace DeskCue.UpdaterPlatform;
+#else
 namespace DeskCue.Platform;
+#endif
 
 /// <summary>
 /// Delegates executable launches and packaged AppsFolder activations to the
@@ -81,8 +92,7 @@ internal static unsafe partial class PackagedUnelevatedRelaunch
     /// <summary>
     /// Launches an executable or shell target at Explorer's Medium integrity via
     /// the desktop shell's <c>IShellDispatch2::ShellExecute</c> automation
-    /// object. Used as the secondary unelevated relaunch channel when parent-
-    /// process handle parenting is blocked on Direct installs.
+    /// object. The desktop owner must still be the current standard-user shell.
     /// </summary>
     public static bool TryShellExecuteViaExplorer(
         string filePath,
@@ -218,7 +228,8 @@ internal static unsafe partial class PackagedUnelevatedRelaunch
             }
 
             if (desktopHwnd == 0 ||
-                ShellUnelevatedLaunch.IsShellWindowElevated(new IntPtr(desktopHwnd)) != false)
+                !ShellUnelevatedLaunch.CanUseDesktopAutomation(
+                    ShellUnelevatedLaunch.IsShellWindowElevated(new IntPtr(desktopHwnd))))
             {
                 log?.Invoke("[PackagedUnelevatedRelaunch] Desktop automation owner is not a verified standard-user shell");
                 return false;

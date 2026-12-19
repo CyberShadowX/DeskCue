@@ -133,9 +133,15 @@ public partial class WidgetViewModel
         OnPropertyChanged(nameof(SortModeLabel));
     }
 
-    public void SetSortMode(WidgetSortMode mode)
+    public void SetSortMode(WidgetSortMode mode) => SetSortMode(mode, null);
+
+    internal void SetSortMode(WidgetSortMode mode, bool? descending)
     {
         using var _ = BeginInlineLayoutUndoScope();
+        if (mode == WidgetSortMode.Manual && GroupBy != FileGrouping.None)
+        {
+            SetGrouping(FileGrouping.None);
+        }
         (WidgetSortMode currentMode, bool currentDescending) = ResolveEffectiveFolderSortState();
         WidgetSortMode nextMode;
         bool nextDescending;
@@ -145,7 +151,8 @@ public partial class WidgetViewModel
             if (mode != WidgetSortMode.Manual)
             {
                 nextMode = mode;
-                nextDescending = !currentDescending;
+                nextDescending = descending ?? !currentDescending;
+                if (nextDescending == currentDescending) return;
             }
             else
             {
@@ -156,7 +163,7 @@ public partial class WidgetViewModel
         else
         {
             nextMode = mode;
-            nextDescending = false;
+            nextDescending = mode != WidgetSortMode.Manual && descending == true;
         }
 
         bool isSubfolder = TryGetCurrentSubfolderScopeKey(out string subfolderScopeKey);
@@ -588,9 +595,101 @@ public partial class WidgetViewModel
             _folderWatcher = new FolderWatcherService(_dispatcherQueue!);
             _folderWatcher.FolderChanged += OnFolderChanged;
             _folderWatcher.FolderIconChanged += OnFolderIconChanged;
+            _folderWatcher.WatchedRootRenamed += OnWatchedRootRenamed;
+            _folderWatcher.WatchedRootUnavailable += OnWatchedRootUnavailable;
         }
 
         return _folderWatcher;
+    }
+
+    private void OnWatchedRootRenamed(string oldWatchedPath, string newWatchedPath)
+    {
+        _ = HandleWatchedRootRenamedAsync(oldWatchedPath, newWatchedPath);
+    }
+
+    private void OnWatchedRootUnavailable(string unavailablePath)
+    {
+        _ = HandleWatchedRootUnavailableAsync(unavailablePath);
+    }
+
+    private async Task HandleWatchedRootRenamedAsync(string oldWatchedPath, string newWatchedPath)
+    {
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!IsAtMappedRoot && PathsEqual(CurrentFolderPath, oldWatchedPath))
+            {
+                string root = GetMappedFolderTraversalPath();
+                bool inside = await Task.Run(() =>
+                    FileService.TryIsPathUnderDirectoryResolved(newWatchedPath, root, out bool under) && under);
+                if (_isDisposed || !PathsEqual(CurrentFolderPath, oldWatchedPath))
+                {
+                    return;
+                }
+                if (inside)
+                {
+                    if (WidgetFileStackSettings.RebaseManagedFolderPaths(Config, oldWatchedPath, newWatchedPath))
+                    {
+                        ApplyStackSettings();
+                        _settingsService.UpdateWidget(Config, notifySubscribers: false);
+                    }
+
+                    if (await NavigateToFolderAsync(newWatchedPath, visit: FolderVisit.Recovery))
+                    {
+                        return;
+                    }
+                }
+
+                await RecoverFolderLocationAsync(oldWatchedPath);
+                return;
+            }
+
+            if (!IsAtMappedRoot)
+            {
+                return;
+            }
+
+            if (ExternalRootFolderSignalHandler is { } handler)
+            {
+                await handler(Config.MappedFolderPath ?? oldWatchedPath, newWatchedPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[FolderWatcher] External root rename handling failed for '{Config.Id}': {ex.Message}");
+        }
+    }
+
+    private async Task HandleWatchedRootUnavailableAsync(string unavailablePath)
+    {
+        if (!_isDisposed && !IsAtMappedRoot)
+        {
+            await RecoverFolderLocationAsync(unavailablePath);
+        }
+
+        if (_isDisposed || ExternalRootFolderSignalHandler is not { } handler)
+        {
+            return;
+        }
+
+        try
+        {
+            string? configuredPath = Config.MappedFolderPath;
+            if (!string.IsNullOrWhiteSpace(configuredPath) &&
+                DeskCue.Services.Storage.WidgetFolderIdentityService.ProbeLogicalDirectoryEntry(configuredPath) ==
+                    DeskCue.Services.Storage.LogicalDirectoryEntryState.Missing)
+            {
+                await handler(configuredPath, null);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[FolderWatcher] External root unavailability check failed for '{Config.Id}': {ex.Message}");
+        }
     }
 
     private FolderWatcherService EnsurePublicFolderWatcher()
@@ -609,6 +708,7 @@ public partial class WidgetViewModel
         string? folderPath,
         CancellationToken cancellationToken = default)
     {
+        StopFolderEntryWatcher();
         _folderWatcher?.Stop();
         _publicFolderWatcher?.Stop();
 
@@ -634,6 +734,8 @@ public partial class WidgetViewModel
 
             await EnsurePrimaryFolderWatcher().StartAsync(watcherPath).WaitAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
+            await WatchFolderEntryAsync(folderPath);
+            cancellationToken.ThrowIfCancellationRequested();
 
             var (userDesktop, publicDesktop) = FileService.GetDesktopPaths();
             if (folderPath.Equals(userDesktop, StringComparison.OrdinalIgnoreCase))
@@ -645,6 +747,7 @@ public partial class WidgetViewModel
         {
             // Stop bumps each watcher's generation, preventing a slow probe from
             // attaching after this content switch has already been superseded.
+            StopFolderEntryWatcher();
             _folderWatcher?.Stop();
             _publicFolderWatcher?.Stop();
             throw;
@@ -658,8 +761,17 @@ public partial class WidgetViewModel
             return;
         }
 
+        StopFolderEntryWatcher();
         _folderWatcher?.Stop();
         _publicFolderWatcher?.Stop();
+    }
+
+    internal Task SuspendFolderWatchersForCloseAsync()
+    {
+        StopFolderEntryWatcher();
+        return _isDisposed ? Task.CompletedTask : Task.WhenAll(
+            _folderWatcher?.StopForManagedCloseAsync() ?? Task.CompletedTask,
+            _publicFolderWatcher?.StopForManagedCloseAsync() ?? Task.CompletedTask);
     }
 
     internal async Task ResumeFolderWatchersIfStoppedAsync()
@@ -671,7 +783,9 @@ public partial class WidgetViewModel
 
         string? activeFolder = CurrentFolderPath ?? MappedFolderPath;
         if (!string.IsNullOrWhiteSpace(activeFolder) &&
-            Directory.Exists(activeFolder) &&
+            (_folderWatcher is null || string.IsNullOrWhiteSpace(_folderWatcher.WatchedPath)) &&
+            await Task.Run(() => Directory.Exists(activeFolder)) &&
+            !_isDisposed && activeFolder == (CurrentFolderPath ?? MappedFolderPath) &&
             (_folderWatcher is null || string.IsNullOrWhiteSpace(_folderWatcher.WatchedPath)))
         {
             await ConfigureFolderWatchersAsync(activeFolder);
@@ -849,7 +963,9 @@ public partial class WidgetViewModel
             return;
         }
 
-        Items[index].Icon = null;
+        Items[index].IsProvisionalIcon = Items[index].Icon is not null;
+        Items[index].HydratedIconRequestSignature = 0;
+        Items[index].ResolvedIconPath = null;
         _fileService.ClearIconCache(folderPath, _hideShortcutArrowOverlay, _showImageFilesAsIcons);
         StartItemHydration();
     }
@@ -1322,6 +1438,15 @@ public partial class WidgetViewModel
         WidgetItem source,
         bool preserveExistingIconWhenMissing = false)
     {
+        if (!string.Equals(target.Path, source.Path, StringComparison.OrdinalIgnoreCase))
+        {
+            target.ResolvedIconPath = source.ResolvedIconPath;
+        }
+        else if (!string.IsNullOrWhiteSpace(source.ResolvedIconPath))
+        {
+            target.ResolvedIconPath = source.ResolvedIconPath;
+        }
+
         target.Name = source.Name;
         target.Path = source.Path;
         if (!string.IsNullOrWhiteSpace(source.TargetPath) ||
@@ -1347,22 +1472,32 @@ public partial class WidgetViewModel
         if (!preserveExistingIconWhenMissing || source.Icon is not null)
         {
             target.Icon = source.Icon;
+            target.IsSharedTypeIcon = source.IsSharedTypeIcon;
+            target.IsProvisionalIcon = source.IsProvisionalIcon;
+            target.HydratedIconRequestSignature = source.HydratedIconRequestSignature;
         }
-        else if (ShouldDropStaleHydratedIcon(
+        else if (target.IsCloudUnhydrated != source.IsCloudUnhydrated ||
+                 ShouldDropStaleHydratedIcon(
                      target.Icon is not null,
                      target.HydratedIconFileSize,
                      target.HydratedIconStamp,
                      source.FileSize,
                      source.LastModified))
         {
-            // Ledger mismatch: the file's size or timestamp moved since its
-            // icon was extracted (sleep-time replacements, external edits).
-            // Drop the reference so the hydration universe re-fetches under
-            // the new, content-versioned cache key; matches keep the icon
-            // without touching the cache at all.
+            // Ledger mismatch: the file's size, timestamp, or cloud hydration
+            // state moved since its icon was extracted (sleep-time replacements,
+            // external edits, OneDrive downloads). Drop the reference so the
+            // hydration universe re-fetches under the new, content-versioned
+            // cache key; matches keep the icon without touching the cache at all.
             target.Icon = null;
+            target.IsSharedTypeIcon = false;
+            target.IsProvisionalIcon = false;
+            target.HydratedIconRequestSignature = 0;
+            target.ResolvedIconPath = null;
         }
         target.FileSize = source.FileSize;
+        target.LastWriteTimeUtcTicks = source.LastWriteTimeUtcTicks;
+        target.IsCloudUnhydrated = source.IsCloudUnhydrated;
         if (source.IsFolderItemCountLoaded)
         {
             target.FolderItemCount = source.FolderItemCount;

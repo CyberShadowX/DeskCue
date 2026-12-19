@@ -13,28 +13,32 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
         Guid.NewGuid().ToString("N"));
 
     [Fact]
-    public void ProductionInventory_IsFrozenAtFortyOneFilesAndNinetySixCalls()
+    public void ProductionInventory_IsFrozenAtFiftyFilesAndOneHundredFiftySixCalls()
     {
         var expected = new Dictionary<string, int>(StringComparer.Ordinal)
         {
             ["src/DeskCue/App.PgoSeed.cs"] = 2,
+            ["src/DeskCue/Platform/StoreProfileUpgrade.cs"] = 1,
             // 3: update-check manifest, GitHub release fallback, and the
             // display-only content-manifest fetch (release-notes window).
             ["src/DeskCue/Services/AppUpdateService.cs"] = 3,
             ["src/DeskCue/Services/CitySearchService.cs"] = 1,
             ["src/DeskCue/Services/ClipboardStore.cs"] = 2,
-            ["src/DeskCue/Services/CustomWidgets/CustomWidgetDataStore.cs"] = 4,
+            ["src/DeskCue/Services/CustomWidgets/CustomWidgetDataStore.cs"] = 3,
             ["src/DeskCue/Services/CustomWidgets/CustomWidgetNetworkSourceEngine.cs"] = 2,
-            ["src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.cs"] = 5,
+            ["src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.cs"] = 4,
             ["src/DeskCue/Services/Ai/CustomWidgetRemotePromptService.cs"] = 4,
             ["src/DeskCue/Services/DeskCueAttachmentHealthService.cs"] = 1,
             ["src/DeskCue/Services/DeskCueDataBackupService.cs"] = 20,
             ["src/DeskCue/Services/DeskCueDiagnosticsBundleService.cs"] = 1,
             ["src/DeskCue/Services/DesktopAutoOrganizationSuppressionRegistry.cs"] = 2,
             ["src/DeskCue/Services/DesktopOrganization/DesktopIconPositionLedgerStore.cs"] = 2,
+            ["src/DeskCue/Services/DesktopOrganization/DesktopShortcutAutoUpdateService.cs"] = 4,
             ["src/DeskCue/Services/DesktopOrganizationHistoryStore.cs"] = 2,
             ["src/DeskCue/Services/DesktopOrganizationRecoveryStore.cs"] = 2,
             ["src/DeskCue/Services/FeedbackService.cs"] = 6,
+            // Per-widget file tags use the generated FileTagJson context for both operations.
+            ["src/DeskCue/Services/FileDisplay/FileTagCatalog.cs"] = 2,
             ["src/DeskCue/Services/GlanceImageService.cs"] = 2,
             ["src/DeskCue/Services/GlanceWidgetStore.cs"] = 7,
             ["src/DeskCue/Services/LocalizationService.cs"] = 1,
@@ -52,6 +56,7 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
             // the client and server. The remote sink itself serializes via
             // SettingsService.SerializeCurrentSettings under the service
             // lock since batch R9, so it no longer appears here.
+            // Local window preferences and the user's saved visual theme (load and save).
             ["src/DeskCue/Services/SettingsIpcClient.cs"] = 2,
             ["src/DeskCue/Services/SettingsIpcProtocol.cs"] = 3,
             ["src/DeskCue/Services/SettingsIpcServer.cs"] = 2,
@@ -61,8 +66,14 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
             // current layout (batches 3d/R2) + boot-adoption deserialize +
             // snapshot serialize (batch R8 settings.snapshot).
             ["src/DeskCue/Services/SettingsService.cs"] = 10,
+            ["src/DeskCue/Services/ShellIntegration/ShellContextMenuCommandServer.cs"] = 1,
+            ["src/DeskCue/Services/ShellIntegration/ShellContextMenuStateWriter.cs"] = 1,
+            // The login attempt journal has one source-generated read/write pair.
+            ["src/DeskCue/Services/Startup/StartupAttemptLog.cs"] = 2,
             // Startup session ledger: read-previous + write-current breadcrumb.
             ["src/DeskCue/Services/StartupSessionLedger.cs"] = 2,
+            // Bootstrap pointer store for custom AppData data-root relocation.
+            ["src/DeskCue/Services/Storage/AppDataRootBootstrapStore.cs"] = 3,
             // Crash event report serialization for the support package.
             ["src/DeskCue/Services/WindowsCrashEventCollector.cs"] = 1,
             ["src/DeskCue/Services/SyncOutboxStore.cs"] = 2,
@@ -94,8 +105,8 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
             Assert.Equal(expectedCount, actual[path]);
         }
 
-        Assert.Equal(43, actual.Count);
-        Assert.Equal(144, actual.Values.Sum());
+        Assert.Equal(50, actual.Count);
+        Assert.Equal(156, actual.Values.Sum());
 
         string[] expectedContextOwners =
         [
@@ -108,9 +119,11 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
             "src/DeskCue/Services/DeskCueDataBackupService.cs",
             "src/DeskCue/Services/DeskCueDiagnosticsBundleService.cs",
             "src/DeskCue/Services/DesktopOrganization/DesktopIconPositionLedgerStore.cs",
+            "src/DeskCue/Services/DesktopOrganization/DesktopShortcutAutoUpdateService.cs",
             "src/DeskCue/Services/DesktopOrganizationHistoryStore.cs",
             "src/DeskCue/Services/DesktopOrganizationRecoveryStore.cs",
             "src/DeskCue/Services/FeedbackService.cs",
+            "src/DeskCue/Services/FileDisplay/FileTagCatalog.cs",
             "src/DeskCue/Services/GlanceImageService.cs",
             "src/DeskCue/Services/GlanceWidgetStore.cs",
             "src/DeskCue/Services/LocalizationService.cs",
@@ -124,7 +137,10 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
             "src/DeskCue/Services/SearchRecommendationLayoutService.cs",
             "src/DeskCue/Services/SettingsIpcProtocol.cs",
             "src/DeskCue/Services/SettingsService.cs",
+            "src/DeskCue/Services/ShellIntegration/ShellContextMenuJsonContext.cs",
+            "src/DeskCue/Services/Startup/StartupAttemptLog.cs",
             "src/DeskCue/Services/StartupSessionLedger.cs",
+            "src/DeskCue/Services/Storage/AppDataRootBootstrapStore.cs",
             "src/DeskCue/Services/SyncRevisionsStore.cs",
             "src/DeskCue/Services/SyncStateStore.cs",
             "src/DeskCue/Services/TodoWidgetStore.cs",
@@ -143,8 +159,11 @@ public sealed class JsonSerializationBaselineContractTests : IDisposable
             .Order()
             .ToArray();
 
-        Assert.Equal(35, actualContextOwners.Length);
+        Assert.Equal(40, actualContextOwners.Length);
         Assert.Equal(expectedContextOwners, actualContextOwners);
+        string tagSource = File.ReadAllText(TestPaths.FromRepository("src/DeskCue/Services/FileDisplay/FileTagCatalog.cs"));
+        Assert.Equal(2, Regex.Matches(tagSource, Regex.Escape("FileTagJson.Default.FileTagCatalog")).Count);
+        Assert.DoesNotContain("JsonSerializerOptions", tagSource, StringComparison.Ordinal);
 
         // External AOT smoke sources must also stay reflection-free and source-generated.
         foreach (string smokePath in Directory.EnumerateFiles(

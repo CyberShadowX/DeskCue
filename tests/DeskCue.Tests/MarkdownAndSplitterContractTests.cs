@@ -329,11 +329,13 @@ public sealed class MarkdownAndSplitterContractTests
     {
         string shell = File.ReadAllText(TestPaths.FromRepository(
             "src/DeskCue/Controls/WidgetShell.xaml.cs"));
+        string fastForward = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskCue/Controls/WidgetShell.TransitionFastForward.cs"));
 
-        Assert.Contains("completionFallback", shell, StringComparison.Ordinal);
+        Assert.Contains("completionFallbackDelay", shell, StringComparison.Ordinal);
         Assert.Contains("profile.DurationMilliseconds + 250", shell, StringComparison.Ordinal);
-        Assert.Contains("Task.Delay(completionFallbackDelay)", shell, StringComparison.Ordinal);
-        Assert.Contains("DispatcherQueue.TryEnqueue(() => Settle(cancelled: false))", shell, StringComparison.Ordinal);
+        Assert.Contains("Task.Delay(completionFallbackDelay, token)", fastForward, StringComparison.Ordinal);
+        Assert.Contains("DispatcherQueue.TryEnqueue(() => Settle(cancelled: false))", fastForward, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -341,6 +343,8 @@ public sealed class MarkdownAndSplitterContractTests
     {
         string groups = File.ReadAllText(TestPaths.FromRepository(
             "src/DeskCue/Services/WidgetManager.Groups.cs"));
+        string contentSwitching = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskCue/Views/ContentWidgetWindow.ContentSwitching.cs"));
 
         int begin = groups.IndexOf(
             "preparation.BeginTransition()",
@@ -353,7 +357,8 @@ public sealed class MarkdownAndSplitterContractTests
 
         string committedTransaction = groups[begin..end];
         Assert.Contains("new CancellationTokenSource()", committedTransaction, StringComparison.Ordinal);
-        Assert.Contains("CancellationToken.None", committedTransaction, StringComparison.Ordinal);
+        Assert.Contains("AnimateContentSwitchAsync(", contentSwitching, StringComparison.Ordinal);
+        Assert.Contains("CancellationToken.None);", contentSwitching, StringComparison.Ordinal);
         Assert.DoesNotContain(
             "request.CancellationToken.ThrowIfCancellationRequested()",
             committedTransaction,
@@ -585,7 +590,7 @@ public sealed class MarkdownAndSplitterContractTests
 
         Assert.Contains("x:Name=\"DetailEmptyState\"", xaml, StringComparison.Ordinal);
         Assert.Contains("Text=\"{Binding EmptyStateTitle}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"{Binding EmptyStateText}\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Text=\"{Binding EmptyStateText}\"", xaml, StringComparison.Ordinal);
         Assert.Contains("Click=\"AddNoteCardButton_Click\"", xaml, StringComparison.Ordinal);
         Assert.Contains("Visibility=\"{Binding InputAreaVisibility}\"", xaml, StringComparison.Ordinal);
         Assert.Contains("ViewModel.PropertyChanged += ViewModel_PropertyChanged", code, StringComparison.Ordinal);

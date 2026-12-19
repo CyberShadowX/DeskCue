@@ -51,8 +51,7 @@ public sealed class SettingsIpcFacadeTests : IDisposable
         public bool ResetResult = true;
         public bool RefreshCalled;
         public bool? SetEnabledArg;
-        public bool GestureOwnedResult;
-        public bool GestureOwnedArg;
+        public bool GestureOwnedResult = false;
         public bool DoubleClickArg;
         public bool SuspendCalled;
         public bool ResumeCalled;
@@ -648,8 +647,8 @@ public sealed class SettingsIpcFacadeTests : IDisposable
         public Func<string, CancellationToken, Task<ManagedStorageMigrationPreview>>? PreviewHandler;
         public Func<string, ManagedStorageMigrationOptions?, Task<ManagedStorageMigrationResult>>? MigrateHandler;
         public Func<string, CancellationToken, Task<ManagedStorageMigrationResult?>>? EmptySwitchHandler;
-        public Func<string, CancellationToken, Task<ManagedStorageMigrationCleanupResult>>? RetrySourceCleanupHandler;
-        public Func<string, CancellationToken, Task<ManagedStorageMigrationCleanupResult>>? CleanupCopiesHandler;
+        public Func<string, CancellationToken, Task<ManagedStorageMigrationCleanupResult>>? RetrySourceCleanupHandler = null;
+        public Func<string, CancellationToken, Task<ManagedStorageMigrationCleanupResult>>? CleanupCopiesHandler = null;
         public ManagedStorageMigrationOptions? LastMigrationOptions;
 
         public Task<ManagedStorageMigrationPreview> PreviewManagedStorageMigrationAsync(
@@ -800,6 +799,13 @@ public sealed class SettingsIpcFacadeTests : IDisposable
         public Task<DesktopOrganizationUndoResult> AbandonDesktopOrganizationUndoAsync(string historyId) =>
             Task.FromResult(new DesktopOrganizationUndoResult(DesktopOrganizationUndoOutcome.Completed));
 
+        public Dictionary<string, string>? LastBorderReset { get; private set; }
+        public Task ResetWidgetBorderOverrides(Dictionary<string, string> expectedModes)
+        {
+            LastBorderReset = expectedModes;
+            return Task.CompletedTask;
+        }
+
         public bool? LastResetChromeInteractiveArg { get; private set; }
 
         public Task ResetWidgetChromeOverrides(bool interactive)
@@ -848,7 +854,7 @@ public sealed class SettingsIpcFacadeTests : IDisposable
 
         public event Action? DisplayTopologyChanged;
 
-        public event Action? ScreenHomeChanged;
+        public event Action? ScreenHomeChanged { add { } remove { } }
 
         public event Action? AutoStartStateChanged;
 
@@ -927,8 +933,18 @@ public sealed class SettingsIpcFacadeTests : IDisposable
             return Task.CompletedTask;
         }
 
+        public bool? LastExportIncludeStudioRecentContext { get; private set; }
+
         public Task<string> ExportDiagnosticBundleAsync(string destinationDirectory) =>
-            Task.FromResult(ExportResult);
+            ExportDiagnosticBundleAsync(destinationDirectory, includeStudioRecentContext: true);
+
+        public Task<string> ExportDiagnosticBundleAsync(
+            string destinationDirectory,
+            bool includeStudioRecentContext)
+        {
+            LastExportIncludeStudioRecentContext = includeStudioRecentContext;
+            return Task.FromResult(ExportResult);
+        }
 
         public Task<bool> UploadDiagnosticsForFeedbackAsync(long feedbackId, string tempDirectory) =>
             Task.FromResult(UploadResult);
@@ -939,6 +955,16 @@ public sealed class SettingsIpcFacadeTests : IDisposable
 
         public Task<StartupOperationResult> GetAutoStartStatusAsync() =>
             Task.FromResult(AutoStartStatus);
+
+        public Task<StartupOperationResult> SetStartupPreferenceAsync(StartupPreference preference) =>
+            Task.FromResult(AutoStartStatus = AutoStartStatus with { Preference = preference });
+
+        public string? LastConfirmedStartupPath;
+        public Task<StartupOperationResult> SwitchAutoStartInstallationAsync(string confirmedPath)
+        {
+            LastConfirmedStartupPath = confirmedPath;
+            return SetAutoStartEnabledAsync(true);
+        }
 
         public Task<StartupOperationResult> SetAutoStartEnabledAsync(bool enabled)
         {
@@ -1297,6 +1323,9 @@ public sealed class SettingsIpcFacadeTests : IDisposable
             Assert.Equal("C:\\old", loop.AppActions.SyncedShortcutRoot);
 
             Assert.Equal("C:\\diag.zip", await remote.ExportDiagnosticBundleAsync("C:\\out"));
+            Assert.True(loop.AppActions.LastExportIncludeStudioRecentContext);
+            Assert.Equal("C:\\diag.zip", await remote.ExportDiagnosticBundleAsync("C:\\out", includeStudioRecentContext: false));
+            Assert.False(loop.AppActions.LastExportIncludeStudioRecentContext);
             Assert.True(await remote.UploadDiagnosticsForFeedbackAsync(55, "ignored"));
 
             Assert.Null(remote.GetRuntimeHealthSnapshot());
@@ -1316,10 +1345,21 @@ public sealed class SettingsIpcFacadeTests : IDisposable
             StartupOperationResult disabledAutoStart = await remote.SetAutoStartEnabledAsync(false);
             Assert.Equal(StartupRegistrationState.NotRegistered, disabledAutoStart.State);
             Assert.False(loop.AppActions.LastSetAutoStartEnabled);
+            var choice = await remote.SetStartupPreferenceAsync(StartupPreference.Compatible);
+            Assert.Equal(StartupPreference.Compatible, choice.Preference);
+            Assert.False(choice.IsEnabled);
 
             StartupOperationResult reenabledAutoStart = await remote.SetAutoStartEnabledAsync(true);
             Assert.Equal(StartupRegistrationState.Enabled, reenabledAutoStart.State);
             Assert.True(loop.AppActions.LastSetAutoStartEnabled);
+            const string oldPath = @"C:\旧版本\DeskCue.exe";
+            loop.AppActions.AutoStartStatus = new(StartupRegistrationState.PathMismatch)
+                { ConflictingExecutable = oldPath, CanSwitchInstallation = true };
+            var conflict = await remote.GetAutoStartStatusAsync();
+            Assert.True(conflict.CanSwitchInstallation);
+            Assert.Equal(oldPath, conflict.ConflictingExecutable);
+            Assert.True((await remote.SwitchAutoStartInstallationAsync(oldPath)).IsEnabled);
+            Assert.Equal(oldPath, loop.AppActions.LastConfirmedStartupPath);
 
             await loop.Server.SendEventAsync(SettingsIpcMethods.AppDisplayTopologyChanged, null);
             await topologyChanged.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1336,7 +1376,7 @@ public sealed class SettingsIpcFacadeTests : IDisposable
 
     private sealed class FakeBackupCommands : IBackupCommands
     {
-        public bool Stopping;
+        public bool Stopping = false;
         public string? ExportDir;
         public bool ExportIncludeClipboard;
 
@@ -1435,7 +1475,7 @@ public sealed class SettingsIpcFacadeTests : IDisposable
         public BackupEndpoint? ProbedEndpoint;
         public BackupEndpoint? ListedEndpoint;
 
-        public event Action<BackupUploadNotification>? UploadCompleted;
+        public event Action<BackupUploadNotification>? UploadCompleted { add { } remove { } }
 
         public BackupSettingsSnapshot Read() => Snapshot;
 
@@ -1487,13 +1527,20 @@ public sealed class SettingsIpcFacadeTests : IDisposable
         public string? CheckVersionArg;
         public DeskCue.Models.AppUpdateManifest? DownloadManifestArg;
         public string? InstallerPathArg;
+        public string? RouteHostArg;
+        public Task<bool> SwitchDownloadRouteAsync(string host)
+        {
+            RouteHostArg = host;
+            return Task.FromResult(host == "ghfast.top");
+        }
+
         public string InstallerUrlResult = "https://update/next";
 
-        public event Action<DeskCue.Models.AppUpdateCheckResult>? CheckCompleted;
+        public event Action<DeskCue.Models.AppUpdateCheckResult>? CheckCompleted { add { } remove { } }
 
-        public event Action<DeskCue.Models.AppUpdateDownloadProgress>? DownloadProgressChanged;
+        public event Action<DeskCue.Models.AppUpdateDownloadProgress>? DownloadProgressChanged { add { } remove { } }
 
-        public event Action<DeskCue.Models.AppUpdateDownloadResult>? DownloadCompleted;
+        public event Action<DeskCue.Models.AppUpdateDownloadResult>? DownloadCompleted { add { } remove { } }
 
         public AppUpdateCheckResult? LastCheckResult => CheckResult;
 
@@ -1640,6 +1687,19 @@ public sealed class SettingsIpcFacadeTests : IDisposable
                 await remote.DownloadUpdateAsync(new DeskCue.Models.AppUpdateManifest());
             Assert.NotNull(download);
             Assert.NotNull(loop.UpdateService.DownloadManifestArg);
+            Assert.True(await remote.SwitchDownloadRouteAsync("ghfast.top"));
+            Assert.Equal("ghfast.top", loop.UpdateService.RouteHostArg);
+            Assert.False(await remote.SwitchDownloadRouteAsync("unlisted.example"));
+
+            var received = new TaskCompletionSource<AppUpdateDownloadProgress>(TaskCreationOptions.RunContinuationsAsynchronously);
+            remote.DownloadProgressChanged += p => received.TrySetResult(p);
+            await loop.Server.SendEventAsync(SettingsIpcMethods.UpdateDownloadProgress,
+                SettingsIpcPayload.Encode(new AppUpdateDownloadProgress(2, 5, "ghfast.top", true),
+                    SettingsIpcJsonContext.Default.AppUpdateDownloadProgress));
+            var progress = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("ghfast.top", progress.RouteHost);
+            Assert.True(progress.Restarted);
+            Assert.Equal(2, progress.BytesReceived);
 
             AppUpdateInstallResult install = remote.StartInstallerHelper("C:\\downloads\\setup.exe");
             Assert.Equal("C:\\downloads\\setup.exe", loop.UpdateService.InstallerPathArg);
@@ -1720,6 +1780,9 @@ public sealed class SettingsIpcFacadeTests : IDisposable
             await remote.ApplyGroupPresentation(renameChange);
             Assert.Single(loop.Widget.GroupPresentations);
             Assert.Equal("Workstation", loop.Widget.GroupPresentations[0].Name);
+
+            await remote.ResetWidgetBorderOverrides(new() { ["widget-1"] = "None" });
+            Assert.Equal("None", loop.Widget.LastBorderReset!["widget-1"]);
 
             await remote.ResetWidgetChromeOverrides(interactive: true);
             Assert.True(loop.Widget.LastResetChromeInteractiveArg);

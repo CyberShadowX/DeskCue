@@ -10,17 +10,21 @@ namespace DeskCue.Features.Performance;
     nameof(AllowVinylRotation),
     nameof(AvailableHiddenCacheCleanupDelayOptions),
     nameof(AvailableHiddenCacheCleanupScopeOptions),
+    nameof(AvailableIdleWorkingSetTrimDelayOptions),
     nameof(AvailablePerformanceCacheBudgetOptions),
     nameof(AvailablePerformanceModeOptions),
     nameof(AvailableVisibleIdleCacheCleanupDelayOptions),
     nameof(ContinuousDecorativeAnimationsSummaryText),
     nameof(IdleWorkingSetTrimEnabled),
+    nameof(IsCapsuleModeActive),
     nameof(KeepCapsuleContentWarm),
     nameof(KeepWarmCacheWhenHidden),
     nameof(SelectedHiddenCacheCleanupDelaySeconds),
     nameof(SelectedHiddenCacheCleanupScope),
+    nameof(SelectedIdleWorkingSetTrimDelaySeconds),
     nameof(SelectedPerformanceCacheBudget),
     nameof(SelectedPerformanceMode),
+    nameof(CanUndoMode),
     nameof(SelectedVisibleIdleCacheCleanupDelaySeconds)
 ], [])]
 public sealed partial class PerformanceSettingsViewModel

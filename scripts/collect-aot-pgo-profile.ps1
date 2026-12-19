@@ -120,12 +120,14 @@ try {
 
     $envBackup = @{
         DESKCUE_AOT_PREVIEW_DATA_ROOT = [Environment]::GetEnvironmentVariable("DESKCUE_AOT_PREVIEW_DATA_ROOT", "Process")
+        DESKCUE_PGO_INTERACTIVE_WARMUP = [Environment]::GetEnvironmentVariable("DESKCUE_PGO_INTERACTIVE_WARMUP", "Process")
         DOTNET_TieredPGO = [Environment]::GetEnvironmentVariable("DOTNET_TieredPGO", "Process")
         DOTNET_TC_QuickJitForLoops = [Environment]::GetEnvironmentVariable("DOTNET_TC_QuickJitForLoops", "Process")
         DOTNET_ReadyToRun = [Environment]::GetEnvironmentVariable("DOTNET_ReadyToRun", "Process")
     }
     try {
         [Environment]::SetEnvironmentVariable("DESKCUE_AOT_PREVIEW_DATA_ROOT", $previewDataRoot, "Process")
+        [Environment]::SetEnvironmentVariable("DESKCUE_PGO_INTERACTIVE_WARMUP", "1", "Process")
         [Environment]::SetEnvironmentVariable("DOTNET_TieredPGO", "1", "Process")
         [Environment]::SetEnvironmentVariable("DOTNET_TC_QuickJitForLoops", "1", "Process")
         [Environment]::SetEnvironmentVariable("DOTNET_ReadyToRun", "0", "Process")
@@ -207,7 +209,8 @@ try {
                 "DeskCue.Controls.WidgetContents.FileSurfaceContent",
                 "DeskCue.Controls.WidgetContents.CustomWidgetNativeRenderer",
                 "DeskCue.Controls.WidgetContents.TodoWidgetContent",
-                "DeskCue.Controls.WidgetContents.WeatherWidgetContent"
+                "DeskCue.Controls.WidgetContents.WeatherWidgetContent",
+                "DeskCue.Controls.WidgetContents.QuickCaptureSurfaceContent"
             )
             $missingHotTypes = @($requiredHotTypes | Where-Object { -not $typeNames.Contains($_) })
             if ($missingHotTypes.Count -gt 0) {

@@ -325,9 +325,7 @@ public static class ShortcutHelper
             !string.IsNullOrWhiteSpace(candidateTarget))
         {
             string expanded = Environment.ExpandEnvironmentVariables(candidateTarget);
-            if (expanded.Length < 258 ||
-                File.Exists(StorageMigrationNativeMethods.Extended(expanded)) ||
-                Directory.Exists(StorageMigrationNativeMethods.Extended(expanded)))
+            if (expanded.Length is < 258 or > 259)
             {
                 return candidateTarget;
             }
@@ -356,7 +354,7 @@ public static class ShortcutHelper
         }
 
         // A 259-character prefix can itself name a different file.
-        if (targetTruncated)
+        if (targetTruncated || (!hasShortCompressedLongPath && candidateTarget?.Length is 258 or 259))
         {
             return null;
         }

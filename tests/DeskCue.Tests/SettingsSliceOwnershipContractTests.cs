@@ -150,6 +150,8 @@ public sealed class SettingsSliceOwnershipContractTests
 
     private static object? NonDefaultValue(Type type)
     {
+        if (type == typeof(DeskCue.Contracts.FileIconProfile))
+            return DeskCue.Contracts.FileIconProfile.FromPreset(DeskCue.Contracts.LayoutDensityKinds.DesktopMedium);
         if (Nullable.GetUnderlyingType(type) is { IsEnum: true } enumType)
             return Enum.GetValues(enumType).Cast<object>().First();
         if (type == typeof(string))
@@ -226,9 +228,6 @@ public sealed class SettingsSliceOwnershipContractTests
         // the restore-defaults command carries (R9 — snapshots strip the
         // layout domain, so the reset rides ApplyGroupNavigationDefaults).
         ["src/DeskCue/Services/InProcessSettingsWidgetActions.cs"] = 10,
-        // Capsule override resetter (batch R2): 8 = Widgets/WidgetGroups
-        // scans shared by the host mirror and the main-process executor.
-        ["src/DeskCue/Services/CapsuleOverrideResetter.cs"] = 8,
         // Settings host (batch 3c-3b): 8 = the reload bridge diffing theme
         // (3 fields), language, and nothing else against the pre-reload
         // state to decide which host-side replay to run. Deep review R13-3
@@ -272,7 +271,9 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskCue/Services/DesktopOrganizationTransaction.Restore.cs"] = 3,
         ["src/DeskCue/Services/DesktopOrganizationTransaction.cs"] = 9,
         ["src/DeskCue/Services/DirectStartupService.cs"] = 2,
-        ["src/DeskCue/Services/DragDropPermissionService.cs"] = 3,
+        // Five hits are the Settings.AutoStart.* localization key literals in
+        // FormatStartupStatus (matching the Settings.AutoStart facade name), not slice property reads.
+        ["src/DeskCue/Services/DragDropPermissionService.cs"] = 5,
         ["src/DeskCue/Services/EverythingSearchService.cs"] = 12,
         // +2: the missing-dictionary-key fallback reads the widgets list and
         // deleted ids to decide whether a feature widget is live (the list
@@ -374,7 +375,6 @@ public sealed class SettingsSliceOwnershipContractTests
         // only the ResizeSnapEnabled read of the restore-defaults
         // guide-overlay sync remains).
         ["src/DeskCue/ViewModels/SettingsViewModel.AppearanceOptions.cs"] = 1,
-        ["src/DeskCue/ViewModels/SettingsViewModel.CapsuleOptions.cs"] = 20,
         ["src/DeskCue/ViewModels/SettingsViewModel.DesktopOrganization.cs"] = 1,
         ["src/DeskCue/ViewModels/SettingsViewModel.FileStackOptions.cs"] = 1,
         // Batch 37 moved the group-navigation default writes (wheel switch,
@@ -390,9 +390,6 @@ public sealed class SettingsSliceOwnershipContractTests
         ["src/DeskCue/ViewModels/TodoWidgetViewModel.DetailAndAttachments.cs"] = 1,
         ["src/DeskCue/ViewModels/TodoWidgetViewModel.FilteringAndAppearance.cs"] = 21,
         ["src/DeskCue/ViewModels/TodoWidgetViewModel.cs"] = 12,
-        ["src/DeskCue/ViewModels/WeatherWidgetViewModel.DataProcessing.cs"] = 21,
-        ["src/DeskCue/ViewModels/WeatherWidgetViewModel.RefreshAndLayout.cs"] = 1,
-        ["src/DeskCue/ViewModels/WeatherWidgetViewModel.cs"] = 24,
         ["src/DeskCue/ViewModels/WidgetViewModel.ItemHydration.cs"] = 3,
         ["src/DeskCue/ViewModels/WidgetViewModel.LayoutAndSettings.cs"] = 17,
         ["src/DeskCue/ViewModels/WidgetViewModel.Operations.cs"] = 2,
@@ -428,7 +425,7 @@ public sealed class SettingsSliceOwnershipContractTests
     };
 
     private static readonly Regex FacadePassthroughAccess = new(
-        @"(?<![A-Za-z])settings\.(?:" +
+        @"(?<![A-Za-z""])settings\.(?:" +
         string.Join('|', FacadeProperties.Select(p => p.Name).OrderByDescending(n => n.Length)) +
         @")\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);

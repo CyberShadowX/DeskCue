@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using DeskCue.Controls.WidgetContents;
 using DeskCue.Views;
 
 namespace DeskCue.Tests;
@@ -32,12 +34,10 @@ public sealed class NativeDropVisualContractTests
         string description = ReadRepositoryFile(
             "src/DeskCue/Platform/NativeDropDescriptionWriter.cs");
 
+        // XAML content is hidden only while the native Shell drag image is
+        // actually drawing; otherwise XAML is the sole visual owner.
         Assert.Contains(
-            "e.DragUIOverride.IsContentVisible = false;",
-            surface,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "e.DragUI.SetContentFromDataPackage();",
+            "e.DragUIOverride.IsContentVisible = !hasShellVisual;",
             surface,
             StringComparison.Ordinal);
         Assert.Contains(
@@ -217,15 +217,19 @@ public sealed class NativeDropVisualContractTests
         }
 
         Assert.Contains(
-            "e.DragUIOverride.IsContentVisible = isInternalFileDrag;",
+            "!HasActiveNativeShellDragWindow;",
             interaction,
             StringComparison.Ordinal);
         Assert.Contains(
-            "e.DragUIOverride.IsGlyphVisible = isInternalFileDrag;",
+            "e.DragUIOverride.IsContentVisible = showXamlOverride;",
             interaction,
             StringComparison.Ordinal);
         Assert.Contains(
-            "e.DragUIOverride.IsCaptionVisible = isInternalFileDrag;",
+            "e.DragUIOverride.IsGlyphVisible = showXamlOverride;",
+            interaction,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "e.DragUIOverride.IsCaptionVisible = showXamlOverride;",
             interaction,
             StringComparison.Ordinal);
 
@@ -344,6 +348,97 @@ public sealed class NativeDropVisualContractTests
         Assert.Contains("GroupFileDrop_DragLeave", source, StringComparison.Ordinal);
         Assert.Contains("IsPointerOverContentWindow()", source, StringComparison.Ordinal);
         Assert.Contains("Group drag leave cleared tracking", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FileAndStackDrag_GenerateThePackageVisualOnlyAfterTheSynchronousPayload()
+    {
+        string surface = ReadRepositoryFile("src/DeskCue/Controls/WidgetContents/FileSurfaceContent.xaml.cs");
+        string handler = MethodBody(surface, "private async void Items_DragStarting(");
+
+        // Common path: the whole payload is built before the handler yields.
+        int syncGate = handler.IndexOf("if (availability.IsCompletedSuccessfully && availability.Result)", StringComparison.Ordinal);
+        int firstAwait = handler.IndexOf("await ", StringComparison.Ordinal);
+        Assert.InRange(syncGate, 0, firstAwait - 1);
+        string syncBranch = handler[syncGate..firstAwait];
+        Assert.Contains("setPreviewFromPackage: true", syncBranch, StringComparison.Ordinal);
+        Assert.Contains("return;", syncBranch, StringComparison.Ordinal);
+
+        string body = MethodBody(surface, "private void PrepareDragPayload(");
+        int prepare = body.IndexOf("FileItemDragPackage.TryPrepare(", StringComparison.Ordinal);
+        int preview = body.IndexOf("e.DragUI.SetContentFromDataPackage()", StringComparison.Ordinal);
+        Assert.True(prepare >= 0 && preview > prepare);
+        Assert.Contains("StackReorderKeyProperty", body, StringComparison.Ordinal);
+        Assert.Contains("if (setPreviewFromPackage)", body[prepare..preview], StringComparison.Ordinal);
+
+        // Slow path: DragUI is frozen after the first await, so only the
+        // already-displayed icon may be chosen, and only before awaiting.
+        Assert.DoesNotContain("SetContentFromDataPackage", handler, StringComparison.Ordinal);
+        int iconPreview = handler.IndexOf("e.DragUI.SetContentFromBitmapImage(icon)", StringComparison.Ordinal);
+        Assert.InRange(iconPreview, syncGate, firstAwait - 1);
+        Assert.DoesNotContain(".DragUI.", handler[firstAwait..], StringComparison.Ordinal);
+        Assert.Contains("setPreviewFromPackage: false", handler[firstAwait..], StringComparison.Ordinal);
+        int unavailable = handler.IndexOf("CancelDrag(\"network-selection-unavailable\")", firstAwait, StringComparison.Ordinal);
+        int deferredPrepare = handler.IndexOf("PrepareDragPayload(", firstAwait, StringComparison.Ordinal);
+        Assert.InRange(unavailable, firstAwait, deferredPrepare - 1);
+    }
+
+    [Fact]
+    public void XamlFileDrag_DoesNotInstallASecondShellDragImageSource()
+    {
+        // WinUI's DragUI owns the outbound visual on the XAML path. A second
+        // IDragSourceHelper image on the inner Shell data object outlived the
+        // session (stale icon on the next inbound drag) and was upscaled.
+        string provider = ReadRepositoryFile("src/DeskCue/Controls/NativeShellFileDragProvider.cs");
+        string package = ReadRepositoryFile("src/DeskCue/Controls/FileItemDragPackage.cs");
+        Assert.DoesNotContain("Win10DragImageHelper", provider, StringComparison.Ordinal);
+        Assert.DoesNotContain("dragImageWindow", provider, StringComparison.Ordinal);
+        Assert.DoesNotContain("dragImageWindow", package, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(new[] { @"C:\a.txt", @"C:\b.txt" }, new[] { @"c:\B.TXT", @"C:\a.txt" }, true)]
+    [InlineData(new[] { @"C:\a.txt" }, new[] { @"C:\a.txt", @"C:\b.txt" }, false)]
+    [InlineData(new string[0], new[] { @"C:\a.txt" }, false)]
+    public void PressedDragPathSet_IgnoresOrderAndCase(string[] pressed, string[] dragged, bool expected)
+    {
+        Assert.Equal(expected, FileSurfaceContent.IsSameDragPathSet(pressed, dragged));
+    }
+
+    [Fact]
+    public void PressAndDragShareOneOffThreadAvailabilityCheck()
+    {
+        string hints = ReadRepositoryFile("src/DeskCue/Controls/WidgetContents/FileSurfaceContent.DragHints.cs");
+        string take = MethodBody(hints, "private Task<bool> TakeDragAvailability(");
+        Assert.Contains("press.Check", take);
+        Assert.Contains("IsSameDragPathSet", take);
+        Assert.DoesNotContain("File.Exists(", take);
+        Assert.DoesNotContain("GetAttributes(", take);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FileDragPreview_ContinuesWhenWinUIRejectsTheVisual(bool rejectPreview)
+    {
+        int calls = 0;
+        FileSurfaceContent.TrySetFileDragPreview(() =>
+        {
+            calls++;
+            if (rejectPreview)
+                throw new COMException("Drag already started", unchecked((int)0x800710DD));
+        });
+
+        Assert.Equal(1, calls);
+    }
+
+    private static string MethodBody(string source, string declaration)
+    {
+        int start = source.IndexOf(declaration, StringComparison.Ordinal);
+        Assert.True(start >= 0, declaration);
+        int end = source.IndexOf("\n    }", start, StringComparison.Ordinal);
+        Assert.True(end > start, declaration);
+        return source[start..end];
     }
 
     private static string ReadRepositoryFile(string relativePath)

@@ -91,7 +91,11 @@ public sealed record CustomWidgetScriptEventPayload(
     string? Kind = null,
     string? Text = null,
     IReadOnlyList<CustomWidgetDropItemRecord>? Items = null,
-    IReadOnlyDictionary<string, JsonElement>? ArgsJson = null);
+    IReadOnlyDictionary<string, JsonElement>? ArgsJson = null)
+{
+    // null = legacy string, Undefined = no submitted value, String includes the empty string.
+    internal JsonValueKind? ValueKind { get; init; }
+}
 
 public sealed class CustomWidgetScriptExecutionInput
 {
@@ -114,6 +118,8 @@ public sealed class CustomWidgetScriptExecutionInput
     public double? IdleSecondsOverride { get; init; }
     public string? CultureName { get; init; }
     public string? WidgetId { get; init; }
+    public int? WindowWidth { get; init; }
+    public int? WindowHeight { get; init; }
     public IReadOnlyList<string>? ClockZones { get; init; }
     public CustomWidgetSystemMetricsSnapshot? SystemMetrics { get; init; }
     public CustomWidgetDeviceStateSnapshot? DeviceState { get; init; }
@@ -171,6 +177,16 @@ internal interface IComputedRecordCacheOwner
 /// </summary>
 public static partial class CustomWidgetScriptEngine
 {
+    // Single arguments belong to event.arg, keyed arguments to ctx.args. A bare button click
+    // has no input value. Support older drafts that read event.value in that one case only.
+    internal static string? ResolveActionValue(CustomWidgetActionSpec action,string? scalar,string? input) =>
+        input is null && action.Arg is not null && action.Args is not { Count:>0 } &&
+        action.ArgsJson is not {Count:>0} ? scalar : input;
+
+    internal const string ActionContract =
+        "script.run calls export function fn(ctx,event). Read arg from ctx.event.arg (string), named args from ctx.args.key, input from ctx.event.value. The second argument is an event object. Persist cross-click values in ctx.state, never mutable module globals.";
+    internal const string TypedEventContract =
+        "For new Studio scripts script.typedEvents defaults to true. ctx.event.value is absent for plain button clicks, boolean for Toggle/CheckBox changes, number for Slider/Rating/NumberBox and string for text (including empty). Pass exactly arg for ctx.event.arg or args:{key:...} for ctx.args.key. Never treat the event object as the scalar. Existing scripts without typedEvents keep string values, including empty string on clicks.";
     public const int MaxSourceUtf8Bytes = 128 * 1024;
     public const nuint DefaultMemoryLimitBytes = 4u * 1024u * 1024u;
     public const uint DefaultActionTimeoutMs = 50;
@@ -426,7 +442,25 @@ public static partial class CustomWidgetScriptEngine
 
         ArrayBufferWriter<byte> buffer = t_payloadBuffer ??= new ArrayBufferWriter<byte>(4096);
         buffer.Clear();
-        WritePayloadJson(buffer, input, compiled.ReferencedEnvFlags);
+        try
+        {
+            WritePayloadJson(buffer, input, compiled.ReferencedEnvFlags);
+        }
+        catch (Exception ex)
+        {
+            // The payload is built from host snapshots and script-produced values. A non-finite
+            // number or a concurrently mutated collection must fail this one invocation as a
+            // script error; it must not escape into the caller's thread (UI thread, timer tick).
+            ResetPooledPayloadBuffer(buffer);
+            return new CustomWidgetScriptExecutionResult
+            {
+                IsSuccess = false,
+                Invoked = false,
+                Status = CustomWidgetScriptStatus.Error,
+                Computed = CloneComputedSafely(input.Computed),
+                ErrorMessage = $"Script error in '{functionName}'. {ex.Message}"
+            };
+        }
 
         DeskCueQjsNativeInvokeOutcome outcome = CustomWidgetQuickJsInterop.InvokeBytecodePooled(
             compiled.Bytecode,
@@ -437,14 +471,7 @@ public static partial class CustomWidgetScriptEngine
             input.MemoryLimitBytes > 0 ? input.MemoryLimitBytes : DefaultMemoryLimitBytes,
             out int resultByteLength);
 
-        if (buffer.Capacity > MaxPooledPayloadBufferCapacity)
-        {
-            t_payloadBuffer = new ArrayBufferWriter<byte>(4096);
-        }
-        else
-        {
-            buffer.Clear();
-        }
+        ResetPooledPayloadBuffer(buffer);
 
         try
         {
@@ -467,7 +494,23 @@ public static partial class CustomWidgetScriptEngine
             ReadOnlyMemory<byte> resultMem = resultByteLength > 0
                 ? outcome.ResultJsonUtf8.AsMemory(0, resultByteLength)
                 : ReadOnlyMemory<byte>.Empty;
-            return ParseExecutionResultJson(resultMem, input.Computed);
+            var result = ParseExecutionResultJson(resultMem, input.Computed);
+            // The sandbox receives a bounded snapshot. Replacing a larger persisted collection with
+            // that projection would drop unseen rows. Reject the whole mutation, including state edits.
+            int limit = Math.Clamp(input.MaxCollectionItems, 1, MaxCollectionItems);
+            foreach (string name in result.DirtyCollections.Keys)
+            {
+                if (!input.Collections.TryGetValue(name, out var original) || original.Count <= limit) continue;
+                return new CustomWidgetScriptExecutionResult
+                {
+                    IsSuccess = false,
+                    Invoked = true,
+                    Status = CustomWidgetScriptStatus.Error,
+                    Computed = CloneComputedSafely(input.Computed),
+                    ErrorMessage = $"Cannot replace '{name}' from a partial script snapshot ({limit} of {original.Count} rows)."
+                };
+            }
+            return result;
         }
         finally
         {
@@ -480,11 +523,14 @@ public static partial class CustomWidgetScriptEngine
 
     public static string ResolveComputedToken(
         string path,
-        IReadOnlyDictionary<string, JsonElement> computed)
+        IReadOnlyDictionary<string, JsonElement> computed) => ReadProjectedValue(path,computed) ?? string.Empty;
+
+    // Trial assertions distinguish an existing empty field from a missing path.
+    internal static string? ReadProjectedValue(string path,IReadOnlyDictionary<string,JsonElement> computed)
     {
         if (string.IsNullOrWhiteSpace(path) || computed.Count == 0)
         {
-            return string.Empty;
+            return null;
         }
 
         string trimmed = path.Trim();
@@ -497,7 +543,7 @@ public static partial class CustomWidgetScriptEngine
         string rootKey = splitAt >= 0 ? trimmed[..splitAt] : trimmed;
         if (!computed.TryGetValue(rootKey, out JsonElement current))
         {
-            return string.Empty;
+            return null;
         }
 
         if (splitAt < 0)
@@ -520,7 +566,7 @@ public static partial class CustomWidgetScriptEngine
                 string propName = remainder[cursor..end];
                 if (propName.Length == 0)
                 {
-                    return string.Empty;
+                    return null;
                 }
 
                 if (string.Equals(propName, "length", StringComparison.Ordinal) ||
@@ -539,7 +585,7 @@ public static partial class CustomWidgetScriptEngine
                 if (current.ValueKind != JsonValueKind.Object ||
                     !current.TryGetProperty(propName, out current))
                 {
-                    return string.Empty;
+                    return null;
                 }
 
                 cursor = end;
@@ -549,14 +595,14 @@ public static partial class CustomWidgetScriptEngine
                 int closeBracket = remainder.IndexOf(']', cursor + 1);
                 if (closeBracket < 0)
                 {
-                    return string.Empty;
+                    return null;
                 }
 
                 string idxStr = remainder.Substring(cursor + 1, closeBracket - cursor - 1).Trim();
                 if (!int.TryParse(idxStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int index) ||
                     current.ValueKind != JsonValueKind.Array)
                 {
-                    return string.Empty;
+                    return null;
                 }
 
                 int len = current.GetArrayLength();
@@ -566,7 +612,7 @@ public static partial class CustomWidgetScriptEngine
                 }
                 if (index < 0 || index >= len)
                 {
-                    return string.Empty;
+                    return null;
                 }
 
                 current = current[index];
@@ -574,7 +620,7 @@ public static partial class CustomWidgetScriptEngine
             }
             else
             {
-                return string.Empty;
+                return null;
             }
         }
 
@@ -953,7 +999,16 @@ public static partial class CustomWidgetScriptEngine
         writer.WritePropertyName("event");
         writer.WriteStartObject();
         writer.WriteString("arg", input.Event?.Arg ?? string.Empty);
-        writer.WriteString("value", input.Event?.Value ?? string.Empty);
+        var valueKind = input.Event?.ValueKind;
+        if (valueKind.HasValue) writer.WriteBoolean("typed", true);
+        string value = input.Event?.Value ?? string.Empty;
+        if (valueKind is JsonValueKind.True or JsonValueKind.False && bool.TryParse(value, out bool flag))
+            writer.WriteBoolean("value", flag);
+        else if (valueKind == JsonValueKind.Number && double.TryParse(value, NumberStyles.Float,
+            CultureInfo.InvariantCulture, out var number) && double.IsFinite(number))
+            writer.WriteNumber("value", number);
+        else if (valueKind != JsonValueKind.Undefined)
+            writer.WriteString("value", value);
         writer.WriteString("id", input.Event?.Id ?? string.Empty);
         string? effectiveKind = !string.IsNullOrWhiteSpace(input.Event?.Kind)
             ? input.Event!.Kind
@@ -1097,6 +1152,14 @@ public static partial class CustomWidgetScriptEngine
         writer.WriteString("locale", locale);
         writer.WriteBoolean("isPreview", input.IsPreview);
         writer.WriteBoolean("ambientPlaying", input.IsAmbientPlaying);
+        if (input.WindowWidth is int winW && winW > 0)
+        {
+            writer.WriteNumber("windowWidth", winW);
+        }
+        if (input.WindowHeight is int winH && winH > 0)
+        {
+            writer.WriteNumber("windowHeight", winH);
+        }
 
         if ((envFlags & CustomWidgetScriptEnvFlags.IdleSeconds) != 0)
         {
@@ -1341,6 +1404,18 @@ public static partial class CustomWidgetScriptEngine
             writer.WriteString("networkConnected", netConnected);
             writer.WriteString("networkType", dev.ResolveToken("wifiStatus", locale));
             writer.WriteString("keepAwake", dev.ResolveToken("keepAwake", locale));
+            writer.WriteString("mediaPlaying", dev.ResolveToken("mediaPlaying", locale));
+            writer.WriteString("mediaStatus", dev.ResolveToken("mediaStatus", locale));
+            writer.WriteString("mediaToggleIcon", dev.ResolveToken("mediaToggleIcon", locale));
+            writer.WriteString("mediaTitle", dev.ResolveToken("mediaTitle", locale));
+            writer.WriteString("mediaArtist", dev.ResolveToken("mediaArtist", locale));
+            writer.WriteString("mediaSummary", dev.ResolveToken("mediaSummary", locale));
+            writer.WriteString("mediaCover", dev.ResolveToken("mediaCover", locale));
+            writer.WriteString("mediaCoverPath", dev.ResolveToken("mediaCoverPath", locale));
+            writer.WriteString("darkTheme", dev.ResolveToken("darkTheme", locale));
+            writer.WriteString("themeStatus", dev.ResolveToken("themeStatus", locale));
+            writer.WriteString("recycleBinCount", dev.ResolveToken("recycleBinCount", locale));
+            writer.WriteString("recycleBinStatus", dev.ResolveToken("recycleBinStatus", locale));
             writer.WriteString("batteryPercent", sys.ResolveToken("battery.percent", input.Settings, locale));
             writer.WriteString("isCharging", sys.BatteryOnAc ? "true" : "false");
             writer.WriteEndObject();
@@ -1800,6 +1875,33 @@ public static partial class CustomWidgetScriptEngine
             }
         }
         return copy;
+    }
+
+    private static void ResetPooledPayloadBuffer(ArrayBufferWriter<byte> buffer)
+    {
+        if (buffer.Capacity > MaxPooledPayloadBufferCapacity)
+        {
+            t_payloadBuffer = new ArrayBufferWriter<byte>(4096);
+        }
+        else
+        {
+            buffer.Clear();
+        }
+    }
+
+    private static Dictionary<string, JsonElement> CloneComputedSafely(
+        IReadOnlyDictionary<string, JsonElement> source)
+    {
+        try
+        {
+            return CloneComputedDictionary(source);
+        }
+        catch (InvalidOperationException)
+        {
+            // The same concurrent mutation that broke payload construction can still be in
+            // progress; the error result must still be deliverable.
+            return new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        }
     }
 
     private static string ReadStringProp(JsonElement obj, string name, string fallback = "") =>

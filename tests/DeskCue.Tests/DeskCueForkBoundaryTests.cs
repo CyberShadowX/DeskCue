@@ -7,6 +7,26 @@ namespace DeskCue.Tests;
 
 public sealed class DeskCueForkBoundaryTests
 {
+    [Fact]
+    public void DirectAndStoreShellExtensions_HaveIsolatedRegistrationIdentities()
+    {
+        string shell = File.ReadAllText(TestPaths.FromRepository(
+            "src/DeskCue/Services/ShellIntegration/ShellContextMenuConstants.cs"));
+        string build = File.ReadAllText(TestPaths.FromRepository("scripts/build-rust-shell-ext.ps1"));
+        Assert.Contains("CyberShadowX.DeskCue.Shell", shell, StringComparison.Ordinal);
+        Assert.DoesNotContain("TianyuZhu.", shell, StringComparison.Ordinal);
+        Assert.False(DeskCue.Platform.AuthenticodeTrustVerifier.HasEnrolledPublisher);
+        foreach (string clsid in new[]
+            {
+                "4995EC9C-59CE-554A-955B-17AD08F8CCB4", "11552D65-22AA-55F5-B8E5-8CBD24515F28",
+                "6516C25F-C95A-5425-87B7-6817F08968B8", "176E4E83-E356-5068-B0FA-E950B9D7748E"
+            })
+        {
+            Assert.Contains(clsid, shell, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(clsid, build, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     private const string OwnRelease = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.5.10.1/";
 
     [Fact]

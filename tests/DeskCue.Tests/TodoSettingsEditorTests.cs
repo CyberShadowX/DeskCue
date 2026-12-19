@@ -264,7 +264,7 @@ public sealed class TodoSettingsEditorTests : IDisposable
         editor.ToggleTab(TodoOptionKinds.DefaultFilterOverdue);
         editor.ToggleTab(TodoOptionKinds.DefaultFilterCompleted);
         Assert.True(editor.IsTabSelected(TodoOptionKinds.DefaultFilterAll));
-        Assert.Equal(1, editor.VisibleDefaultFilterOptions.Count);
+        Assert.Single(editor.VisibleDefaultFilterOptions);
         editor.ToggleTab(TodoOptionKinds.DefaultFilterAll);
         Assert.True(editor.IsTabSelected(TodoOptionKinds.DefaultFilterAll));
         Assert.False(editor.CanToggleTab(TodoOptionKinds.DefaultFilterAll));
@@ -300,7 +300,7 @@ public sealed class TodoSettingsEditorTests : IDisposable
         editor.ContentTextSize = 13.0;
         Assert.Equal(2, commits);
         Assert.Equal(13.0, settings.Settings.Todo.TodoContentTextSize);
-        Assert.Equal($"{12.5:0.#}pt", editor.ListTextSizeValueText);
+        Assert.Equal($"{12.5:0.#}px", editor.ListTextSizeValueText);
     }
 
     [Fact]

@@ -42,6 +42,7 @@ public static partial class CustomWidgetAiMonitorEngine
         ("BRL", "R$", 5.60),
         ("INR", "₹", 84.0),
         ("SAR", "﷼", 3.75),
+        ("TRY", "₺", 35.0),
         ("BDT", "৳", 119.0)
     ];
 
@@ -210,6 +211,7 @@ public static partial class CustomWidgetAiMonitorEngine
             "ru" => "RUB",
             "hi" => "INR",
             "ar" => "SAR",
+            "tr" => "TRY",
             "bn" => "BDT",
             "en" => "USD",
             _ => string.Empty
@@ -233,6 +235,7 @@ public static partial class CustomWidgetAiMonitorEngine
             "BR" => "BRL",
             "IN" => "INR",
             "SA" or "AE" => "SAR",
+            "TR" => "TRY",
             "BD" => "BDT",
             _ => string.Empty
         };
@@ -980,9 +983,7 @@ public static partial class CustomWidgetAiMonitorEngine
 
             if (!resp.IsSuccessStatusCode)
             {
-                string err = (int)resp.StatusCode is 401 or 403
-                    ? LocalizationService.TranslateForCulture(c, "CustomWidget.AiMonitor.ErrInvalidKey")
-                    : LocalizationService.FormatForCulture(c, "CustomWidget.AiMonitor.ErrHttpFormat", (int)resp.StatusCode);
+                string err = AiServiceFeedback.FromResponse(resp.StatusCode, body, c);
                 return (CreateErrorSnapshot(id, err, now, c), null);
             }
 
@@ -1000,7 +1001,7 @@ public static partial class CustomWidgetAiMonitorEngine
         {
             return (CreateErrorSnapshot(
                 id,
-                LocalizationService.FormatForCulture(c, "CustomWidget.AiMonitor.ErrNetworkFormat", ex.GetType().Name),
+                AiServiceFeedback.FromException(ex, entry.CustomEndpoint, c),
                 now,
                 c), null);
         }

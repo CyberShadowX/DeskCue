@@ -96,6 +96,10 @@ public static class SettingsIpcMethods
     public const string DataClipboardStats = "data.clipboard-stats";
     public const string DataClipboardClearUnpinned = "data.clipboard-clear-unpinned";
     public const string DataClipboardObservedApps = "data.clipboard-observed-apps";
+    public const string DataAppDataOverview = "data.appdata-overview";
+    public const string DataAppDataPreview = "data.appdata-preview";
+    public const string DataAppDataCommit = "data.appdata-commit";
+    public const string DataAppDataCleanupLegacy = "data.appdata-cleanup-legacy";
 
     // ── Restore facade (batch 3c-2) ─────────────────────────────────
     public const string RestorePrepare = "restore.prepare";
@@ -192,6 +196,8 @@ public static class SettingsIpcMethods
     public const string AppDiagnoseDragDrop = "app.diagnose-drag-drop";
     public const string AppRepairDragDrop = "app.repair-drag-drop";
     public const string AppGetAutoStartStatus = "app.get-autostart-status";
+    public const string AppSetStartupPreference = "app.set-startup-preference";
+    public const string AppSwitchAutoStartInstallation = "app.switch-autostart-installation";
     public const string AppSetAutoStartEnabled = "app.set-autostart-enabled";
     public const string AppAutoStartStateChanged = "app.autostart-state-changed";
     public const string AppDisplayTopologyChanged = "app.display-topology-changed";
@@ -234,6 +240,7 @@ public static class SettingsIpcMethods
     // R13-2: no host caller ever existed — dead wires, D19 audit.)
     public const string UpdateStartInstaller = "update.start-installer";
     public const string UpdateCheckCompleted = "update.check-completed";
+    public const string UpdateSwitchRoute = "update.switch-route";
     public const string UpdateDownloadProgress = "update.download-progress";
     public const string UpdateDownloadCompleted = "update.download-completed";
 
@@ -290,6 +297,7 @@ public static class SettingsIpcMethods
     /// appearance page's only valid channel for the batch clear.
     /// </summary>
     public const string AppearanceClearPerWidgetBackgrounds = "appearance.clear-per-widget-backgrounds";
+    public const string AppearanceResetWidgetBorderOverrides = "appearance.reset-widget-border-overrides";
     public const string AppearanceResetWidgetChromeOverrides = "appearance.reset-widget-chrome-overrides";
 
     /// <summary>Reads the authoritative widget-layout slice JSON.</summary>
@@ -415,9 +423,13 @@ public sealed record SettingsIpcUpdateCheck(string? CurrentVersion);
 
 public sealed record SettingsIpcStartInstaller(string InstallerPath, bool Silent, string? AppCultureName);
 
-public sealed record SettingsIpcEverythingRefresh(bool AllowIpcProbe);
+public sealed record SettingsIpcEverythingRefresh(bool AllowIpcProbe, string? FileIndexProvider = null);
 
 public sealed record SettingsIpcEverythingPath(string Path);
+
+public sealed record SettingsIpcExportDiagnostics(
+    string DestinationDirectory,
+    bool IncludeStudioRecentContext);
 
 /// <summary>Payload encode/decode helpers over the source-generated context.</summary>
 public static class SettingsIpcPayload
@@ -518,9 +530,16 @@ public static class SettingsIpcPayload
 [JsonSerializable(typeof(DeskCue.Contracts.EverythingConnectionSnapshot))]
 [JsonSerializable(typeof(SettingsIpcEverythingRefresh))]
 [JsonSerializable(typeof(SettingsIpcEverythingPath))]
+[JsonSerializable(typeof(SettingsIpcExportDiagnostics))]
 [JsonSerializable(typeof(ClipboardStorageStats))]
 [JsonSerializable(typeof(ClipboardObservedApp))]
 [JsonSerializable(typeof(List<ClipboardObservedApp>))]
+[JsonSerializable(typeof(SettingsIpcAppDataPreviewRequest))]
+[JsonSerializable(typeof(AppDataStorageOverviewSnapshot))]
+[JsonSerializable(typeof(AppDataRootTargetPreview))]
+[JsonSerializable(typeof(AppDataRootCommitRequest))]
+[JsonSerializable(typeof(AppDataRootCommitResult))]
+[JsonSerializable(typeof(AppDataLegacyCopyCleanupResult))]
 [JsonSerializable(typeof(ConnectedMcpClientInfo))]
 [JsonSerializable(typeof(Studio.StudioShowIntentPayload))]
 [JsonSerializable(typeof(Studio.StudioShowPreviewIntentPayload))]
@@ -538,3 +557,5 @@ public static class SettingsIpcPayload
 [JsonSerializable(typeof(Studio.StudioContextRequestPayload))]
 [JsonSerializable(typeof(Studio.StudioContextReportPayload))]
 internal sealed partial class SettingsIpcJsonContext : JsonSerializerContext;
+
+public sealed record SettingsIpcAppDataPreviewRequest(string? CandidatePath, bool IsResetToDefault);

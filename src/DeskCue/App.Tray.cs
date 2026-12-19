@@ -42,13 +42,20 @@ public partial class App
     {
         _trayHost?.Dispose();
         _trayHost = new NativeTrayIconHost("DeskCue Tray Host");
-        _trayHost.SetIconPath(AppBranding.ResolveTrayIconPath(
-            SettingsService.Settings.Core.TrayIconStyle ?? "System",
-            IsTaskbarDarkThemeActive()));
+        _trayHost.TaskbarAppearanceChanged += ScheduleTrayThemeRefresh;
         RefreshTrayToolTipText();
 
         _trayHost.RightClickRequested += ShowTrayContextMenuFromTray;
         _trayHost.LeftClickRequested += OnTrayLeftClickRequested;
+        NativeTrayIconHost trayHost = _trayHost;
+        trayHost.TaskbarRestartRecovery = () =>
+        {
+            // A taskbar restart outside the startup window (Explorer started
+            // late, or crashed and relaunched) goes through the same bounded
+            // retry pass instead of a single shell call.
+            _ = StartTrayIconCreationWithRetry();
+            return trayHost.IsCreated;
+        };
 
         if (IsTrayIconHiddenByUserSetting())
         {
@@ -116,9 +123,31 @@ public partial class App
     /// </summary>
     private Task<bool> StartTrayIconCreationWithRetry()
     {
-        _trayIconCreationTask ??= CreateTrayIconSurfaceWithRetryAsync();
-        return _trayIconCreationTask;
+        Task<bool>? existing = _trayIconCreationTask;
+        if (existing is null ||
+            !TrayCreationPassStillReusable(
+                passCompleted: existing.IsCompleted,
+                iconIsCreated: _trayHost is { IsCreated: true }))
+        {
+            existing = CreateTrayIconSurfaceWithRetryAsync();
+            _trayIconCreationTask = existing;
+        }
+
+        return existing;
     }
+
+    /// <summary>
+    /// Whether the existing creation pass can stand in for a new request. A
+    /// running pass is reused: every attempt re-checks the host, so a taskbar
+    /// restart or an unhide is picked up by its next iteration. A finished
+    /// pass is reusable only while the icon it produced is still registered.
+    /// Caching a finished pass unconditionally (the old <c>??=</c>) meant a
+    /// pass that ran out of attempts, or ended because the user hid the tray,
+    /// blocked every later request — the icon then stayed missing until the
+    /// process restarted.
+    /// </summary>
+    internal static bool TrayCreationPassStillReusable(bool passCompleted, bool iconIsCreated) =>
+        !passCompleted || iconIsCreated;
 
     private async Task<bool> CreateTrayIconSurfaceWithRetryAsync()
     {
@@ -139,12 +168,15 @@ public partial class App
 
                 if (_trayHost is { IsCreated: false })
                 {
+                    // Explorer may become ready under a different theme than at logon.
+                    RefreshTrayIconPath();
                     _ = _trayHost.TryCreateIcon();
                 }
 
                 if (IsTraySurfaceUsable())
                 {
                     MarkStartupLifelineEstablished();
+                    ScheduleTrayThemeRefresh();
                     if (attempt > 1)
                     {
                         Log($"[Tray] Tray surface created on retry attempt {attempt}");
@@ -336,6 +368,7 @@ public partial class App
         }
 
         var clickPoint = new DrawingPoint(cursor.X, cursor.Y);
+        PrefetchHotModulesOnCommittedWake();
         // Tray notifications run inside NativeTrayIconHost's WndProc.
         // Building or showing the menu there re-enters win32k from a message
         // callback (the drag-freeze family), so capture the click anchor now
@@ -408,7 +441,8 @@ public partial class App
                         {
                             SafeFireAndForget(invoked.Action, $"tray-menu-{invoked.CommandId}");
                         }
-                    }))
+                    },
+                    LocalizationService?.CurrentCultureName))
             {
                 SafeFireAndForget(() => VerifyTrayMenuPresentationAsync(
                     trayHost, attempt, () => ShowNativeTrayMenu(trayHost, placement, entries, isDarkMenuTheme, isRightToLeft)));
@@ -677,18 +711,6 @@ public partial class App
         };
     }
 
-    private DrawingPoint GetTrayContextMenuAnchorPoint(DrawingPoint fallbackPoint)
-    {
-        if (TryGetTrayIconIdentity(out var trayIconWindowHandle, out var trayIconId, out uint trayNumericId) &&
-            Win32Helper.TryGetNotifyIconRect(trayIconWindowHandle, trayIconId, out var iconRect, trayNumericId) &&
-            CanUseTrayIconRect(iconRect, fallbackPoint))
-        {
-            return GetTrayContextMenuAnchorPointFromIconRect(iconRect, fallbackPoint);
-        }
-
-        return GetFallbackTrayContextMenuAnchorPoint(fallbackPoint);
-    }
-
     private bool TryGetTrayIconIdentity(out IntPtr windowHandle, out Guid id, out uint numericId)
     {
         windowHandle = IntPtr.Zero;
@@ -704,32 +726,6 @@ public partial class App
         id = trayHost.IconId;
         numericId = trayHost.NumericId;
         return windowHandle != IntPtr.Zero && (id != Guid.Empty || numericId != 0);
-    }
-
-    private static DrawingPoint GetTrayContextMenuAnchorPointFromIconRect(
-        Win32Helper.RECT iconRect,
-        DrawingPoint fallbackPoint)
-    {
-        int centerX = iconRect.Left + ((iconRect.Right - iconRect.Left) / 2);
-        int centerY = iconRect.Top + ((iconRect.Bottom - iconRect.Top) / 2);
-        var anchor = new DrawingPoint(centerX - (TrayContextMenuEstimatedWidth / 2), centerY);
-
-        if (!Win32Helper.TryGetMonitorWorkArea(centerX, centerY, out var monitor, out var workArea))
-        {
-            return anchor;
-        }
-
-        var edge = GetNearestTaskbarEdge(iconRect, monitor, workArea);
-        anchor = edge switch
-        {
-            TaskbarEdge.Bottom => new DrawingPoint(anchor.X, workArea.Bottom - 1),
-            TaskbarEdge.Top => new DrawingPoint(anchor.X, workArea.Top),
-            TaskbarEdge.Right => new DrawingPoint(workArea.Right - 1, centerY),
-            TaskbarEdge.Left => new DrawingPoint(workArea.Left, centerY),
-            _ => GetFallbackTrayContextMenuAnchorPoint(fallbackPoint)
-        };
-
-        return ClampPointToRect(anchor, monitor);
     }
 
     private static DrawingPoint GetFallbackTrayContextMenuAnchorPoint(DrawingPoint point)
@@ -921,6 +917,8 @@ public partial class App
             return;
         }
 
+        PrefetchHotModulesOnCommittedWake();
+
         // The left-click notification runs inside NativeTrayIconHost's WndProc;
         // the toggle preamble (cancel animations, per-window restores) must not
         // run on that callback frame. One yield leaves the frame before any
@@ -1075,8 +1073,8 @@ public partial class App
                     return;
                 }
 
-                bool repick = await TryCreateFolderWidgetCoreAsync(pick.Folder);
-                if (!repick)
+                var outcome = await TryCreateFolderWidgetCoreAsync(pick.Folder);
+                if (outcome != FolderMappingOutcome.Repick)
                 {
                     return;
                 }
@@ -1093,11 +1091,13 @@ public partial class App
         _ = await TryCreateFolderWidgetCoreAsync(folderPath);
     }
 
-    private async Task<bool> TryCreateFolderWidgetCoreAsync(string folderPath)
+    private enum FolderMappingOutcome { Completed, Dismissed, Repick }
+
+    private async Task<FolderMappingOutcome> TryCreateFolderWidgetCoreAsync(string folderPath)
     {
         if (WidgetManager is not { } widgetManager)
         {
-            return false;
+            return FolderMappingOutcome.Dismissed;
         }
 
         (FileWidgetPathConflict? conflict, FileWidgetPathRelation relation, string storageRoot) =
@@ -1116,16 +1116,17 @@ public partial class App
             await widgetManager.CreateFolderWidgetCoreAsync(
                 folderPath,
                 skipConflictCheck: true);
+            return FolderMappingOutcome.Completed;
         }
         catch (Exception ex)
         {
             ShowFolderMappingFailure(ex.Message);
         }
 
-        return false;
+        return FolderMappingOutcome.Dismissed;
     }
 
-    private async Task<bool> HandleFolderMappingConflictAsync(
+    private async Task<FolderMappingOutcome> HandleFolderMappingConflictAsync(
         string folderPath,
         FileWidgetPathConflict conflict,
         FileWidgetPathRelation relation,
@@ -1133,7 +1134,7 @@ public partial class App
     {
         if (WidgetManager is not { } widgetManager)
         {
-            return false;
+            return FolderMappingOutcome.Dismissed;
         }
 
         string kindToken;
@@ -1164,32 +1165,51 @@ public partial class App
 
         Log($"[WidgetMapping] outcome=conflict kind={kindToken} relation={relationToken}");
 
+        bool canRestoreManagedWidget =
+            conflict.Kind == FileWidgetPathConflictKind.ManagedStorageRoot &&
+            relation == FileWidgetPathRelation.CandidateInsideOther &&
+            widgetManager.CanAdoptUnclaimedManagedSubfolder(folderPath);
+
         FolderMappingConflictWindow window = ShowFolderMappingConflictWindow(
             body,
-            FolderMappingConflictWindow.PlanButtons(conflict.Kind, relation));
+            FolderMappingConflictWindow.PlanButtons(conflict.Kind, relation, canRestoreManagedWidget));
         switch (await window.Completion)
         {
             case FolderMappingConflictResult.OpenWidget when conflictingWidgetId is not null:
                 try
                 {
                     await widgetManager.ShowWidgetAsync(conflictingWidgetId, reveal: true);
+                    return FolderMappingOutcome.Completed;
                 }
                 catch (Exception ex)
                 {
                     Log($"[WidgetMapping] Could not reveal the conflicting widget: {ex.Message}");
                 }
 
-                return false;
+                return FolderMappingOutcome.Dismissed;
+
+            case FolderMappingConflictResult.RestoreManagedWidget:
+                try
+                {
+                    await widgetManager.AdoptUnclaimedManagedSubfolderAsync(folderPath);
+                    return FolderMappingOutcome.Completed;
+                }
+                catch (Exception ex)
+                {
+                    ShowFolderMappingFailure(ex.Message);
+                }
+
+                return FolderMappingOutcome.Dismissed;
 
             case FolderMappingConflictResult.ChangeStorage:
                 ShowSettings("FileStorageSettings");
-                return false;
+                return FolderMappingOutcome.Dismissed;
 
             case FolderMappingConflictResult.Repick:
-                return true;
+                return FolderMappingOutcome.Repick;
 
             default:
-                return false;
+                return FolderMappingOutcome.Dismissed;
         }
     }
 
@@ -1365,6 +1385,41 @@ public partial class App
         return Win32Helper.IsSystemTaskbarDarkMode();
     }
 
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _trayThemeRefreshTimer;
+
+    private void ScheduleTrayThemeRefresh()
+    {
+        if (IsShuttingDown || _trayHost is not { DesiredVisible: true } || UiDispatcherQueue is not { } queue)
+        {
+            return;
+        }
+
+        if (_trayThemeRefreshTimer is null)
+        {
+            _trayThemeRefreshTimer = queue.CreateTimer();
+            _trayThemeRefreshTimer.Interval = TimeSpan.FromMilliseconds(750);
+            _trayThemeRefreshTimer.IsRepeating = false;
+            _trayThemeRefreshTimer.Tick += OnTrayThemeRefresh;
+        }
+
+        _trayThemeRefreshTimer.Stop();
+        _trayThemeRefreshTimer.Start();
+    }
+
+    private void OnTrayThemeRefresh(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (!IsShuttingDown && _trayHost is { DesiredVisible: true })
+        {
+            RefreshTrayIconPath();
+        }
+    }
+
+    private void RefreshTrayIconPath()
+    {
+        string style = SettingsService.Settings.Core.TrayIconStyle ?? "System";
+        _trayHost?.SetIconPath(AppBranding.ResolveTrayIconPath(style, IsTaskbarDarkThemeActive()));
+    }
+
     private void UpdateTrayIconAppearance()
     {
         TrayContextMenuWindow.DismissActiveIfOpen();
@@ -1394,20 +1449,13 @@ public partial class App
         }
 
         _trayHost.DesiredVisible = true;
-        _trayHost.SetIconPath(AppBranding.ResolveTrayIconPath(style, IsTaskbarDarkThemeActive()));
+        RefreshTrayIconPath();
         if (!_trayHost.IsCreated)
         {
-            try
-            {
-                if (_trayHost.TryCreateIcon())
-                {
-                    Log("[Tray] Tray icon re-created after leaving the hidden style");
-                }
-            }
-            catch (Exception ex)
-            {
-                Log($"[Tray] Failed to re-create the tray icon after unhide: {ex.Message}");
-            }
+            // Same bounded retry as startup: the taskbar may be absent or
+            // restarting when the user leaves the hidden style, and a single
+            // attempt here left the icon missing with nothing to retry it.
+            _ = StartTrayIconCreationWithRetry();
         }
 
         ScheduleTrayContextMenuPrewarm();
@@ -1454,7 +1502,8 @@ public partial class App
             : IsDarkThemeActive();
         TrayContextMenuWindow.WarmUpIfNeeded(
             EnsureXamlLoopLifelineIfNoOtherWindows,
-            isDarkMenuTheme);
+            isDarkMenuTheme,
+            LocalizationService?.CurrentCultureName);
     }
 
     public void UpdateTrayIcon()
@@ -1492,6 +1541,13 @@ public partial class App
 
     private void CloseTrayAndLifelineForShutdown()
     {
+        if (_trayThemeRefreshTimer is not null)
+        {
+            _trayThemeRefreshTimer.Stop();
+            _trayThemeRefreshTimer.Tick -= OnTrayThemeRefresh;
+            _trayThemeRefreshTimer = null;
+        }
+
         if (_trayMenuPrewarmTimer is not null)
         {
             _trayMenuPrewarmTimer.Stop();

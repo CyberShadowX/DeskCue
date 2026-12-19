@@ -127,7 +127,7 @@ public sealed partial class SettingsWindow
         {
             TextWrapping = TextWrapping.Wrap,
             FontSize = 12,
-            Opacity = 0,
+            Visibility = Visibility.Collapsed,
             Margin = new Thickness(0, 10, 0, 0),
         };
 
@@ -142,7 +142,6 @@ public sealed partial class SettingsWindow
         });
         formPanel.Children.Add(contentBox);
         formPanel.Children.Add(new Grid { Children = { tooShortText, counterText } });
-        formPanel.Children.Add(diagnosticsCheckBox);
         formPanel.Children.Add(wallLink);
         // errorText intentionally lives OUTSIDE formPanel: once a submission
         // succeeds the form is collapsed, and a rate-limit or network error
@@ -197,9 +196,28 @@ public sealed partial class SettingsWindow
         contentGrid.Children.Add(formPanel);
         contentGrid.Children.Add(resultPanel);
 
-        var dialogContent = new StackPanel { Spacing = 0 };
-        dialogContent.Children.Add(contentGrid);
+        // Keep the attachment choice next to the submit action even when
+        // the body needs to scroll (for example, at the minimum window height).
+        var body = new ScrollViewer
+        {
+            Content = contentGrid,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        var dialogContent = new Grid();
+        dialogContent.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        dialogContent.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        dialogContent.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(errorText, 1);
+        Grid.SetRow(diagnosticsCheckBox, 2);
+        dialogContent.Children.Add(body);
         dialogContent.Children.Add(errorText);
+        dialogContent.Children.Add(diagnosticsCheckBox);
+
+        var root = SettingsRoot.XamlRoot;
+        void SizeFeedbackContent(XamlRoot sender, XamlRootChangedEventArgs? args) =>
+            dialogContent.MaxHeight = Math.Max(100, sender.Size.Height - 200);
+        SizeFeedbackContent(root, null);
 
         var dialog = new ContentDialog
         {
@@ -213,8 +231,16 @@ public sealed partial class SettingsWindow
         };
 
         // Rate limiting outlives a single validation pass: editing the text
-        // must not re-enable submit while the server window is still open.
+        // must not re-enable submit while the window is still open, yet the
+        // dialog auto-unlocks via timer once the cooldown expires (FB#1270).
         bool rateLimitedPrimaryDisabled = false;
+        DateTimeOffset? cooldownEndsAtUtc = null;
+        Microsoft.UI.Dispatching.DispatcherQueueTimer? cooldownTimer = null;
+
+        void StopCooldownTimer()
+        {
+            cooldownTimer?.Stop();
+        }
 
         void RefreshValidation()
         {
@@ -222,6 +248,51 @@ public sealed partial class SettingsWindow
             counterText.Text = _localizationService.Format("Feedback.Dialog.CharCount", length);
             tooShortText.Opacity = length is > 0 and < 10 ? 1 : 0;
             dialog.IsPrimaryButtonEnabled = !rateLimitedPrimaryDisabled && length is >= 10 and <= 2000;
+        }
+
+        void UpdateCooldownCountdown()
+        {
+            if (cooldownEndsAtUtc is not DateTimeOffset endsAt)
+            {
+                StopCooldownTimer();
+                return;
+            }
+
+            int remainingMinutes = FeedbackCooldownPolicy.ComputeDisplayRemainingMinutes(
+                DateTimeOffset.UtcNow,
+                endsAt);
+            if (remainingMinutes <= 0)
+            {
+                cooldownEndsAtUtc = null;
+                rateLimitedPrimaryDisabled = false;
+                errorText.Visibility = Visibility.Collapsed;
+                StopCooldownTimer();
+                RefreshValidation();
+                return;
+            }
+
+            errorText.Text = F("Feedback.Dialog.RateLimited", remainingMinutes);
+        }
+
+        void StartCooldownTimer(TimeSpan waitDuration)
+        {
+            cooldownEndsAtUtc = DateTimeOffset.UtcNow + waitDuration;
+            if (cooldownTimer is null)
+            {
+                Microsoft.UI.Dispatching.DispatcherQueue? queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+                if (queue is not null)
+                {
+                    cooldownTimer = queue.CreateTimer();
+                    cooldownTimer.Interval = TimeSpan.FromSeconds(1);
+                    cooldownTimer.IsRepeating = true;
+                    cooldownTimer.Tick += (_, _) => UpdateCooldownCountdown();
+                }
+            }
+
+            if (cooldownTimer is not null && !cooldownTimer.IsRunning)
+            {
+                cooldownTimer.Start();
+            }
         }
 
         void RestoreFormControls()
@@ -234,18 +305,27 @@ public sealed partial class SettingsWindow
             RefreshValidation();
         }
 
-        void ShowSubmitError(string message, bool disablePrimary)
+        void ShowSubmitError(string message, bool disablePrimary, TimeSpan? cooldownWait = null)
         {
             rateLimitedPrimaryDisabled = disablePrimary;
             errorText.Text = message;
-            errorText.Opacity = 1;
+            errorText.Visibility = Visibility.Visible;
             RestoreFormControls();
             if (disablePrimary)
             {
                 // Retrying inside the rate-limit window can only fail again;
-                // keep the button off so pressing it never looks silently
-                // ignored. The text stays editable for when the user returns.
+                // keep the button off while active, and start the countdown so
+                // it re-enables automatically once the cooldown ends.
                 dialog.IsPrimaryButtonEnabled = false;
+                if (cooldownWait is TimeSpan wait && wait > TimeSpan.Zero)
+                {
+                    StartCooldownTimer(wait);
+                }
+            }
+            else
+            {
+                cooldownEndsAtUtc = null;
+                StopCooldownTimer();
             }
         }
 
@@ -253,9 +333,12 @@ public sealed partial class SettingsWindow
 
         submitAnotherButton.Click += (_, _) =>
         {
+            cooldownEndsAtUtc = null;
+            StopCooldownTimer();
             rateLimitedPrimaryDisabled = false;
-            errorText.Opacity = 0;
+            errorText.Visibility = Visibility.Collapsed;
             formPanel.Visibility = Visibility.Visible;
+            body.ChangeView(null, 0, null, true);
             resultPanel.Visibility = Visibility.Collapsed;
             contentBox.Text = string.Empty;
             // Re-selecting Suggestion also resets the kind and hides the
@@ -266,6 +349,13 @@ public sealed partial class SettingsWindow
             // inputs disabled — RestoreFormControls undoes both, otherwise
             // the "submit another" form comes back dead.
             RestoreFormControls();
+            if (FeedbackService.TryGetRemainingCooldown() is TimeSpan remaining && remaining > TimeSpan.Zero)
+            {
+                int minutes = FeedbackCooldownPolicy.ComputeDisplayRemainingMinutes(
+                    DateTimeOffset.UtcNow,
+                    DateTimeOffset.UtcNow + remaining);
+                ShowSubmitError(F("Feedback.Dialog.RateLimited", minutes), disablePrimary: true, cooldownWait: remaining);
+            }
         };
 
         dialog.PrimaryButtonClick += async (_, args) =>
@@ -280,7 +370,7 @@ public sealed partial class SettingsWindow
                 contentBox.IsEnabled = false;
                 diagnosticsCheckBox.IsEnabled = false;
                 dialog.PrimaryButtonText = T("Feedback.Dialog.Submitting");
-                errorText.Opacity = 0;
+                errorText.Visibility = Visibility.Collapsed;
 
                 string originalText = contentBox.Text;
                 bool attachDiagnostics = diagnosticsCheckBox.IsChecked == true;
@@ -305,13 +395,21 @@ public sealed partial class SettingsWindow
                         ? Visibility.Visible
                         : Visibility.Collapsed;
                     formPanel.Visibility = Visibility.Collapsed;
+                    diagnosticsCheckBox.Visibility = Visibility.Collapsed;
+                    body.ChangeView(null, 0, null, true);
                     resultPanel.Visibility = Visibility.Visible;
                     // Empty button text collapses the primary button in ContentDialog.
                     dialog.PrimaryButtonText = string.Empty;
                 }
                 else if (result.RetryAfterMinutes is int minutes && minutes > 0)
                 {
-                    ShowSubmitError(F("Feedback.Dialog.RateLimited", minutes), disablePrimary: true);
+                    TimeSpan wait = FeedbackCooldownPolicy.ResolveRateLimitWait(
+                        FeedbackService.TryGetRemainingCooldown(),
+                        minutes);
+                    int displayMinutes = FeedbackCooldownPolicy.ComputeDisplayRemainingMinutes(
+                        DateTimeOffset.UtcNow,
+                        DateTimeOffset.UtcNow + wait);
+                    ShowSubmitError(F("Feedback.Dialog.RateLimited", displayMinutes), disablePrimary: true, cooldownWait: wait);
                 }
                 else
                 {
@@ -332,7 +430,16 @@ public sealed partial class SettingsWindow
             }
         };
 
-        await dialog.ShowAsync();
+        root.Changed += SizeFeedbackContent;
+        try
+        {
+            await dialog.ShowAsync();
+        }
+        finally
+        {
+            root.Changed -= SizeFeedbackContent;
+            StopCooldownTimer();
+        }
     }
 
     private async Task<bool> TryUploadDiagnosticsAsync(long feedbackId)

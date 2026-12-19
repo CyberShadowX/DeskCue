@@ -36,15 +36,13 @@ public sealed class StartupElevationPolicyTests
     }
 
     [Theory]
-    [InlineData(false, null, true)]
-    [InlineData(false, true, true)]
-    [InlineData(true, null, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, true)]
-    public void VerifiedRelaunch_RequiresTheOpenedParentTokenToBeKnownUnelevated(
-        bool requireUnelevatedShell, bool? openedParentElevated, bool allowed)
+    [InlineData(null, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void VerifiedRelaunch_RequiresTheAutomationOwnerToBeKnownUnelevated(
+        bool? shellElevated, bool allowed)
     {
-        Assert.Equal(allowed, ShellUnelevatedLaunch.CanUseShellParent(requireUnelevatedShell, openedParentElevated));
+        Assert.Equal(allowed, ShellUnelevatedLaunch.CanUseDesktopAutomation(shellElevated));
     }
 
     [Theory]

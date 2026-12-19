@@ -28,6 +28,10 @@ public sealed partial class QuickCaptureSurfaceContent
     private DispatcherQueueTimer? _relativeTimestampTimer;
     private bool _isInlineComposerOpen;
     private bool _isCommittingInlineComposer;
+    private string? _lastRenderedFilterChipSignature;
+    private int _lastMaterialRefreshedTransitionToken = -1;
+    private ElementTheme _lastMaterialRefreshedTheme = ElementTheme.Default;
+    private int _lastMaterialRefreshedPreviewLines = -1;
 
     private void InitializeOptimizationHooks(DispatcherQueue dispatcherQueue)
     {
@@ -35,15 +39,30 @@ public sealed partial class QuickCaptureSurfaceContent
         _relativeTimestampTimer.Interval = TimeSpan.FromMinutes(1);
         _relativeTimestampTimer.IsRepeating = true;
         _relativeTimestampTimer.Tick += RelativeTimestampTimer_Tick;
+        ViewModel.Items.CollectionChanged += OnQuickCaptureItemsCollectionChanged;
         _localizationService.LanguageChanged += OnOptimizationLanguageChanged;
 
         UpdateOptimizationLocalizedChrome();
         ApplyMaterialPaletteSwatches();
     }
 
+    private void OnQuickCaptureItemsCollectionChanged(
+        object? sender,
+        System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        UpdateRelativeTimestampTimerState();
+    }
+
+    private bool ShouldRunRelativeTimestampTimer() =>
+        !_isDisposed &&
+        IsLoaded &&
+        _isWindowVisible &&
+        !_isCompactCollapsed &&
+        ViewModel.Items.Count > 0;
+
     private void StartRelativeTimestampTimer()
     {
-        if (!_isDisposed && IsLoaded && _isWindowVisible && !_isCompactCollapsed)
+        if (ShouldRunRelativeTimestampTimer())
         {
             _relativeTimestampTimer?.Start();
         }
@@ -60,7 +79,7 @@ public sealed partial class QuickCaptureSurfaceContent
 
     internal void UpdateRelativeTimestampTimerState(bool refreshNowIfActive = false)
     {
-        if (!_isDisposed && IsLoaded && _isWindowVisible && !_isCompactCollapsed)
+        if (ShouldRunRelativeTimestampTimer())
         {
             if (_relativeTimestampTimer is { IsRunning: false })
             {
@@ -80,6 +99,7 @@ public sealed partial class QuickCaptureSurfaceContent
 
     private void DisposeOptimizationResources()
     {
+        ViewModel.Items.CollectionChanged -= OnQuickCaptureItemsCollectionChanged;
         _localizationService.LanguageChanged -= OnOptimizationLanguageChanged;
         if (_relativeTimestampTimer is not null)
         {
@@ -199,9 +219,26 @@ public sealed partial class QuickCaptureSurfaceContent
         }
     }
 
+    private void EnsureInlineComposerRealized()
+    {
+        if (InlineComposerCard is not null)
+        {
+            return;
+        }
+
+        _ = FindName(nameof(InlineComposerCard));
+        UpdateOptimizationLocalizedChrome();
+    }
+
     private void OpenInlineComposer()
     {
-        if (InlineComposerCard is null || AddNoteButtonHost is null)
+        if (AddNoteButtonHost is null)
+        {
+            return;
+        }
+
+        EnsureInlineComposerRealized();
+        if (InlineComposerCard is null || InlineComposerTextBox is null)
         {
             return;
         }
@@ -220,14 +257,15 @@ public sealed partial class QuickCaptureSurfaceContent
             "quick-capture-inline-composer",
             expectTextInput: true);
         DeskCue.Helpers.ImeCompositionGuard.AttachAncestors(InlineComposerTextBox);
-        DispatcherQueue.TryEnqueue(() =>
+        if (DispatcherQueue is { } dq)
         {
-            if (!_isDisposed && _isInlineComposerOpen)
-            {
-                InlineComposerTextBox.Focus(FocusState.Programmatic);
-                InlineComposerTextBox.SelectionStart = InlineComposerTextBox.Text.Length;
-            }
-        });
+            DeskCue.Helpers.InlineEditorFocus.FocusWhenLoaded(
+                InlineComposerTextBox,
+                static tb => tb.SelectionStart = tb.Text.Length,
+                dq,
+                "QuickCaptureInlineComposer",
+                canContinue: () => !_isDisposed && _isInlineComposerOpen);
+        }
     }
 
     internal static bool ShouldApplyPendingFocusOnActivation(
@@ -313,6 +351,10 @@ public sealed partial class QuickCaptureSurfaceContent
         bool hasDraft = !string.IsNullOrWhiteSpace(draftText) ||
                         (pendingAttachments is { Length: > 0 });
         _isInlineComposerOpen = isOpen || hasDraft;
+        if (_isInlineComposerOpen)
+        {
+            EnsureInlineComposerRealized();
+        }
         if (InlineComposerTextBox is not null)
         {
             InlineComposerTextBox.Text = draftText ?? string.Empty;
@@ -347,15 +389,22 @@ public sealed partial class QuickCaptureSurfaceContent
 
     private void UpdateInlineComposerPresentation()
     {
-        if (InlineComposerCard is null || AddNoteButtonHost is null)
+        if (AddNoteButtonHost is null)
         {
             return;
         }
 
         bool inputAllowed = ViewModel.InputAreaVisibility == Visibility.Visible;
         bool showInline = _isInlineComposerOpen && inputAllowed;
+        if (showInline)
+        {
+            EnsureInlineComposerRealized();
+        }
         AddNoteButtonHost.Visibility = showInline ? Visibility.Collapsed : Visibility.Visible;
-        InlineComposerCard.Visibility = showInline ? Visibility.Visible : Visibility.Collapsed;
+        if (InlineComposerCard is not null)
+        {
+            InlineComposerCard.Visibility = showInline ? Visibility.Visible : Visibility.Collapsed;
+        }
         if (InlineComposerTextBox is not null)
         {
             InlineComposerTextBox.FontSize = ViewModel.ContentTextSize;
@@ -572,22 +621,26 @@ public sealed partial class QuickCaptureSurfaceContent
 
     private async void InlineComposerTextBox_Paste(object sender, TextControlPasteEventArgs e)
     {
-        DataPackageView? dataView;
         try
         {
-            dataView = Clipboard.GetContent();
+            await PasteInlineComposerAsync(e);
         }
-        catch
+        catch (Exception ex)
         {
-            return;
+            App.Log($"[QuickCaptureSurface] Inline paste failed hr=0x{ex.HResult:X8}");
         }
+    }
 
+    private async Task PasteInlineComposerAsync(TextControlPasteEventArgs e)
+    {
+        var dataView = Platform.ClipboardAccess.TryGetContent();
         if (dataView is null)
         {
+            e.Handled = true;
             return;
         }
 
-        if (DeskCueDragData.HasDroppedFiles(dataView))
+        if (Platform.ClipboardAccess.Inspect(() => DeskCueDragData.HasDroppedFiles(dataView), false))
         {
             e.Handled = true;
             try
@@ -612,14 +665,14 @@ public sealed partial class QuickCaptureSurfaceContent
             return;
         }
 
-        if (dataView.Contains(StandardDataFormats.Text))
+        if (Platform.ClipboardAccess.Contains(dataView, StandardDataFormats.Text))
         {
             if (ViewModel.EditorContentFormat == TextContentFormat.Markdown &&
                 InlineComposerTextBox.SelectionLength > 0)
             {
                 try
                 {
-                    string clipText = await dataView.GetTextAsync();
+                    string clipText = await Platform.ClipboardAccess.ReadTextAsync(dataView);
                     if (MarkdownSourceEditor.TryFormatSmartUrlPaste(
                             InlineComposerTextBox.SelectedText,
                             clipText,
@@ -707,6 +760,76 @@ public sealed partial class QuickCaptureSurfaceContent
         RefreshInlineComposerAttachments();
     }
 
+    private void RebuildFilterChipBarIfNeeded()
+    {
+        if (FilterChipScrollViewer is null || FilterChipPanel is null)
+        {
+            return;
+        }
+
+        string signature = BuildFilterChipBarSignature(ViewModel.FilterChips);
+        if (string.Equals(_lastRenderedFilterChipSignature, signature, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        RebuildFilterChipBar();
+    }
+
+    private string BuildFilterChipBarSignature(IReadOnlyList<QuickCaptureFilterChipDescriptor> chips)
+    {
+        if (chips.Count == 0)
+        {
+            return $"{(int)ActualTheme}:empty";
+        }
+
+        var sb = new System.Text.StringBuilder((chips.Count * 24) + 16);
+        sb.Append((int)ActualTheme)
+          .Append(':')
+          .Append(Math.Round(ViewModel.SecondaryTextSize, 2))
+          .Append(':');
+        for (int i = 0; i < chips.Count; i++)
+        {
+            QuickCaptureFilterChipDescriptor chip = chips[i];
+            sb.Append(chip.Key)
+              .Append('|')
+              .Append(chip.Label)
+              .Append('|')
+              .Append(chip.Count)
+              .Append('|')
+              .Append(chip.IsSelected ? '1' : '0')
+              .Append(';');
+        }
+
+        return sb.ToString();
+    }
+
+    private void RefreshItemMaterialSurfacesIfNeeded()
+    {
+        if (!_detailHasUnsavedChanges &&
+            _lastMaterialRefreshedTransitionToken == ViewModel.ItemsViewTransitionToken &&
+            _lastMaterialRefreshedTheme == ActualTheme &&
+            _lastMaterialRefreshedPreviewLines == ViewModel.ItemPreviewLineCount)
+        {
+            return;
+        }
+
+        RefreshItemMaterialSurfaces();
+    }
+
+    private void MarkItemMaterialSurfacesRefreshed()
+    {
+        _lastMaterialRefreshedTransitionToken = ViewModel.ItemsViewTransitionToken;
+        _lastMaterialRefreshedTheme = ActualTheme;
+        _lastMaterialRefreshedPreviewLines = ViewModel.ItemPreviewLineCount;
+    }
+
+    private void InvalidateFilterAndMaterialSurfaceCaches()
+    {
+        _lastRenderedFilterChipSignature = null;
+        _lastMaterialRefreshedTransitionToken = -1;
+    }
+
     private void RebuildFilterChipBar()
     {
         if (FilterChipScrollViewer is null || FilterChipPanel is null)
@@ -715,6 +838,7 @@ public sealed partial class QuickCaptureSurfaceContent
         }
 
         IReadOnlyList<QuickCaptureFilterChipDescriptor> chips = ViewModel.FilterChips;
+        _lastRenderedFilterChipSignature = BuildFilterChipBarSignature(chips);
         FilterChipPanel.Children.Clear();
         if (chips.Count == 0)
         {

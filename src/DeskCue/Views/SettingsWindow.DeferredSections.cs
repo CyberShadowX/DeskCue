@@ -16,10 +16,6 @@ public sealed partial class SettingsWindow
     {
         UpdateSearchSettingsActivity();
         UpdateBackupSettingsActivity();
-        if (_currentSettingsSection == "General")
-        {
-            RefreshAiSettingsEntrySummary();
-        }
         if (_currentSettingsSection == "AppearanceDetail")
         {
             AppearanceDetailSection.OrganizationSection.Refresh();
@@ -72,6 +68,7 @@ public sealed partial class SettingsWindow
         {
             _backupSettingsViewModel.RefreshLocalStatus();
             SyncMaintenanceEntryCards();
+            RefreshStorageOverviewCards();
             _ = RefreshBackupSnapshotInventoryAsync();
         }
         if (_currentSettingsSection == "About")
@@ -159,19 +156,26 @@ public sealed partial class SettingsWindow
                 fileSettings.Interaction = _interactionSettingsViewModel;
                 fileSettings.ManagedStorage = _managedStorageSettingsViewModel;
                 fileSettings.FileDisplay = _fileDisplaySettingsViewModel;
-                fileSettings.Appearance = _appearanceSettingsViewModel;
                 fileSettings.AppActions = _appActions;
                 fileSettings.OrganizationSection.Configure(_widgetActions, _appActions, _hWnd);
                 break;
             case AppearanceSettingsSection appearanceSettings:
                 appearanceSettings.ViewModel = ViewModel;
+                appearanceSettings.BorderManagementLink.Click += ManageBorderOverrides_Click;
+                appearanceSettings.MaterialGroup.Expanded += MaterialGroup_ExpansionChanged;
+                appearanceSettings.MaterialGroup.Collapsed += MaterialGroup_ExpansionChanged;
+                _settingsService.SettingsChanged += QueueBorderScopeRefresh;
+                RefreshBorderScope();
                 RefreshSystemAppearanceStates();
                 break;
             case GlanceWidgetSettingsSection glanceSettings:
                 glanceSettings.Configure(_widgetActions, _hWnd);
                 break;
             case CustomWidgetSettingsSection customWidgetSettings:
-                customWidgetSettings.Configure(_widgetActions, _hWnd, _localizationService);
+                customWidgetSettings.Configure(_widgetActions, _hWnd, _localizationService, _settingsService, _themeService);
+                customWidgetSettings.HostScroller = PageScroller;
+                customWidgetSettings.InstanceCountUpdated -= UpdateCustomWidgetsTabCount;
+                customWidgetSettings.InstanceCountUpdated += UpdateCustomWidgetsTabCount;
                 customWidgetSettings.SubPageChanged -= OnCustomWidgetSubPageChanged;
                 customWidgetSettings.SubPageChanged += OnCustomWidgetSubPageChanged;
                 customWidgetSettings.NavigateToAiSettingsRequested -= OnNavigateToAiSettingsRequested;
@@ -179,8 +183,6 @@ public sealed partial class SettingsWindow
                 break;
             case AiSettingsSection aiSettings:
                 aiSettings.Configure(_widgetActions, _hWnd, _localizationService);
-                aiSettings.AiConfigurationChanged -= AiSettingsSection_AiConfigurationChanged;
-                aiSettings.AiConfigurationChanged += AiSettingsSection_AiConfigurationChanged;
                 break;
             case DisplaySettingsSection displaySettings:
                 displaySettings.Configure(_widgetActions, _appActions);
@@ -203,10 +205,14 @@ public sealed partial class SettingsWindow
         if (sectionTag == "Interaction")
         {
             section.DataContext = _interactionSettingsViewModel;
+            if (section.FindName("TitleIconSettingsCard") is FrameworkElement titleIcon)
+                titleIcon.DataContext = _appearanceSettingsViewModel;
+            foreach (string cardName in new[] { "TitleAlignmentCard", "TitleFontCard", "TitleAlphaCard" })
+                if (section.FindName(cardName) is FrameworkElement card)
+                    card.DataContext = _appearanceSettingsViewModel;
             if (CapsuleModeSection is { } capsuleSettings)
             {
                 capsuleSettings.ViewModel = ViewModel;
-                capsuleSettings.Performance = _performanceSettingsViewModel;
                 capsuleSettings.DataContext = _capsuleSettingsViewModel;
             }
             if (WidgetGroupsEntryComboBox is { } widgetGroupsCombo)
@@ -242,6 +248,7 @@ public sealed partial class SettingsWindow
         {
             section.DataContext = _backupSettingsViewModel;
             SyncMaintenanceEntryCards();
+            RefreshStorageOverviewCards();
         }
 
         if (sectionTag == "About" && AboutDiagnosticsSubPagePanel is { } aboutDiagSubPage)
@@ -299,7 +306,7 @@ public sealed partial class SettingsWindow
         UpdateResponsiveLayout(GetWindowWidth());
     }
 
-    private static FrameworkElement? FindSettingsSearchTargetWithLocation(
+    private FrameworkElement? FindSettingsSearchTargetWithLocation(
         DependencyObject root,
         string headerKey,
         HashSet<DependencyObject> visited,
@@ -333,7 +340,7 @@ public sealed partial class SettingsWindow
                         out SettingsExpander? nestedExpander,
                         out int nestedIndex) is { } target)
                 {
-                    expander.IsExpanded = true;
+                    ExpandForSettingsSearch(expander);
                     owningExpander = nestedExpander ?? expander;
                     expanderItemIndex = nestedExpander is not null ? nestedIndex : i;
                     return target;
@@ -402,6 +409,21 @@ public sealed partial class SettingsWindow
         return null;
     }
 
+    private void MusicLocalLyricsAutoDetectButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (!_isClosed)
+            {
+                _ = _musicSettingsViewModel.AutoDetectLocalLyricsFolders();
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[MusicSettings] Failed to auto-detect local lyrics folders: {ex}");
+        }
+    }
+
     private async void MusicLocalLyricsBrowseButton_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -409,7 +431,10 @@ public sealed partial class SettingsWindow
             string? folderPath = await FolderPickerService.PickFolderAsync(_hWnd);
             if (!_isClosed && !string.IsNullOrWhiteSpace(folderPath))
             {
-                _musicSettingsViewModel.LocalLyricsFolder = folderPath;
+                _musicSettingsViewModel.LocalLyricsFolder =
+                    Services.Lyrics.LocalFileLyricsProvider.AppendConfiguredFolder(
+                        _musicSettingsViewModel.LocalLyricsFolder,
+                        folderPath);
             }
         }
         catch (Exception ex)
@@ -420,16 +445,32 @@ public sealed partial class SettingsWindow
 
     private void MusicLocalLyricsOpenButton_Click(object sender, RoutedEventArgs e)
     {
-        string? folderPath = _musicSettingsViewModel.LocalLyricsFolder;
-        if (string.IsNullOrWhiteSpace(folderPath))
+        IReadOnlyList<string> folders = Services.Lyrics.LocalFileLyricsProvider.SplitConfiguredFolders(
+            _musicSettingsViewModel.LocalLyricsFolder);
+        if (folders.Count == 0)
         {
             return;
         }
 
         try
         {
-            Directory.CreateDirectory(folderPath);
-            Services.ShellLaunchService.FireAndForgetRevealInExplorer(folderPath);
+            string? targetFolder = null;
+            for (int i = 0; i < folders.Count; i++)
+            {
+                if (Directory.Exists(folders[i]))
+                {
+                    targetFolder = folders[i];
+                    break;
+                }
+            }
+
+            if (targetFolder is null)
+            {
+                targetFolder = folders[0];
+                Directory.CreateDirectory(targetFolder);
+            }
+
+            Services.ShellLaunchService.FireAndForgetRevealInExplorer(targetFolder);
         }
         catch (Exception ex)
         {
@@ -440,14 +481,7 @@ public sealed partial class SettingsWindow
     private void MusicLocalLyricsClearButton_Click(object sender, RoutedEventArgs e)
     {
         _musicSettingsViewModel.LocalLyricsFolder = string.Empty;
-    }
-
-    private void AiSettingsSection_AiConfigurationChanged(object? sender, EventArgs e)
-    {
-        if (!_isClosed)
-        {
-            RefreshAiSettingsEntrySummary();
-        }
+        _musicSettingsViewModel.ClearAutoDetectStatus();
     }
 
     private void OnNavigateToAiSettingsRequested(object? sender, bool focusAgentHub)
@@ -468,6 +502,14 @@ public sealed partial class SettingsWindow
     }
 
 
+    private void UpdateCustomWidgetsTabCount(int count)
+    {
+        if (_isClosed || FeatureWidgetsHubSelectorBar is not { } tabs || tabs.Items.Count < 2) return;
+        string title = _localizationService.T("CustomWidget.Settings.Title");
+        string caption = count > 0 ? $"{title} ({count})" : title;
+        if (tabs.Items[1].Text != caption) tabs.Items[1].Text = caption;
+    }
+
     private void OnCustomWidgetSubPageChanged(object? sender, EventArgs e)
     {
         if (_isClosed || !string.Equals(_currentSettingsSection, "CustomWidgetSettings", StringComparison.Ordinal))
@@ -476,7 +518,10 @@ public sealed partial class SettingsWindow
         }
 
         SyncFeatureWidgetsHubState("CustomWidgetSettings");
-        PageScroller.ChangeView(null, 0d, null, disableAnimation: true);
+        if (sender is CustomWidgetSettingsSection { IsDetailViewOpen: false } gallery)
+            gallery.RestoreGalleryPosition();
+        else
+            PageScroller.ChangeView(null, 0d, null, disableAnimation: true);
         if (TryGetSectionRoute("CustomWidgetSettings", out SettingsSectionRoute route))
         {
             SettingsNavigationView.IsBackButtonVisible =

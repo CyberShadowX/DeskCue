@@ -64,6 +64,9 @@ public static class WidgetPlacementPreviewResolver
             bool isCompact = effectiveBehavior == WidgetCollapseBehavior.Smart ||
                 (effectiveBehavior == WidgetCollapseBehavior.Click && widget.IsCollapsed);
 
+            string standaloneDirection = WidgetCompactExpansionDirectionPolicy.ResolveEffective(
+                widget,
+                shell.WidgetCompactExpansionDirection);
             (WidgetScreenInfo? actual, bool borrowed, RectInt32? bounds) = ResolveSurfaceBounds(
                 screens,
                 shell,
@@ -84,7 +87,8 @@ public static class WidgetPlacementPreviewResolver
                 widget.BoundsCoordinateVersion,
                 isCompact,
                 widget.CompactPlacement,
-                widget.CompactWidth);
+                widget.CompactWidth,
+                standaloneDirection);
 
             surfaces.Add(new WidgetSurfacePreviewItem(
                 DisplayName: widget.Name,
@@ -134,6 +138,11 @@ public static class WidgetPlacementPreviewResolver
             bool isCompact = effectiveBehavior == WidgetCollapseBehavior.Smart ||
                 (effectiveBehavior == WidgetCollapseBehavior.Click && group.IsCollapsed);
 
+            string groupDirection = WidgetCompactExpansionDirectionPolicy.NormalizeOverride(
+                    group.CompactExpansionDirection) ??
+                WidgetCompactExpansionDirectionPolicy.ResolveEffective(
+                    activeMember,
+                    shell.WidgetCompactExpansionDirection);
             bool isSizeLocked = group.IsSizeLocked || members.Any(member => member.IsSizeLocked);
             (WidgetScreenInfo? actual, bool borrowed, RectInt32? bounds) = ResolveSurfaceBounds(
                 screens,
@@ -155,7 +164,8 @@ public static class WidgetPlacementPreviewResolver
                 group.BoundsCoordinateVersion,
                 isCompact,
                 group.CompactPlacement ?? activeMember.CompactPlacement,
-                group.CompactWidth ?? activeMember.CompactWidth);
+                group.CompactWidth ?? activeMember.CompactWidth,
+                groupDirection);
 
             string shortLabel = BuildGroupShortLabel(members, activeMember);
             surfaces.Add(new WidgetSurfacePreviewItem(
@@ -213,7 +223,8 @@ public static class WidgetPlacementPreviewResolver
             int boundsCoordVersion,
             bool isCompact,
             WidgetCompactPlacement? compactPlacement,
-            double? compactWidthDips)
+            double? compactWidthDips,
+            string? expansionDirection = null)
     {
         if (screens.Count == 0)
         {
@@ -265,14 +276,18 @@ public static class WidgetPlacementPreviewResolver
 
         if (compactPlacement is null)
         {
+            string derivedAnchor = expansionDirection is null
+                ? (anchor ?? WidgetPositionAnchors.LeftTop)
+                : WidgetCompactExpansionDirectionPolicy.ResolveDerivedPositionAnchor(anchor, expansionDirection);
             RectInt32 calculated = WidgetCompactBoundsCalculator.Calculate(
                 expandedBounds,
-                anchor,
+                derivedAnchor,
                 scale,
                 contentMode,
                 kind,
                 desiredCompactWidth,
                 clampCustomWidth: !alignToExpandedWidth,
+                compactHeight: WidgetCompactBoundsCalculator.EffectiveHeight(shell),
                 heightContentMode: shell.WidgetCompactContentMode);
             return (actual, resolved.IsFallback, ClampToWorkArea(calculated, actual.WorkArea));
         }
@@ -284,7 +299,7 @@ public static class WidgetPlacementPreviewResolver
             clampCustomWidth: !alignToExpandedWidth);
         double compactLogicalHeight = WidgetCompactBoundsCalculator.ResolveLogicalHeight(
             shell.WidgetCompactContentMode,
-            kind);
+            kind, WidgetCompactBoundsCalculator.EffectiveHeight(shell));
         RectInt32 resolvedPlacement = ResolvePlacementOnWorkArea(
             actual.WorkArea,
             scale,
@@ -340,12 +355,9 @@ public static class WidgetPlacementPreviewResolver
         {
             double safeX = double.IsFinite(rawX) ? rawX : workArea.X;
             double safeY = double.IsFinite(rawY) ? rawY : workArea.Y;
-            x = boundsCoordVersion >= WidgetConfig.CurrentBoundsCoordinateVersion
-                ? (int)Math.Round(safeX)
-                : (int)Math.Round(safeX * scale);
-            y = boundsCoordVersion >= WidgetConfig.CurrentBoundsCoordinateVersion
-                ? (int)Math.Round(safeY)
-                : (int)Math.Round(safeY * scale);
+            // Both legacy v0 and current v1 un-anchored X/Y are stored in physical screen pixels.
+            x = (int)Math.Round(safeX);
+            y = (int)Math.Round(safeY);
         }
 
         return ClampToWorkArea(new RectInt32(x, y, physW, physH), workArea);

@@ -122,6 +122,7 @@ public partial class App
 
         // A fatal-startup exit is intentional: closing the breadcrumb keeps
         // the next launch from mistaking this exit for a storm casualty.
+        StartupHealth.Advance(StartupStage.Failed);
         Current?._startupSessionLedger?.MarkCleanExit();
 
         if (s_startupLaunchQuietExit)
@@ -220,6 +221,15 @@ public partial class App
             }
         }
 
+        if (IsShuttingDown)
+        {
+            // Exit or a cross-channel handoff began while the tray retry was
+            // being awaited above. The teardown owns the exit now; judging the
+            // surface would raise the fatal dialog over a shutdown that was
+            // already requested.
+            return;
+        }
+
         if (IsStartupLifelineEstablished)
         {
             WatchShellAboveAppTrayFailure(trayCreation);
@@ -314,6 +324,28 @@ public partial class App
     private static void RecordStartupDegradation(string name, string? diagnostic) =>
         EnsureStartupPipeline().RecordDegraded(name, diagnostic);
 
+    /// <summary>
+    /// Awaits a decision only a human can make while counting it as startup
+    /// progress. The wipe-recovery offer also surfaces from the
+    /// external-activation path, which runs before the usable-surface check
+    /// has retired the watchdog on a tray-less session; an unanswered question
+    /// must not read as a startup that stopped making progress.
+    /// </summary>
+    internal static async Task<T> AwaitKeepingStartupWatchdogAliveAsync<T>(
+        Task<T> decisionTask,
+        Action? markProgress = null)
+    {
+        ArgumentNullException.ThrowIfNull(decisionTask);
+        Action mark = markProgress ?? MarkStartupProgress;
+        while (!decisionTask.IsCompleted)
+        {
+            mark();
+            await Task.WhenAny(decisionTask, Task.Delay(TimeSpan.FromSeconds(30)));
+        }
+
+        return await decisionTask;
+    }
+
     /// <summary>The startup step results collected so far, for diagnostics.</summary>
     internal static IReadOnlyList<StartupStepResult> StartupStepResults =>
         EnsureStartupPipeline().Snapshot();
@@ -322,6 +354,126 @@ public partial class App
 
     private static StartupPipeline EnsureStartupPipeline() =>
         s_startupPipeline ??= new StartupPipeline(Log, MarkStartupProgress);
+
+    private readonly TaskCompletionSource _startupPresentation =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private void BeginStartupTracking(bool storeTask)
+    {
+        // Explicit --startup launches already claimed the journal in Main.
+        StartupHealth.Begin(storeTask ? StartupSource.Store : StartupSource.Unspecified);
+        LogStartupCheckpoint("on-launched");
+    }
+
+    private async Task WaitForStartupPresentationAsync()
+    {
+        // Pin metadata before restore, postpone only the expensive archive work.
+        // If startup stalls the safety snapshot must still proceed.
+        if (IsStartupMode && !_startupPresentation.Task.IsCompleted)
+            await Task.WhenAny(_startupPresentation.Task, Task.Delay(TimeSpan.FromSeconds(15)));
+    }
+
+    private void ReleaseStartupBackgroundWork()
+    {
+        _startupPresentation.TrySetResult();
+        if (StartupHealth.Recovering && !IsShuttingDown)
+            RunOptionalStartupStep("uiaccess-relay", StartInputRelay);
+    }
+
+    private void CompleteStartupTracking()
+    {
+        if (!IsShuttingDown) LogStartupCheckpoint("ready");
+    }
+
+    private void InitializeStartupWindowLifetime()
+    {
+        if (IsStartupMode) LogStartupCheckpoint("dispatcher-ready");
+        else EnsureXamlLoopLifelineIfNoOtherWindows();
+    }
+
+    private bool _startupFirstWidgetReady;
+    private void RecordFirstReadyStartupWidget()
+    {
+        if (_startupFirstWidgetReady) return;
+        _startupFirstWidgetReady = true;
+        LogStartupCheckpoint("first-widget-ready");
+    }
+
+    private bool _startupFirstWidgetShown;
+    private void RecordFirstVisibleStartupWidget(bool visible)
+    {
+        if (!visible || _startupFirstWidgetShown) return;
+        _startupFirstWidgetShown = true;
+        LogStartupCheckpoint("first-widget-visible");
+    }
+
+    private void LogStartupCheckpoint(string phase)
+    {
+        long elapsedMs = (long)(DateTimeOffset.UtcNow - _startupProcessStartUtc).TotalMilliseconds;
+        Log($"[Startup] pid={Environment.ProcessId} phase={phase} processAgeMs={elapsedMs} login={IsStartupMode}");
+        if (!IsStartupMode) return;
+        switch (phase)
+        {
+            case "dispatcher-ready": StartupHealth.Advance(StartupStage.Dispatcher); break;
+            case "restore-start": StartupHealth.Advance(StartupStage.Restoring); break;
+            case "restore-complete":
+                StartupHealth.Advance(StartupStage.Restored, elapsedMs,
+                    WidgetStartupRestorePolicy.GetStartupHideReason(
+                        WidgetLayerService.UsesQuickRevealMode(), SettingsService.Settings) is not null);
+                break;
+            case "first-widget-visible": StartupHealth.Present(elapsedMs); break;
+            case "first-widget-ready": StartupHealth.ContentReady(elapsedMs); break;
+            case "desktop-layer": StartupHealth.Present(elapsedMs, desktop: true); break;
+            case "ready": StartupHealth.Advance(StartupStage.Ready, elapsedMs); break;
+        }
+    }
+
+    private void StartInputRelay()
+    {
+        _uiAccessRelayService = new(
+            DeskCueDataPathService.Current.InstanceScope,
+            preCaptureClipboardExternalWindow: externalHwnd =>
+                _clipboardHistoryService?.CaptureExternalForegroundWindow(externalHwnd),
+            onActiveStateChanged: OnUIAccessRelayStateChanged);
+        // In-process hotkeys remain available until the helper connects. Its
+        // change callback refreshes any registrations made in the meantime.
+        var relay = _uiAccessRelayService;
+        SafeFireAndForget(async () =>
+        {
+            bool active = await relay.TryStartAsync();
+            if (IsStartupMode && !IsShuttingDown)
+                LogStartupCheckpoint(active ? "relay-ready" : "relay-inactive");
+        }, "uiaccess-relay");
+    }
+
+    // Serialize the entire read / default / commit sequence with user actions,
+    // including the interval between migration and the first status read.
+    private readonly SemaphoreSlim _startupChanges = new(1, 1);
+    private bool _startupChangedExplicitly;
+
+    private void StartRegistrationReconciliation()
+    {
+        _ = Task.Run(async () =>
+        {
+            await _startupChanges.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_startupChangedExplicitly || IsShuttingDown) return;
+                if (StartupService.Current is DirectStartupService direct)
+                {
+                    if (direct.IsReadOnly) return;
+                    direct.TryMigrateLegacyRegistration();
+                    StartupService.NotifyStateChanged();
+                }
+                if (!IsShuttingDown)
+                    await InitializeAutoStartOnLaunchAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _startupChanges.Release();
+            }
+        });
+    }
 
     internal const string ApplicationRestartCommandLine = "--startup --startup-source=restart";
     private int _applicationRestartRegistered;
@@ -337,11 +489,25 @@ public partial class App
     {
         try
         {
-            if (DeskCueDataPathService.Current.IsDevelopmentRoot)
+            if (DeskCueDataPathService.Current.IsDevelopmentRoot ||
+                StartupService.Current is DirectStartupService { IsReadOnly: true })
             {
                 return;
             }
 
+            if (StartupService.Current is DirectStartupService direct && direct.HasMigratedOptOut())
+            {
+                Log("[AutoStart] Preserved Windows opt-out from previous installation.");
+                DeskCue.Platform.UiDispatch.RunOrDefer(() =>
+                {
+                    if (!SettingsService.Settings.Core.AutoStart && SettingsService.Settings.Core.AutoStartDefaultApplied)
+                        return;
+                    SettingsService.Settings.Core.AutoStart = false;
+                    SettingsService.Settings.Core.AutoStartDefaultApplied = true;
+                    SettingsService.SaveDebounced();
+                });
+                return;
+            }
             if (AutoStartDefaultPolicy.ShouldApply(SettingsService.Settings))
             {
                 StartupOperationResult initialStatus =
@@ -405,27 +571,67 @@ public partial class App
             });
         }
 
-        return status;
+        return status with { LastStartup = StartupHealth.Last };
     }
 
-    internal async Task<StartupOperationResult> SetAutoStartEnabledAsync(bool enabled)
+    internal Task<StartupOperationResult> SetStartupPreferenceAsync(Models.StartupPreference preference) =>
+        StartupService.Current is DirectStartupService direct
+            ? ApplyAutoStartChangeAsync(() => Task.Run(() => direct.ChangePreference(preference)), preferenceOnly: true)
+            : Task.FromResult(new StartupOperationResult(StartupRegistrationState.BlockedOrFailed));
+
+    internal Task<StartupOperationResult> SetAutoStartEnabledAsync(bool enabled) =>
+        ApplyAutoStartChangeAsync(() => StartupService.SetEnabledAsync(enabled));
+
+    internal Task<StartupOperationResult> SwitchAutoStartInstallationAsync(string confirmedPath) =>
+        StartupService.Current is DirectStartupService direct && !string.IsNullOrWhiteSpace(confirmedPath)
+            ? ApplyAutoStartChangeAsync(() => Task.Run(() => direct.SwitchInstallation(confirmedPath)))
+            : Task.FromResult(new StartupOperationResult(StartupRegistrationState.BlockedOrFailed));
+
+    private async Task<StartupOperationResult> ApplyAutoStartChangeAsync(
+        Func<Task<StartupOperationResult>> operation, bool preferenceOnly = false)
     {
-        StartupOperationResult result = await StartupService.SetEnabledAsync(enabled).ConfigureAwait(false);
+        await _startupChanges.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            StartupOperationResult result = await operation().ConfigureAwait(false);
+            if (!preferenceOnly || result.IsEnabled)
+            {
+                _startupChangedExplicitly = true;
+                CommitAutoStartChange(result);
+            }
+            return result with { LastStartup = StartupHealth.Last };
+        }
+        catch (Exception ex)
+        {
+            Log($"[AutoStart] Change failed: {ex.Message}");
+            return new(StartupRegistrationState.BlockedOrFailed, ex.Message);
+        }
+        finally
+        {
+            _startupChanges.Release();
+        }
+    }
+
+    private void CommitAutoStartChange(StartupOperationResult result)
+    {
         bool effectiveEnabled = AutoStartDefaultPolicy.IsEnabledState(result.State);
-        if (result.State != StartupRegistrationState.Pending)
+        if (result.IsEnabled && StartupService.Current is DirectStartupService direct)
+            direct.HasMigratedOptOut(clear: true);
+        if (result.State is not (StartupRegistrationState.Pending or StartupRegistrationState.PathMismatch
+            or StartupRegistrationState.BlockedOrFailed))
         {
             SyncApplicationRestartRegistration(effectiveEnabled);
             DeskCue.Platform.UiDispatch.RunOrDefer(() =>
             {
-                if (SettingsService.Settings.Core.AutoStart != effectiveEnabled)
+                if (SettingsService.Settings.Core.AutoStart != effectiveEnabled ||
+                    !SettingsService.Settings.Core.AutoStartDefaultApplied)
                 {
+                    SettingsService.Settings.Core.AutoStartDefaultApplied = true;
                     SettingsService.Settings.Core.AutoStart = effectiveEnabled;
                     SettingsService.SaveDebounced();
                 }
             });
         }
-
-        return result;
     }
 
     /// <summary>
@@ -436,7 +642,10 @@ public partial class App
     /// </summary>
     internal void SyncApplicationRestartRegistration(bool enabled)
     {
-        if (DeskCueDataPathService.Current.IsDevelopmentRoot || IsShuttingDown)
+        if (DeskCueDataPathService.Current.IsDevelopmentRoot ||
+            IsShuttingDown ||
+            AppDistributionService.Current.IsStorePackageIdentity ||
+            AppDistributionService.Current.IsMicrosoftStore)
         {
             return;
         }

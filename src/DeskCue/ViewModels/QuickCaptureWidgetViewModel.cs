@@ -13,8 +13,6 @@ public sealed partial class QuickCaptureWidgetViewModel : ObservableObject, IDis
 {
     private const int SearchRefreshDebounceMs = 150;
     private const int ViewSwitchRefreshDelayMs = 60;
-    private const int ClipboardCannotOpenHResult = unchecked((int)0x800401D0);
-    private static readonly int[] s_clipboardRetryDelaysMs = [40, 90, 160, 260];
 
     private readonly QuickCaptureService _quickCaptureService;
     private readonly SettingsService _settingsService;
@@ -43,7 +41,6 @@ public sealed partial class QuickCaptureWidgetViewModel : ObservableObject, IDis
     private int _recordCount;
     private int _pinnedCount;
     private string _emptyStateTitle = string.Empty;
-    private string _emptyStateText = string.Empty;
     private bool _isSwitchingView;
     private int _itemsViewTransitionToken;
     private bool _isDisposed;
@@ -51,6 +48,9 @@ public sealed partial class QuickCaptureWidgetViewModel : ObservableObject, IDis
     private int _windowRefreshDirty;
     private int _visibleItemsRefreshGeneration;
     private QuickCaptureStoreData? _cachedData;
+    private QuickCaptureStoreData? _lastProjectedData;
+    private QuickCaptureViewMode? _lastProjectedView;
+    private string? _lastProjectedFilterSignature;
     private object[]? _cachedVisibleItemsSource;
     private readonly Dictionary<string, QuickCaptureItemViewModel> _itemViewModelCache = new(StringComparer.Ordinal);
 
@@ -516,12 +516,6 @@ public sealed partial class QuickCaptureWidgetViewModel : ObservableObject, IDis
         private set => SetProperty(ref _emptyStateTitle, value);
     }
 
-    public string EmptyStateText
-    {
-        get => _emptyStateText;
-        private set => SetProperty(ref _emptyStateText, value);
-    }
-
     public void UpdateBounds(int x, int y, int width, int height, bool persist)
     {
         Config.X = x;
@@ -566,6 +560,9 @@ public sealed partial class QuickCaptureWidgetViewModel : ObservableObject, IDis
     internal void ReleaseAttachmentThumbnails()
     {
         _cachedData = null;
+        _lastProjectedData = null;
+        _lastProjectedView = null;
+        _lastProjectedFilterSignature = null;
         HashSet<string> activeIds = Items
             .Select(item => item.Id)
             .ToHashSet(StringComparer.Ordinal);

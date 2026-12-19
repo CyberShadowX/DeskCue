@@ -1,5 +1,6 @@
 using DeskCue.Models;
 using DeskCue.Platform;
+using DeskCue.Services.Storage;
 
 namespace DeskCue.Services;
 
@@ -35,6 +36,7 @@ public sealed partial class WidgetManager
             await DesktopOrganizationTransaction.OperationGate.WaitAsync(options.CancellationToken);
             organizationGateAcquired = true;
             _isStorageMigrationRunning = true;
+            StopManagedStorageRootWatcher();
 
             string oldRoot = SettingsService.NormalizeManagedStorageRootPath(_settingsService.Settings.FileWidget.DefaultManagedStorageRootPath);
             string newRoot = SettingsService.NormalizeManagedStorageRootPath(newRootPath);
@@ -271,6 +273,7 @@ public sealed partial class WidgetManager
         finally
         {
             _isStorageMigrationRunning = false;
+            EnsureManagedStorageRootWatcherStarted();
             try { await SetManagedStorageMigrationBusyAsync(activeFolders.Select(f => f.WidgetId), false); }
             finally
             {
@@ -505,6 +508,7 @@ public sealed partial class WidgetManager
                         folder.DestinationFolder);
                     widget.ManagedFolderName = folder.ManagedFolderName;
                     widget.MappedFolderPath = folder.DestinationFolder;
+                    DeskCue.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(widget);
                 }
             });
         }
@@ -755,8 +759,14 @@ public sealed partial class WidgetManager
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var widget in widgets)
         {
-            string name = string.IsNullOrWhiteSpace(widget.ManagedFolderName)
-                ? CreateManagedFolderName(widget.Name, widget.Id) : widget.ManagedFolderName;
+            string? name = widget.ManagedFolderName;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                name = !string.IsNullOrWhiteSpace(widget.MappedFolderPath)
+                    ? Path.GetFileName(Path.TrimEndingDirectorySeparator(widget.MappedFolderPath))
+                    : ManagedWidgetFolder.AvailableNames(oldRoot, _settingsService.Settings.WidgetLayout)
+                        .First(candidate => !names.Contains(candidate));
+            }
             if (name is "." or ".." || Path.GetFileName(name) != name ||
                 name.Equals(ManagedStorageMigrationService.TemporaryFolderName, StringComparison.OrdinalIgnoreCase) ||
                 !names.Add(name))
@@ -839,6 +849,7 @@ public sealed partial class WidgetManager
             return null;
         }
 
+        StopManagedStorageRootWatcher();
         ManagedStorageMigrationResult result = await UpdateDefaultManagedStorageRootAsync(
             newRoot,
             new ManagedStorageMigrationOptions(CancellationToken: token));
@@ -847,6 +858,7 @@ public sealed partial class WidgetManager
             oldRoot,
             plannedFolders.Select(static f => f.ManagedFolderName).ToArray(),
             ManagedStorageMigrationService.TemporaryFolderName);
+        EnsureManagedStorageRootWatcherStarted();
 
         return result with
         {

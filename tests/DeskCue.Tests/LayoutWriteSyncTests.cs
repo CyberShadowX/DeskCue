@@ -18,12 +18,48 @@ public sealed class LayoutWriteSyncTests : IDisposable
         Directory.CreateDirectory(_tempRoot);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CapsuleReset_UsesAuthoritativeLayoutAndReportsRejectedWriteEvenWhenReadSucceeds(bool reject)
+    {
+        var main = new SettingsService(Path.Combine(_tempRoot, "main"));
+        var mirror = new SettingsService(Path.Combine(_tempRoot, "host"));
+        await main.LoadAsync();
+        await mirror.LoadAsync();
+        var widget = new Models.WidgetConfig { Id = "capsule", Name = "Capsule", WidgetKind = Models.WidgetKind.Todo };
+        WidgetCompactExpansionDirectionPolicy.SetOverride(widget, "Up");
+        main.Settings.Widgets.Add(widget);
+        Assert.True(mirror.ApplyExternalLayout(main.SerializeCurrentLayout()));
+        var actions = new InProcessSettingsWidgetActions(null, main, null, null, new LocalizationService(main));
+        var router = new SettingsIpcMethodRouter(main, null, null, restore: null, widget: actions);
+        var pipe = "deskcue-capsule-test-" + Guid.NewGuid().ToString("N");
+        await using var server = SettingsIpcServer.Start(pipe, async (method, payload, token) =>
+        {
+            if (reject && method == SettingsIpcMethods.WidgetResetCapsuleOverrides)
+                return (false, null, "rejected");
+            return await router.DispatchAsync(method, payload, token);
+        });
+        await using var client = await SettingsIpcClient.ConnectAsync(pipe, TimeSpan.FromMilliseconds(200), attempts: 25);
+        int failures = 0;
+        int updates = 0;
+        mirror.SettingsChanged += () => updates++;
+        var remote = new RemoteSettingsWidgetActions(client, mirror, () => failures++);
+        await remote.ResetCapsuleOverrides(new(CapsuleOverrideResetScope.WidgetAndGroup, widget.Id));
+        Assert.Equal(reject ? 1 : 0, failures);
+        Assert.Equal(1, updates);
+        Assert.Equal(reject, CapsuleOverrideState.Enumerate(mirror.Settings).Any());
+        Assert.Equal(reject, CapsuleOverrideState.Enumerate(main.Settings).Any());
+        Assert.False(mirror.HasPendingSave);
+        Assert.True(await main.FlushPendingSaveAsync());
+    }
+
     [Fact]
-    public void ApplyExternalLayout_MergesSliceAndBroadcasts()
+    public async Task ApplyExternalLayout_MergesSliceAndBroadcasts()
     {
         var service = new SettingsService(_tempRoot);
         var authoritative = new SettingsService(_tempRoot);
-        authoritative.LoadAsync().GetAwaiter().GetResult();
+        await authoritative.LoadAsync();
         authoritative.Settings.Widgets.Add(new Models.WidgetConfig
         {
             Id = "w-main",
@@ -33,7 +69,7 @@ public sealed class LayoutWriteSyncTests : IDisposable
         string slice = authoritative.SerializeCurrentLayout();
 
         int changed = 0;
-        service.LoadAsync().GetAwaiter().GetResult();
+        await service.LoadAsync();
         service.SettingsChanged += () => changed++;
         Assert.DoesNotContain(service.Settings.Widgets, w => w.Id == "w-main");
 
@@ -125,10 +161,30 @@ public sealed class LayoutWriteSyncTests : IDisposable
     }
 
     [Fact]
-    public void AdoptExternalSnapshot_MirrorsTheMainGraphWithoutADiskLoad()
+    public async Task BorderOverrideReset_RejectsEmptyRequestsAndReturnsTheAuthoritativeLayout()
     {
         var main = new SettingsService(_tempRoot);
-        main.LoadAsync().GetAwaiter().GetResult();
+        await main.LoadAsync();
+        var widget = new FakeWidgetFacade();
+        var router = new SettingsIpcMethodRouter(main, null, null, restore: null, widget: widget);
+        var (emptyOk, _, _) = await router.DispatchAsync(
+            SettingsIpcMethods.AppearanceResetWidgetBorderOverrides, "{}", CancellationToken.None);
+        Assert.False(emptyOk);
+        Assert.Null(widget.BorderResets);
+        var (ok, layout, _) = await router.DispatchAsync(
+            SettingsIpcMethods.AppearanceResetWidgetBorderOverrides,
+            SettingsIpcPayload.Encode(new Dictionary<string, string> { ["a"] = "None" },
+                SettingsIpcJsonContext.Default.DictionaryStringString), CancellationToken.None);
+        Assert.True(ok);
+        Assert.False(string.IsNullOrEmpty(layout));
+        Assert.Equal("None", widget.BorderResets!["a"]);
+    }
+
+    [Fact]
+    public async Task AdoptExternalSnapshot_MirrorsTheMainGraphWithoutADiskLoad()
+    {
+        var main = new SettingsService(_tempRoot);
+        await main.LoadAsync();
         main.Settings.LastRunVersion = "adopt-roundtrip";
         main.Settings.Widgets.Add(new Models.WidgetConfig
         {
@@ -177,6 +233,13 @@ public sealed class LayoutWriteSyncTests : IDisposable
         public Task ResetCapsuleOverrides(CapsuleOverrideReset reset)
         {
             Resets.Add(reset);
+            return Task.CompletedTask;
+        }
+
+        public Dictionary<string, string>? BorderResets { get; private set; }
+        public Task ResetWidgetBorderOverrides(Dictionary<string, string> expectedModes)
+        {
+            BorderResets = expectedModes;
             return Task.CompletedTask;
         }
 

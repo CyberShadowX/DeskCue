@@ -81,6 +81,14 @@
                 <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
                 <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
             </Style>
+            <Style x:Key="QuickSettingActionBadge" TargetType="Border">
+                <Setter Property="VerticalAlignment" Value="Center"/>
+                <Setter Property="Padding" Value="10,5"/>
+                <Setter Property="CornerRadius" Value="5"/>
+                <Setter Property="Background" Value="{ThemeResource ControlFillColorDefaultBrush}"/>
+                <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
+                <Setter Property="BorderThickness" Value="1"/>
+            </Style>
             <Style x:Key="SceneMenuRow" TargetType="Grid">
                 <Setter Property="MinHeight" Value="34"/>
                 <Setter Property="Margin" Value="7,0"/>
@@ -252,7 +260,7 @@
                             <Grid RowDefinitions="Auto,Auto,*">
                                 <StackPanel Margin="12,9,12,8" Orientation="Horizontal" Spacing="7">
                                     <Image Width="14" Height="14" VerticalAlignment="Center" Source="ms-appx:///Assets/WidgetTitleIcons/managed-storage.svg"/>
-                                    <TextBlock FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorPrimaryBrush}" svc:Localized.Key="Widget.DefaultDesktopName"/>
+                                    <TextBlock x:Name="SceneDropBoxTitle" FontSize="11.5" FontWeight="SemiBold" MaxWidth="172" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
                                 </StackPanel>
                                 <Rectangle Grid.Row="1" Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}"/>
                                 <Grid Grid.Row="2">
@@ -448,7 +456,7 @@
                             <StackPanel Spacing="8">
                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                     <Image Width="12" Height="12" VerticalAlignment="Center" Source="ms-appx:///Assets/WidgetTitleIcons/managed-storage.svg"/>
-                                    <TextBlock FontSize="10.5" FontWeight="SemiBold" MaxWidth="100" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorPrimaryBrush}" svc:Localized.Key="Widget.DefaultDesktopName"/>
+                                    <TextBlock x:Name="SceneMiniWidgetTitle" FontSize="10.5" FontWeight="SemiBold" MaxWidth="100" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Spacing="12" HorizontalAlignment="Center">
                                     <Image Width="24" Height="24" Source="ms-appx:///Assets/OnboardingScene/file-txt.png"/>
@@ -800,7 +808,7 @@
                     <!-- Step 2: moving changes the path (the safety step) -->
                     <StackPanel x:Name="Step2Panel" Spacing="14" Visibility="Collapsed">
                         <TextBlock Style="{StaticResource StepTitleText}" svc:Localized.Key="Onboarding.Step2.Title"/>
-                        <TextBlock Style="{StaticResource StepBodyText}" svc:Localized.Key="Onboarding.Step2.Body"/>
+                        <TextBlock x:Name="Step2BodyText" Style="{StaticResource StepBodyText}"/>
                         <InfoBar
                             x:Name="Step2WarningBar"
                             IsOpen="True"
@@ -828,8 +836,8 @@
                                             x:Name="Step2OpenFolderButton"
                                             MinHeight="32"
                                             Click="Step2OpenFolder_Click"
-                                            svc:Localized.AutomationNameKey="Common.Open"
-                                            svc:Localized.Key="Common.Open"/>
+                                            svc:Localized.AutomationNameKey="Tray.OpenManagedStorage"
+                                            svc:Localized.Key="Tray.OpenManagedStorage"/>
                                         <Button
                                             x:Name="Step2PathChangeButton"
                                             MinHeight="32"
@@ -857,12 +865,10 @@
                         <TextBlock Style="{StaticResource StepTitleText}" svc:Localized.Key="Onboarding.Step3.Title"/>
                         <TextBlock x:Name="Step3BodyText" Style="{StaticResource StepBodyText}"/>
                         <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,2,0,0">
-                            <Button svc:Localized.AutomationNameKey="Onboarding.Step3.Try"
-                                x:Name="Step3TryButton"
+                            <Button x:Name="Step3TryButton"
                                 MinHeight="38"
                                 Click="Step3Try_Click"
-                                Style="{ThemeResource AccentButtonStyle}"
-                                svc:Localized.Key="Onboarding.Step3.Try"/>
+                                Style="{ThemeResource AccentButtonStyle}"/>
                             <Border x:Name="Step3StatusBadge" Style="{StaticResource StatusBadge}" VerticalAlignment="Center">
                                 <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
                                     <FontIcon
@@ -973,39 +979,56 @@
                         <TextBlock Style="{StaticResource HintRow}" svc:Localized.Key="Onboarding.Step4.Hint"/>
                         <StackPanel Spacing="4" Margin="0,4,0,0">
                             <TextBlock Margin="1,0,0,4" Style="{StaticResource CardTitleText}" svc:Localized.Key="Onboarding.Step4.QuickSettings"/>
-                            <Button x:Name="Step4CapsuleRow" Style="{StaticResource QuickSettingRowButton}" Tag="CapsuleMode" Click="Step4QuickSetting_Click" svc:Localized.AutomationNameKey="Onboarding.Quick.Collapse.Title">
-                                <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="12">
+                            <Button x:Name="Step4CapsuleRow" Style="{StaticResource QuickSettingRowButton}" svc:Localized.AutomationNameKey="Onboarding.Quick.Collapse.Title">
+                                <Button.Flyout>
+                                    <MenuFlyout Opening="Step4CollapseMenu_Opening"/>
+                                </Button.Flyout>
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                     <FontIcon FontSize="16" VerticalAlignment="Center" Glyph="&#xE73F;"/>
                                     <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
                                         <TextBlock FontSize="13" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="Onboarding.Quick.Collapse.Title"/>
                                         <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="Onboarding.Quick.Collapse.Body"/>
                                     </StackPanel>
-                                    <TextBlock x:Name="Step4CapsuleValue" Grid.Column="2" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                    <FontIcon Grid.Column="3" FontSize="12" VerticalAlignment="Center" Glyph="&#xE76C;" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <Border Grid.Column="2" Style="{StaticResource QuickSettingActionBadge}">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock x:Name="Step4CapsuleValue" FontSize="13" VerticalAlignment="Center"/>
+                                            <FontIcon FontSize="10" Glyph="&#xE70D;"/>
+                                        </StackPanel>
+                                    </Border>
                                 </Grid>
                             </Button>
-                            <Button x:Name="Step4AppearanceRow" Style="{StaticResource QuickSettingRowButton}" Tag="Appearance" Click="Step4QuickSetting_Click" svc:Localized.AutomationNameKey="Onboarding.Quick.Material.Title">
-                                <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="12">
+                            <Button x:Name="Step4AppearanceRow" Style="{StaticResource QuickSettingRowButton}" svc:Localized.AutomationNameKey="Onboarding.Quick.Material.Title">
+                                <Button.Flyout>
+                                    <MenuFlyout Opening="Step4AppearanceMenu_Opening"/>
+                                </Button.Flyout>
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                     <FontIcon FontSize="16" VerticalAlignment="Center" Glyph="&#xE790;"/>
                                     <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
                                         <TextBlock FontSize="13" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="Onboarding.Quick.Material.Title"/>
                                         <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="Onboarding.Quick.Material.Body"/>
                                     </StackPanel>
-                                    <TextBlock x:Name="Step4AppearanceValue" Grid.Column="2" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                    <FontIcon Grid.Column="3" FontSize="12" VerticalAlignment="Center" Glyph="&#xE76C;" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <Border Grid.Column="2" Style="{StaticResource QuickSettingActionBadge}">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock x:Name="Step4AppearanceValue" FontSize="13" VerticalAlignment="Center"/>
+                                            <FontIcon FontSize="10" Glyph="&#xE70D;"/>
+                                        </StackPanel>
+                                    </Border>
                                 </Grid>
                             </Button>
-                            <Button x:Name="Step4AutoStartRow" Style="{StaticResource QuickSettingRowButton}" Tag="General" Click="Step4QuickSetting_Click" svc:Localized.AutomationNameKey="Settings.AutoStart.Title">
-                                <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="12">
-                                    <FontIcon FontSize="16" VerticalAlignment="Center" Glyph="&#xE7E8;"/>
+                            <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    BorderThickness="1" CornerRadius="8" Padding="14,9,12,9" MinHeight="58">
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                                    <FontIcon FontSize="16" Glyph="&#xE7E8;"/>
                                     <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                                        <TextBlock FontSize="13" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="Settings.AutoStart.Title"/>
-                                        <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="Settings.AutoStart.Description"/>
+                                        <TextBlock FontSize="13" svc:Localized.Key="Settings.AutoStart.Title"/>
+                                        <TextBlock x:Name="Step4AutoStartHint" FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                        <HyperlinkButton x:Name="Step4StartupAppsLink" NavigateUri="ms-settings:startupapps"
+                                            Padding="0" Visibility="Collapsed" svc:Localized.Key="Settings.AutoStart.OpenSystemSettings"/>
                                     </StackPanel>
-                                    <TextBlock x:Name="Step4AutoStartValue" Grid.Column="2" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                    <FontIcon Grid.Column="3" FontSize="12" VerticalAlignment="Center" Glyph="&#xE76C;" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <ToggleSwitch x:Name="Step4AutoStartSwitch" Grid.Column="2" MinWidth="0" OnContent="" OffContent=""
+                                        svc:Localized.AutomationNameKey="Settings.AutoStart.Title" Toggled="Step4AutoStart_Toggled"/>
                                 </Grid>
-                            </Button>
+                            </Border>
                             <Button x:Name="Step4OrganizeRow" Style="{StaticResource QuickSettingRowButton}" Click="Step4Organize_Click" svc:Localized.AutomationNameKey="DesktopOrganization.Settings.Title">
                                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                     <FontIcon FontSize="16" VerticalAlignment="Center" Glyph="&#xE74C;"/>
@@ -1013,7 +1036,9 @@
                                         <TextBlock FontSize="13" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="DesktopOrganization.Settings.Title"/>
                                         <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" svc:Localized.Key="DesktopOrganization.Settings.EntryDescription"/>
                                     </StackPanel>
-                                    <FontIcon Grid.Column="2" FontSize="12" VerticalAlignment="Center" Glyph="&#xE76C;" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <Border Grid.Column="2" Style="{StaticResource QuickSettingActionBadge}">
+                                        <TextBlock FontSize="13" svc:Localized.Key="Common.Open"/>
+                                    </Border>
                                 </Grid>
                             </Button>
                         </StackPanel>

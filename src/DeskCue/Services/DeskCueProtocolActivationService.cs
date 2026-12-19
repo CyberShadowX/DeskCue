@@ -216,11 +216,13 @@ public static class DeskCueProtocolActivationService
         {
             case "startup":
             case "wakeup":
+            case "shell-queue":
             {
                 intent = new DeskCueProtocolIntent(DeskCueProtocolAction.BackgroundStartup);
                 return true;
             }
 
+            case "open-studio":
             case "studio":
             case "workshop":
             {
@@ -307,13 +309,52 @@ public static class DeskCueProtocolActivationService
             return;
         }
 
+        string trimmed = protocolUri.Trim();
+        if (IsBackgroundOnlyProtocolUri(trimmed) && HasNonBackgroundPendingProtocolUri())
+        {
+            return;
+        }
+
         try
         {
-            CustomWidgetStorageFileOps.ReplaceTextFileAtomically(PendingProtocolUriPath, protocolUri.Trim());
+            CustomWidgetStorageFileOps.ReplaceTextFileAtomically(PendingProtocolUriPath, trimmed);
         }
         catch
         {
             // Ignore best-effort IPC handoff write failure
+        }
+    }
+
+    public static void StorePendingProtocolUriIfEmpty(string protocolUri)
+    {
+        if (string.IsNullOrWhiteSpace(protocolUri) || HasNonBackgroundPendingProtocolUri())
+        {
+            return;
+        }
+
+        StorePendingProtocolUri(protocolUri);
+    }
+
+    private static bool IsBackgroundOnlyProtocolUri(string rawUri) =>
+        TryParseProtocolUri(rawUri, out DeskCueProtocolIntent? intent, out _) &&
+        intent?.Action == DeskCueProtocolAction.BackgroundStartup;
+
+    private static bool HasNonBackgroundPendingProtocolUri()
+    {
+        try
+        {
+            string path = PendingProtocolUriPath;
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            string existing = File.ReadAllText(path).Trim();
+            return !string.IsNullOrWhiteSpace(existing) && !IsBackgroundOnlyProtocolUri(existing);
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -326,8 +367,18 @@ public static class DeskCueProtocolActivationService
                 return null;
             }
 
+            DateTimeOffset markerTimestampUtc = new(File.GetLastWriteTimeUtc(PendingProtocolUriPath), TimeSpan.Zero);
             string raw = File.ReadAllText(PendingProtocolUriPath, Encoding.UTF8).Trim();
             CustomWidgetStorageFileOps.DeleteFileIfExists(PendingProtocolUriPath);
+            if (StartupLaunchPolicy.IsForwardedMarkerStaleForCurrentBoot(
+                    markerTimestampUtc,
+                    DateTimeOffset.UtcNow,
+                    Environment.TickCount64,
+                    TimeSpan.FromMinutes(5)))
+            {
+                return null;
+            }
+
             return string.IsNullOrWhiteSpace(raw) ? null : raw;
         }
         catch
@@ -398,7 +449,11 @@ public static class DeskCueProtocolActivationService
                     Localized.Format("CustomWidget.Protocol.TemplateNotFoundFormat", tplId));
             }
 
-            CustomWidgetTemplateBundle tplBundle = CustomWidgetTemplates.ResolveEffectiveTemplateBundle(tplId);
+            var (tplBundle, usedBuiltIn) = await CustomWidgetRemoteCatalogService.Shared
+                .ResolveInstallationAsync(tplId, Localized.ActiveCultureName, ct).ConfigureAwait(false);
+            if (tplBundle is null)
+                return new DeskCueProtocolResolvedBundle(null,null,null,null,CustomWidgetOriginKinds.Official,
+                    Localized.Format("CustomWidget.Protocol.TemplateNotFoundFormat",tplId));
             string json = tplBundle.ManifestJson;
             if (!string.IsNullOrWhiteSpace(tplBundle.LogicJs))
             {
@@ -414,6 +469,7 @@ public static class DeskCueProtocolActivationService
                 ? parsed.Manifest.WithLocales(tplBundle.Locales)
                 : parsed.Manifest;
             string displayLabel = localizedManifest?.ResolveLocalizedName(Localized.ActiveCultureName) ?? tplId;
+            if (usedBuiltIn) displayLabel += $" · {Localized.T("CustomWidget.Workshop.Card.SourceBuiltIn")} v{localizedManifest?.Version}";
             return new DeskCueProtocolResolvedBundle(
                 json,
                 tplBundle.LogicJs,
@@ -543,6 +599,7 @@ public static class DeskCueProtocolActivationService
         string norm = templateId.StartsWith("deskcue.", StringComparison.OrdinalIgnoreCase)
             ? templateId["deskcue.".Length..]
             : templateId;
+        if (CustomWidgetRemoteCatalogService.Shared.IsDeprecated(norm)) return false;
         if (CustomWidgetTemplates.IsKnownBuiltInTemplate(norm))
         {
             return true;

@@ -44,7 +44,10 @@ public partial class App
             new InProcessSettingsDataActions(
                 QuickCaptureService ?? throw new InvalidOperationException("Quick Capture service is not initialized."),
                 LocalizationService,
-                clipboardServiceProvider: () => _clipboardHistoryService),
+                clipboardServiceProvider: () => _clipboardHistoryService,
+                settingsService: SettingsService,
+                backupService: DataBackupService,
+                quiesceBeforeDataRootCommitAsync: QuiesceForAppDataRootCommitAsync),
             new InProcessSettingsRestoreActions(
                 DataBackupService ?? throw new InvalidOperationException("Backup service is not initialized."),
                 AttachmentHealthService ?? throw new InvalidOperationException("Attachment health service is not initialized.")),
@@ -149,13 +152,15 @@ public partial class App
 
                     return await TryCaptureRemoteStudioPreviewAsync(capsuleMode, timeout);
                 },
-                request => ShowAgentCommitApprovalAsync(request));
+                request => ShowAgentCommitApprovalAsync(request),
+                openNote: (id, top) => OpenQuickCapturePopoutWindow(id, startAlwaysOnTop: top));
             _agentBridgeServer.Start();
             _ = SyncAgentWorkspaceDocsOnStartupAsync();
         }
 
         Log("[SettingsIpc] Server started");
         StartStudioIpcServer();
+        StartShellContextMenuRuntime();
     }
 
     private Views.AgentCommitApprovalWindow? _activeAgentApprovalWindow;
@@ -215,7 +220,9 @@ public partial class App
                     try
                     {
                         EnsureXamlLoopLifelineIfNoOtherWindows();
-                        var window = new Views.AgentCommitApprovalWindow(LocalizationService, request, ThemeService);
+                        if (request.PersonalActions is { Count: > 0 } actions && WidgetManager is { } manager)
+                        request = request with { PersonalActions = actions.Select(manager.DescribePersonalTarget).ToArray() };
+                    var window = new Views.AgentCommitApprovalWindow(LocalizationService, request, ThemeService);
                         _activeAgentApprovalWindow = window;
                         window.Closed += (_, _) => Interlocked.CompareExchange(ref _activeAgentApprovalWindow, null, window);
                         window.Activate();
@@ -265,6 +272,7 @@ public partial class App
     private void ShutdownSettingsIpcServer()
     {
         CloseActiveAgentApprovalWindow();
+        ShutdownShellContextMenuRuntime();
         ShutdownStudioIpcServer();
         if (_agentBridgeServer is { } agentBridge)
         {
@@ -490,6 +498,39 @@ public partial class App
         catch (Exception ex)
         {
             Log($"[SettingsIpc] Event push failed for {method}: {ex.Message}");
+        }
+    }
+
+    private async Task QuiesceForAppDataRootCommitAsync()
+    {
+        try
+        {
+            ShutdownStudioHost();
+        }
+        catch (Exception ex)
+        {
+            Log($"[AppDataMigration] Studio host shutdown warning: {ex.Message}");
+        }
+
+        try
+        {
+            await SettingsService.FlushPendingSaveAsync(notifySubscribers: false);
+        }
+        catch (Exception ex)
+        {
+            Log($"[AppDataMigration] Settings flush warning: {ex.Message}");
+        }
+
+        try
+        {
+            if (_clipboardHistoryService is { } clip)
+            {
+                await clip.FlushAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[AppDataMigration] Clipboard flush warning: {ex.Message}");
         }
     }
 }

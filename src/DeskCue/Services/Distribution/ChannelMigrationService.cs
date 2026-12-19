@@ -15,6 +15,7 @@ internal enum ChannelMigrationOutcomeKind
     ImportedFromStoreToDirect = 4,
     DeclinedByUser = 5,
     SkippedNewerSchema = 6,
+    MigratedFromLegacyStoreAppData = 7,
 }
 
 internal sealed record ChannelMigrationOutcome(
@@ -29,7 +30,7 @@ internal sealed record ChannelMigrationOutcome(
 /// <summary>
 /// Orchestrates primary-instance-only, bidirectional, non-destructive data
 /// migration between the Direct installer edition (<c>%LOCALAPPDATA%\DeskCue</c>)
-/// and the Microsoft Store edition (<c>%USERPROFILE%\DeskCue\.appdata</c>).
+/// and the Microsoft Store edition (<c>%USERPROFILE%\.deskcue</c>).
 /// Runs strictly AFTER primary single-instance lock acquisition so a secondary
 /// launch never freezes a stale snapshot or writes migration sentinels while
 /// the other edition is still running.
@@ -57,15 +58,27 @@ internal static class ChannelMigrationService
             return ChannelMigrationOutcome.None;
         }
 
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string storeDurableRoot = currentChannel == AppDistributionChannel.MicrosoftStore
             ? dataPaths.RootPath
-            : ChannelCoexistenceService.GetStoreDurableDataRoot(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            : ChannelCoexistenceService.GetSiblingDataRoot(
+                isCurrentMicrosoftStore: false,
+                localAppData,
+                userProfile);
+        string directEffectiveRoot = currentChannel == AppDistributionChannel.MicrosoftStore
+            ? ChannelCoexistenceService.GetSiblingDataRoot(
+                isCurrentMicrosoftStore: true,
+                dataPaths.LegacyLocalAppDataRoot.EndsWith("DeskCue", StringComparison.OrdinalIgnoreCase)
+                    ? (Path.GetDirectoryName(dataPaths.LegacyLocalAppDataRoot) ?? localAppData)
+                    : localAppData,
+                userProfile)
+            : dataPaths.RootPath;
         string primarySettingsPath = currentChannel == AppDistributionChannel.MicrosoftStore
             ? Path.Combine(dataPaths.RootPath, "data", "settings.json")
             : Path.Combine(storeDurableRoot, "data", "settings.json");
         string fallbackSettingsPath = currentChannel == AppDistributionChannel.MicrosoftStore
-            ? Path.Combine(dataPaths.LegacyLocalAppDataRoot, "data", "settings.json")
+            ? Path.Combine(directEffectiveRoot, "data", "settings.json")
             : Path.Combine(dataPaths.RootPath, "data", "settings.json");
 
         string? lazyEffectiveCulture = string.IsNullOrWhiteSpace(cultureName) ? null : cultureName;
@@ -87,7 +100,7 @@ internal static class ChannelMigrationService
 
         return currentChannel == AppDistributionChannel.MicrosoftStore
             ? RunStoreStartupMigration(
-                dataPaths.LegacyLocalAppDataRoot,
+                directEffectiveRoot,
                 dataPaths.RootPath,
                 dataPaths.LegacyRecoveryRoot,
                 dataPaths.RecoveryDirectory,
@@ -98,7 +111,10 @@ internal static class ChannelMigrationService
                 resolveFinalPath,
                 log,
                 notice,
-                maxSupportedSchemaVersion)
+                maxSupportedSchemaVersion,
+                dataPaths.LegacyStoreAppDataRoot,
+                dataPaths.LegacyStoreRecoveryRoot,
+                ResolveStoreLocalCache())
             : RunDirectStartupImportFromStore(
                 dataPaths.RootPath,
                 storeDurableRoot,
@@ -109,6 +125,27 @@ internal static class ChannelMigrationService
                 log,
                 notice,
                 maxSupportedSchemaVersion);
+    }
+
+    private static string? ResolveStoreLocalCache()
+    {
+#if DESKCUE_STORE
+        if (AppDistributionService.Current.IsStorePackageIdentity)
+        {
+            // The virtual %LocalAppData% view can merge the Direct and Store
+            // profiles. Look at the package's own cache first.
+            try
+            {
+                return Path.Combine(Windows.Storage.ApplicationData.Current.LocalCacheFolder.Path, "Local");
+            }
+            catch (System.Runtime.InteropServices.COMException)
+            {
+                // Fall back to the Win32 path resolver on systems without this WinRT broker.
+                return null;
+            }
+        }
+#endif
+        return null;
     }
 
     internal static ChannelMigrationOutcome RunStoreStartupMigration(
@@ -123,8 +160,37 @@ internal static class ChannelMigrationService
         Func<string, string?> resolveFinalPath,
         Action<string>? log = null,
         Action<string, string>? infoNotice = null,
-        int maxSupportedSchemaVersion = SettingsMigrationPipeline.CurrentSchemaVersion)
+        int maxSupportedSchemaVersion = SettingsMigrationPipeline.CurrentSchemaVersion,
+        string? legacyStoreAppDataRoot = null,
+        string? legacyStoreRecoveryRoot = null,
+        string? packageLocalCache = null)
     {
+        StoreProfileUpgrade.RecoverInterruptedSwap(storeDurableRoot);
+        bool migratedFromLegacyStoreSubfolder = false;
+        if (!string.IsNullOrWhiteSpace(legacyStoreAppDataRoot))
+        {
+            migratedFromLegacyStoreSubfolder = StoreUserAssetMigrationFileOps.TryMigrateLegacyStoreSubfolderRoot(
+                legacyStoreAppDataRoot,
+                legacyStoreRecoveryRoot,
+                storeDurableRoot,
+                storeRecoveryRoot);
+            if (migratedFromLegacyStoreSubfolder)
+            {
+                log?.Invoke("[ChannelMigration] Migrated legacy Store DeskCue\\.appdata profile into standalone .deskcue root.");
+            }
+        }
+
+        if (packageLocalCache is not null)
+        {
+            string cacheRoot = Path.Combine(packageLocalCache, "DeskCue");
+            bool adoptedCache = StoreProfileUpgrade.Import(cacheRoot,
+                Path.Combine(packageLocalCache, "DeskCue-Recovery"), storeDurableRoot, storeRecoveryRoot,
+                split: false, logicalData: Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskCue", "data"));
+            if (adoptedCache)
+                return new ChannelMigrationOutcome(ChannelMigrationOutcomeKind.MigratedFromLegacyStoreLocalCache);
+        }
+
         string legacyDataDir = Path.Combine(directOrLegacyRoot, "data");
         string storeDataDir = Path.Combine(storeDurableRoot, "data");
         string legacySettingsPath = Path.Combine(legacyDataDir, "settings.json");
@@ -138,6 +204,11 @@ internal static class ChannelMigrationService
         // to LocalCache even when settings.json falls through to Direct's real
         // %LOCALAPPDATA%\DeskCue\data\settings.json.
         bool sourceIsLegacyLocalCache = legacySettingsExists && IsLegacyStoreLocalCachePath(legacySettingsPath, resolveFinalPath);
+
+        // A Store upgrade takes precedence over importing a co-installed
+        // Direct profile. Never silently replace settings during that boot.
+        if (migratedFromLegacyStoreSubfolder)
+            return new ChannelMigrationOutcome(ChannelMigrationOutcomeKind.MigratedFromLegacyStoreAppData);
 
         if (!storeSettingsExists || File.Exists(inProgressMarker))
         {
@@ -182,12 +253,12 @@ internal static class ChannelMigrationService
 
             if (sourceIsLegacyLocalCache)
             {
-                log?.Invoke("[ChannelMigration] Migrated legacy Store LocalCache profile into durable .appdata root.");
+                log?.Invoke("[ChannelMigration] Migrated legacy Store LocalCache profile into durable .deskcue root.");
                 return new ChannelMigrationOutcome(ChannelMigrationOutcomeKind.MigratedFromLegacyStoreLocalCache);
             }
 
             bool directStillInstalled = otherChannelInstalledProbe();
-            log?.Invoke($"[ChannelMigration] Migrated Direct profile into Store .appdata root (directInstalled={directStillInstalled}).");
+            log?.Invoke($"[ChannelMigration] Migrated Direct profile into Store .deskcue root (directInstalled={directStillInstalled}).");
             return new ChannelMigrationOutcome(
                 ChannelMigrationOutcomeKind.MigratedFromDirectToStoreInitial,
                 OtherChannelInstalled: directStillInstalled);
@@ -198,13 +269,11 @@ internal static class ChannelMigrationService
         // last import/dismiss watermark.
         if (!legacySettingsExists || sourceIsLegacyLocalCache)
         {
-            if (sourceIsLegacyLocalCache)
-            {
-                StoreUserAssetMigrationFileOps.TryRetireMigratedLegacyLocalCacheDataDirectory(
-                    legacyDataDir,
-                    storeSettingsPath);
-            }
-
+            // Preserve old LocalCache snapshots even if another Store profile
+            // is already active. Never retire an unverified or mixed VFS tree.
+            if (sourceIsLegacyLocalCache && packageLocalCache is null)
+                StoreProfileUpgrade.Import(directOrLegacyRoot, legacyRecoveryRoot,
+                    storeDurableRoot, storeRecoveryRoot, split: false);
             return ChannelMigrationOutcome.None;
         }
 
@@ -258,45 +327,12 @@ internal static class ChannelMigrationService
                 OtherChannelInstalled: otherChannelInstalledProbe());
         }
 
-        string backupDir = Path.Combine(
-            storeRecoveryRoot,
-            $"pre-channel-migration-{DateTime.Now:yyyyMMdd-HHmmss}");
-        try
-        {
-            StoreUserAssetMigrationFileOps.EnsureHiddenDirectory(storeRecoveryRoot);
-            bool backupOk = StoreUserAssetMigrationFileOps.CopyDirectoryNonDestructive(
-                storeDataDir,
-                backupDir,
-                overwriteExisting: true);
-            if (!backupOk)
-            {
-                log?.Invoke("[ChannelMigration] Pre-migration Store backup was incomplete; aborting overwrite.");
-                return ChannelMigrationOutcome.None;
-            }
-        }
-        catch (Exception ex)
-        {
-            log?.Invoke($"[ChannelMigration] Pre-migration Store backup failed; aborting overwrite: {ex.Message}");
-            return ChannelMigrationOutcome.None;
-        }
-
-        bool copiedCleanly = StoreUserAssetMigrationFileOps.CopyDirectoryNonDestructive(
-            legacyDataDir,
-            storeDataDir,
-            overwriteExisting: true);
-        if (copiedCleanly)
-        {
-            RemoveStaleSplitStoreFilesWhenSourcePredatesSplit(legacyDataDir, storeDataDir);
-        }
-
-        StoreUserAssetMigrationFileOps.RebaseMigratedJsonStorePaths(legacyDataDir, storeDataDir);
-        if (copiedCleanly)
-        {
-            WriteDirectWatermarkUtc(storeDurableRoot, latestDirectUtc.Value);
-        }
-
-        log?.Invoke(
-            $"[ChannelMigration] Re-imported newer Direct profile into Store (clean={copiedCleanly}, backup='{backupDir}').");
+        string backupDir = Path.Combine(storeRecoveryRoot, $"pre-channel-migration-{Guid.NewGuid():N}");
+        StoreProfileUpgrade.CopyTree(storeDataDir, backupDir, keepBoth: false);
+        StoreProfileUpgrade.Import(directOrLegacyRoot, legacyRecoveryRoot, storeDurableRoot,
+            storeRecoveryRoot, split: false, replace: true);
+        WriteDirectWatermarkUtc(storeDurableRoot, latestDirectUtc.Value);
+        log?.Invoke($"[ChannelMigration] Imported newer Direct profile. Prior profile: {backupDir}");
         return new ChannelMigrationOutcome(
             ChannelMigrationOutcomeKind.MigratedFromDirectToStoreNewer,
             OtherChannelInstalled: otherChannelInstalledProbe(),
@@ -559,7 +595,7 @@ internal static class ChannelMigrationService
         string markerPath = Path.Combine(storeDurableRoot, DirectSyncWatermarkFileName);
         try
         {
-            StoreUserAssetMigrationFileOps.EnsureHiddenDirectory(storeDurableRoot);
+            Directory.CreateDirectory(storeDurableRoot);
             File.WriteAllText(markerPath, utcStamp.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture), Encoding.UTF8);
         }
         catch

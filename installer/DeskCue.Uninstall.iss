@@ -2,16 +2,21 @@
 const
   DeskCueProcessName = 'DeskCue.exe';
   DeskCueDataSettingsPath = '{localappdata}\DeskCue\data\settings.json';
+  DeskCueDataRootBootstrapPath = '{localappdata}\DeskCue\data-root.json';
   DeskCueDefaultManagedStorageRootPath = '{%USERPROFILE}\DeskCue';
   DeskCueAppDataRootPath = '{localappdata}\DeskCue';
   DeskCueRecoveryRootPath = '{localappdata}\DeskCue-Recovery';
   // Identity Name of the Microsoft Store (MSIX) package declared in
   // src\DeskCue\Package.appxmanifest. The Store edition keeps its data inside
-  // %USERPROFILE%\DeskCue\.appdata (and legacy MSIX LocalCache), separate from
+  // %USERPROFILE%\.deskcue (and legacy %USERPROFILE%\DeskCue\.appdata / MSIX LocalCache), separate from
   // the two data roots above, so this uninstaller never deletes Store data;
   // while the Store edition is present (or its state cannot be verified) those
   // roots are still kept as a conservative safety measure.
   DeskCueStorePackageIdentityName = 'CyberShadowX.DeskCue';
+  DeskCueDirectShellSparsePackageIdentityName = 'CyberShadowX.DeskCue.Shell';
+  DeskCueUnregisterSparseMsixArgument = '--unregister-shell-sparse-msix';
+  DeskCueShellMenuStateFileName = 'shell-menu-state.json';
+  DeskCuePendingShellImportsDirName = 'pending-shell-imports';
   DeskCueStorePackagesAncestorKey = 'Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion';
   DeskCueStorePackagesRegistryKey = 'Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages';
   DeskCueTemporaryRootPath = '{%TEMP}\DeskCue';
@@ -281,6 +286,52 @@ begin
   end;
 end;
 
+function TryGetCustomAppDataRootPath(var CustomRootPath: string): Boolean;
+var
+  BootstrapPath: string;
+  Json: string;
+  ConfiguredPath: string;
+  TrimmedRoot: string;
+begin
+  Result := False;
+  CustomRootPath := '';
+  BootstrapPath := ExpandConstant(DeskCueDataRootBootstrapPath);
+  if not FileExists(BootstrapPath) then
+    Exit;
+
+  if not LoadUtf8StringFromFile(BootstrapPath, Json) then
+    Exit;
+
+  if not TryReadJsonStringValue(Json, 'customRootPath', ConfiguredPath) then
+    Exit;
+
+  TrimmedRoot := RemoveBackslashUnlessRoot(TrimString(ConfiguredPath));
+  if (Length(TrimmedRoot) <= 3) or
+     (Copy(TrimmedRoot, 2, 2) <> ':\') or
+     (Pos('\\', TrimmedRoot) = 1) or
+     SameInstallPath(TrimmedRoot, ExpandConstant(DeskCueAppDataRootPath)) or
+     SameInstallPath(TrimmedRoot, ExpandConstant('{userdesktop}')) or
+     SameInstallPath(TrimmedRoot, ExpandConstant('{%USERPROFILE}')) then
+    Exit;
+
+  CustomRootPath := TrimmedRoot;
+  Result := True;
+end;
+
+function GetEffectiveDataSettingsPath: string;
+var
+  CustomRootPath: string;
+  CandidateSettingsPath: string;
+begin
+  Result := ExpandConstant(DeskCueDataSettingsPath);
+  if TryGetCustomAppDataRootPath(CustomRootPath) then
+  begin
+    CandidateSettingsPath := AddBackslash(CustomRootPath) + 'data\settings.json';
+    if FileExists(CandidateSettingsPath) then
+      Result := CandidateSettingsPath;
+  end;
+end;
+
 function GetManagedStorageRootPath: string;
 var
   SettingsPath: string;
@@ -288,7 +339,7 @@ var
   ConfiguredPath: string;
 begin
   Result := ExpandConstant(DeskCueDefaultManagedStorageRootPath);
-  SettingsPath := ExpandConstant(DeskCueDataSettingsPath);
+  SettingsPath := GetEffectiveDataSettingsPath;
 
   if not FileExists(SettingsPath) then
     Exit;
@@ -311,7 +362,7 @@ var
   ConfiguredPath: string;
 begin
   ShortcutPath := '';
-  SettingsPath := ExpandConstant(DeskCueDataSettingsPath);
+  SettingsPath := GetEffectiveDataSettingsPath;
 
   if not FileExists(SettingsPath) then
     Exit;
@@ -763,6 +814,7 @@ function ChooseAppDataRemoval: Boolean;
 var
   Choice: Integer;
   DataPaths: string;
+  CustomRootPath: string;
   ButtonLabels: TArrayOfString;
 begin
   Result := False;
@@ -815,6 +867,8 @@ begin
   DataPaths :=
     ExpandConstant(DeskCueAppDataRootPath) + #13#10 +
     ExpandConstant(DeskCueRecoveryRootPath);
+  if TryGetCustomAppDataRootPath(CustomRootPath) and DirExists(CustomRootPath) then
+    DataPaths := DataPaths + #13#10 + CustomRootPath;
   ButtonLabels := [
     ExpandConstant('{cm:KeepAppDataButton}'),
     ExpandConstant('{cm:RemoveAppDataButton}')];
@@ -1134,9 +1188,60 @@ begin
   FailedPaths := FailedPaths + Path;
 end;
 
+procedure RemoveCustomAppDataRootIfOwned(CustomRootPath: string; var FailedPaths: string);
+var
+  DataDir: string;
+  BackupsDir: string;
+  CacheDir: string;
+  FindRec: TFindRec;
+  LogFilePath: string;
+begin
+  if (CustomRootPath = '') or (not DirExists(CustomRootPath)) then
+    Exit;
+
+  DataDir := AddBackslash(CustomRootPath) + 'data';
+  if not FileExists(AddBackslash(DataDir) + 'settings.json') then
+    Exit;
+
+  if DirExists(DataDir) and (not DelTree(DataDir, True, True, True)) then
+    AppendFailedCleanupPath(FailedPaths, DataDir);
+
+  BackupsDir := AddBackslash(CustomRootPath) + 'backups';
+  if DirExists(BackupsDir) then
+    DelTree(BackupsDir, True, True, True);
+
+  CacheDir := AddBackslash(CustomRootPath) + 'cache';
+  if DirExists(CacheDir) then
+    DelTree(CacheDir, True, True, True);
+
+  if DirExists(AddBackslash(CustomRootPath) + DeskCuePendingShellImportsDirName) then
+    DelTree(AddBackslash(CustomRootPath) + DeskCuePendingShellImportsDirName, True, True, True);
+  if FileExists(AddBackslash(CustomRootPath) + DeskCueShellMenuStateFileName) then
+    DeleteFile(AddBackslash(CustomRootPath) + DeskCueShellMenuStateFileName);
+
+  if FindFirst(AddBackslash(CustomRootPath) + 'DeskCue*.log', FindRec) then
+  begin
+    try
+      repeat
+        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        begin
+          LogFilePath := AddBackslash(CustomRootPath) + FindRec.Name;
+          DeleteFile(LogFilePath);
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+
+  RemoveDir(CustomRootPath);
+end;
+
 procedure RemoveDeskCueDataDirectories;
 var
   AppDataPath: string;
+  CustomAppDataPath: string;
+  HasCustomAppData: Boolean;
   RecoveryPath: string;
   TemporaryPath: string;
   FeedbackTemporaryPath: string;
@@ -1164,6 +1269,7 @@ begin
 
   if PurgeDeskCueAppData then
   begin
+    HasCustomAppData := TryGetCustomAppDataRootPath(CustomAppDataPath);
     AppDataPath := ExpandConstant(DeskCueAppDataRootPath);
     RecoveryPath := ExpandConstant(DeskCueRecoveryRootPath);
     if not DeleteExpectedDirectory(
@@ -1176,6 +1282,8 @@ begin
         ExpandConstant(DeskCueRecoveryRootPath),
         'DeskCue-Recovery') then
       AppendFailedCleanupPath(FailedPaths, RecoveryPath);
+    if HasCustomAppData then
+      RemoveCustomAppDataRootIfOwned(CustomAppDataPath, FailedPaths);
 
     // Remove the JumpList custom-destinations file only when no other DeskCue
     // installation still owns the shared DeskCue.DeskCue AUMID registration.
@@ -1360,12 +1468,15 @@ end;
 function CurrentProfileHasDeskCueData: Boolean;
 begin
   Result :=
+    FileExists(GetEffectiveDataSettingsPath) or
     FileExists(ExpandConstant(DeskCueDataSettingsPath)) or
     DirExists(ExpandConstant(DeskCueAppDataRootPath)) or
     DirExists(ExpandConstant(DeskCueRecoveryRootPath));
 end;
 
 function InitializeUninstall: Boolean;
+var
+  HasProfileSettings: Boolean;
 begin
   if IsAdminInstallMode then
   begin
@@ -1381,7 +1492,10 @@ begin
     // user's default storage path.
     if CurrentProfileHasDeskCueData then
     begin
+      HasProfileSettings := FileExists(GetEffectiveDataSettingsPath);
       if FileExists(ExpandConstant(DeskCueDataSettingsPath)) then
+        HasProfileSettings := True;
+      if HasProfileSettings then
       begin
         Result := ConfirmManagedStoragePreserved;
         if not Result then
@@ -1414,10 +1528,83 @@ begin
   end;
 end;
 
+procedure RemoveDirectShellSparsePackage;
+var
+  ExePath: string;
+  Params: string;
+  ResultCode: Integer;
+begin
+  if (not DirExists(ExpandConstant('{win}\System32\WindowsApps'))) and
+     (not DirExists(ExpandConstant('{commonpf}\WindowsApps'))) and
+     (not RegKeyExists(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\AppXSvc')) then
+    Exit;
+
+  ExePath := ExpandConstant('{app}\' + DeskCueProcessName);
+  if not FileExists(ExePath) then
+    Exit;
+
+  Params := DeskCueUnregisterSparseMsixArgument;
+  if IsAdminInstallMode then
+    Params := Params + ' --all-users';
+
+  ResultCode := 0;
+  if Exec(ExePath, Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('DeskCue uninstall unregistered Direct shell Sparse MSIX (' + DeskCueDirectShellSparsePackageIdentityName + '), exitCode=' + IntToStr(ResultCode) + '.')
+  else
+    Log('DeskCue uninstall skipped Direct shell Sparse MSIX cleanup, errorCode=' + IntToStr(ResultCode) + '.');
+end;
+
+procedure CleanupDirectShellContextMenuState;
+var
+  AppDataRoot: string;
+  CustomRootPath: string;
+  StatePath: string;
+  QueueDir: string;
+begin
+  AppDataRoot := ExpandConstant(DeskCueAppDataRootPath);
+  StatePath := AddBackslash(AppDataRoot) + DeskCueShellMenuStateFileName;
+  QueueDir := AddBackslash(AppDataRoot) + DeskCuePendingShellImportsDirName;
+  if FileExists(StatePath) then
+    DeleteFile(StatePath);
+  if DirExists(QueueDir) then
+    DelTree(QueueDir, True, True, True);
+
+  if TryGetCustomAppDataRootPath(CustomRootPath) and DirExists(CustomRootPath) then
+  begin
+    StatePath := AddBackslash(CustomRootPath) + DeskCueShellMenuStateFileName;
+    QueueDir := AddBackslash(CustomRootPath) + DeskCuePendingShellImportsDirName;
+    if FileExists(StatePath) then
+      DeleteFile(StatePath);
+    if DirExists(QueueDir) then
+      DelTree(QueueDir, True, True, True);
+  end;
+end;
+
+procedure RemoveOwnedWidgetPackageDefault;
+var
+  Root: Integer;
+  Current, Command, ExecutablePath: string;
+begin
+  if IsAdminInstallMode then Root := HKEY_LOCAL_MACHINE
+  else Root := HKEY_CURRENT_USER;
+  if not RegQueryStringValue(Root, DeskCueSharedWidgetExtension, '', Current) or
+     (CompareText(Current, DeskCueWidgetProgId) <> 0) then Exit;
+  if not RegQueryStringValue(Root,
+     'Software\Classes\DeskCue.WidgetPackage\shell\open\command', '', Command) then Exit;
+  ExecutablePath := ExtractExecutablePath(Command);
+  if SameInstallPath(ExtractFileDir(ExecutablePath), ExpandConstant('{app}')) and
+     (CompareText(ExtractFileName(ExecutablePath), DeskCueProcessName) = 0) then
+    RegDeleteValue(Root, DeskCueSharedWidgetExtension, '');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopDeskCueProcess;
+    RemoveOwnedWidgetPackageDefault;
+    RemoveDirectShellSparsePackage;
+  end;
 
   if CurUninstallStep = usPostUninstall then
   begin
@@ -1438,6 +1625,7 @@ begin
     RemoveAppCompatFlag;
     RemoveNotificationRegistration;
     RemoveDeskCueProtocolRegistration;
+    CleanupDirectShellContextMenuState;
     RemoveDeskCueDataDirectories;
     if PurgeDeskCueAppData then
       Log('DeskCue uninstall removed local app data and recovery snapshots.')

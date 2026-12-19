@@ -28,7 +28,8 @@ public abstract partial class WidgetWindowBase
         double SurfaceOpacity,
         Windows.UI.Color TintColor,
         double MaterialIntensity,
-        double EffectiveCornerRadius);
+        double EffectiveCornerRadius,
+        bool BuiltInMica);
 
     private readonly record struct SharedMicaKey(
         bool IsDark,
@@ -94,16 +95,19 @@ public abstract partial class WidgetWindowBase
         var tintColor = materialType == SettingsService.WidgetMaterialTypeSolid
             ? BuildSolidColorBackdropTintColor(isDark, surfaceOpacity)
             : BuildNativeBackdropTintColor(isDark);
+        var texture = ResolveMicaTexture(materialType, isDark);
         var signature = new BackdropSignature(
             isDark,
             materialType,
             Math.Round(surfaceOpacity, 3),
             tintColor,
             Math.Round(SettingsService.Settings.WidgetMaterialIntensity, 3),
-            Math.Round(effectiveCornerRadius, 1));
+            Math.Round(effectiveCornerRadius, 1),
+            texture is not null);
 
         if (CanReuseAppliedBackdrop(signature))
         {
+            (_materialBackdropBridge?.Target as MaskedBackdropTargetProxy)?.RetryPendingBrush();
             ApplySurfaceStyle();
             return;
         }
@@ -111,6 +115,8 @@ public abstract partial class WidgetWindowBase
         try
         {
             _isInteractionBackdropDowngraded = false;
+            SetMicaTexture(texture, isDark, materialType == SettingsService.WidgetMaterialTypeMicaAlt,
+                signature.MaterialIntensity);
 
             // The immersive-dark-mode attribute, shadowless frame and DWM
             // border depend only on the theme, not the material. Re-issuing
@@ -130,12 +136,12 @@ public abstract partial class WidgetWindowBase
             bool controllerApplied = false;
             bool awaitingElementTarget = false;
 
-            if (materialType == SettingsService.WidgetMaterialTypeSolid)
+            if (signature.BuiltInMica || materialType == SettingsService.WidgetMaterialTypeSolid)
             {
                 WidgetShellControl.MaterialSurface.Visibility = Visibility.Collapsed;
                 DetachAcrylicControllerTarget();
                 DetachMicaControllerTarget();
-                if (effectiveCornerRadius <= 0)
+                if (!signature.BuiltInMica && effectiveCornerRadius <= 0)
                 {
                     Windows.UI.Color solidBackdropColor = tintColor.A == 0
                         ? Windows.UI.Color.FromArgb(1, tintColor.R, tintColor.G, tintColor.B)
@@ -246,6 +252,7 @@ public abstract partial class WidgetWindowBase
                 $"dwmBackdropType={backdropType} " +
                 $"acrylicController={AcrylicController is { IsClosed: false } && AcrylicControllerAttached} " +
                 $"micaController={MicaController is not null && MicaControllerAttached} " +
+                $"builtInMica={signature.BuiltInMica} " +
                 $"solidColorBackdrop={IsSolidColorBackdropActive} " +
                 $"legacyAccent={LegacyAccentBackdropActive}");
             if (WindowsCompatibilityService.UsesLegacyWindowAcrylic)
@@ -262,6 +269,7 @@ public abstract partial class WidgetWindowBase
         catch (Exception ex)
         {
             App.Log($"ApplyBackdropPreference fallback: {ex}");
+            SetMicaTexture(null, isDark, false, 0);
             _lastAppliedBackdropSignature = null;
             WidgetShellControl.MaterialSurface.Visibility = Visibility.Collapsed;
             ClearSolidColorBackdrop();
@@ -384,7 +392,11 @@ public abstract partial class WidgetWindowBase
 
         bool transparentHostReady =
             _solidColorBackdrop is not null &&
-            ReferenceEquals(SystemBackdrop, _solidColorBackdrop);
+            ReferenceEquals(SystemBackdrop, _solidColorBackdrop) &&
+            Win32Helper.IsTransparentWindowHostReady(HWnd);
+
+        if (signature.BuiltInMica)
+            return transparentHostReady && _micaTexture is not null && !MicaControllerAttached;
 
         return SettingsService.IsMicaMaterial(signature.MaterialType)
             ? (transparentHostReady && MicaController is not null && MicaControllerAttached) ||
@@ -398,6 +410,37 @@ public abstract partial class WidgetWindowBase
                   IsSolidColorBackdropActive == (signature.EffectiveCornerRadius <= 0);
     }
 
+    internal void ReleaseBackdropForDisplayRecovery()
+    {
+        try
+        {
+            SuspendBackdropTargetsForHiddenWindow();
+        }
+        catch (Exception ex)
+        {
+            _lastAppliedBackdropSignature = null;
+            App.Log($"[Backdrop] Display recovery release failed hwnd=0x{HWnd:X}: {ex.Message}");
+        }
+    }
+
+    internal void RestoreBackdropAfterDisplayRecovery()
+    {
+        if (IsClosing || !Visible || IsHideAnimationRunning)
+        {
+            return;
+        }
+
+        try
+        {
+            ApplyBackdropPreference();
+            QueueBackdropRefresh();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Backdrop] Display recovery failed hwnd=0x{HWnd:X}: {ex.Message}");
+        }
+    }
+
     private bool _materialCornerHooked;
 
     private ElementBackdropTargetBridge EnsureMaterialBackdropBridge()
@@ -406,7 +449,8 @@ public abstract partial class WidgetWindowBase
         {
             _materialBackdropBridge = new ElementBackdropTargetBridge(
                 onTargetChanged: OnMaterialBackdropTargetChanged,
-                onTargetDisconnecting: OnMaterialBackdropTargetDisconnecting);
+                onTargetDisconnecting: OnMaterialBackdropTargetDisconnecting,
+                requestBrushRefresh: QueueBackdropRefresh);
         }
 
         if (!_materialCornerHooked)
@@ -678,6 +722,7 @@ public abstract partial class WidgetWindowBase
         if (MicaControllerAttached &&
             _attachedMicaSlot is { } existingSlot &&
             existingSlot.Key == desiredKey &&
+            existingSlot.Targets.Contains(BackdropTarget) &&
             ReferenceEquals(MicaController, existingSlot.Controller))
         {
             return true;
@@ -857,9 +902,9 @@ public abstract partial class WidgetWindowBase
 
         _isInteractionBackdropDowngraded = false;
         _lastAppliedBackdropSignature = null;
-        RoundedBackdropMaskService.TrimIdle();
         DetachAcrylicControllerTarget();
         DetachMicaControllerTarget();
+        RoundedBackdropMaskService.TrimIdle();
     }
 
     protected void SuspendBackdropTargetsForHiddenWindow()
@@ -870,6 +915,9 @@ public abstract partial class WidgetWindowBase
         }
 
         _isInteractionBackdropDowngraded = false;
+        _pendingMica = null;
+        _micaMonitor = null;
+        SetMicaTexture(null, false, false, 0);
         DetachAcrylicControllerTarget();
         DetachMicaControllerTarget();
         _materialBackdropBridge?.Suspend();
@@ -943,6 +991,7 @@ public abstract partial class WidgetWindowBase
         if (AcrylicControllerAttached &&
             _attachedAcrylicSlot is { Controller.IsClosed: false } existingSlot &&
             existingSlot.Key == desiredKey &&
+            existingSlot.Targets.Contains(BackdropTarget) &&
             ReferenceEquals(AcrylicController, existingSlot.Controller))
         {
             return true;

@@ -31,6 +31,7 @@ public sealed partial class TodoItemViewModel : ObservableObject
     private bool _isRecurringHistoryLead;
     private bool _isRecurringHistoryExpanded;
     private int _recurringHistoryItemCount;
+    private string? _activeRecurringHistoryGroupKey;
     private bool _isDetailSelected;
     private string _notesPreview;
     private string _notesPreviewSource;
@@ -528,7 +529,7 @@ public sealed partial class TodoItemViewModel : ObservableObject
     public string RecurrenceMode => TodoRecurrenceMode.Normalize(Recurrence?.Mode);
 
     public string RecurrenceSummaryText => HasRecurrence
-        ? LocalizedText(TodoRecurrenceService.GetLocalizationKey(RecurrenceMode))
+        ? TodoRecurrenceService.Describe(Recurrence!, LocalizedText)
         : string.Empty;
 
     public string DueStatusText
@@ -717,6 +718,11 @@ public sealed partial class TodoItemViewModel : ObservableObject
 
     public bool IsRecurringHistoryLead => _isRecurringHistoryLead;
 
+    internal string? ActiveRecurringHistoryGroupKey => _activeRecurringHistoryGroupKey;
+
+    internal bool IsRecurringHistoryChild =>
+        !string.IsNullOrEmpty(_activeRecurringHistoryGroupKey) && !_isRecurringHistoryLead;
+
     public bool IsRecurringHistoryExpanded => _isRecurringHistoryExpanded;
 
     public int RecurringHistoryItemCount => _recurringHistoryItemCount;
@@ -820,8 +826,13 @@ public sealed partial class TodoItemViewModel : ObservableObject
         }
     }
 
-    internal void UpdateRecurringHistoryState(bool isLead, bool isExpanded, int itemCount)
+    internal void UpdateRecurringHistoryState(
+        bool isLead,
+        bool isExpanded,
+        int itemCount,
+        string? groupKey = null)
     {
+        _activeRecurringHistoryGroupKey = groupKey;
         bool changed = false;
         if (_isRecurringHistoryLead != isLead)
         {
@@ -1016,6 +1027,8 @@ public sealed partial class TodoItemViewModel : ObservableObject
         string leftMode = TodoRecurrenceMode.Normalize(left?.Mode);
         string rightMode = TodoRecurrenceMode.Normalize(right?.Mode);
         return string.Equals(leftMode, rightMode, StringComparison.Ordinal) &&
+               left?.IntervalDays == right?.IntervalDays &&
+               left?.WeekdayMask == right?.WeekdayMask &&
                Nullable.Equals(left?.AnchorDueDate, right?.AnchorDueDate);
     }
 }

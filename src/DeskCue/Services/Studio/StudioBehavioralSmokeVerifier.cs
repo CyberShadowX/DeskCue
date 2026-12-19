@@ -27,7 +27,8 @@ public static partial class StudioBehavioralSmokeVerifier
         string? logicJs,
         CustomWidgetLocaleCatalog? locales,
         string? sampleDataJson,
-        string? cultureName = null)
+        string? cultureName = null,
+        bool runScriptHandlers = true)
     {
         if (manifest is null || string.IsNullOrWhiteSpace(manifestJson))
         {
@@ -67,12 +68,14 @@ public static partial class StudioBehavioralSmokeVerifier
             CultureName = cultureName
         };
 
+        baseCtx = localizedManifest.FormulaPlan.Apply(baseCtx);
         var collectionNodes = new List<CustomWidgetNodeSpec>();
         var inputNodes = new List<CustomWidgetNodeSpec>();
 
         foreach (CustomWidgetNodeSpec node in localizedManifest.EnumerateAllNodes())
         {
             if (string.Equals(node.Type, "List", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(node.Type, "ItemsWrap", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(node.Type, "ItemsGrid", StringComparison.OrdinalIgnoreCase))
             {
                 collectionNodes.Add(node);
@@ -88,6 +91,18 @@ public static partial class StudioBehavioralSmokeVerifier
         foreach (CustomWidgetNodeSpec colNode in collectionNodes)
         {
             string? colName = ResolveCollectionName(colNode);
+            if (colNode.ItemTemplate is { } rowTemplate && !string.IsNullOrEmpty(colName) &&
+                localizedManifest.Sources.Any(source => source.Type.Equals("rss", StringComparison.OrdinalIgnoreCase) &&
+                    source.TargetCollection == colName) && IsEmptyFeedRow(rowTemplate))
+            {
+                diagnostics.Add(new CustomWidgetValidationDiagnostic(
+                    $"{colNode.NodePath}.itemTemplate",
+                    "RSS rows have no visible content. Use a Text node bound to ${$item.title} inside a Grid or Stack; attach url.open to the row. A Button displays text/title and icon, not children.",
+                    IsError: true,
+                    Code: "BehavioralBlankItemTemplate"));
+                continue;
+            }
+
             if (string.IsNullOrWhiteSpace(colName) ||
                 !sampleCollections.TryGetValue(colName, out List<CustomWidgetRecord>? rows) ||
                 rows.Count == 0)
@@ -248,7 +263,7 @@ public static partial class StudioBehavioralSmokeVerifier
         CheckDuplicateSiblingButtons(localizedManifest, baseCtx, diagnostics);
 
         // 5. QuickJS clickable-handler dry-run + Single-Source-of-Truth ctx.dispatch schema validation + form-popover open audit
-        if (!string.IsNullOrWhiteSpace(logicJs))
+        if (runScriptHandlers && !string.IsNullOrWhiteSpace(logicJs))
         {
             RunScriptHandlerSmokeCheck(
                 localizedManifest,
@@ -642,6 +657,10 @@ public static partial class StudioBehavioralSmokeVerifier
                     }
                 }
 
+                bool typed = manifest.Script?.TypedEvents == true;
+                string? example = inv.IsOnChange
+                    ? inv.OwnerNode.Type switch { "Toggle" or "CheckBox" => "false", "Slider" or "NumberBox" or "Rating" => "1", _ => "probe" }
+                    : ReferenceEquals(inv.OwnerActionList, inv.OwnerNode.OnSubmit) ? "probe" : null;
                 var execInput = new CustomWidgetScriptExecutionInput
                 {
                     State = new Dictionary<string, string>(workingState, StringComparer.Ordinal),
@@ -653,9 +672,13 @@ public static partial class StudioBehavioralSmokeVerifier
                     Args = resolvedArgs,
                     Event = new CustomWidgetScriptEventPayload(
                         Arg: resolvedArg ?? string.Empty,
-                        Value: inv.IsOnChange ? "probe" : string.Empty,
+                        Value: (typed ? example : CustomWidgetScriptEngine.ResolveActionValue(inv.Action,resolvedArg,inv.IsOnChange ? "probe" : null)) ?? string.Empty,
                         Item: inv.SampleItem,
-                        Args: resolvedArgs),
+                        Args: resolvedArgs)
+                    {
+                        ValueKind = !typed ? null : example is null ? JsonValueKind.Undefined :
+                            CustomWidgetEvaluationContext.ControlValueKind(inv.OwnerNode.Type, example)
+                    },
                     CallKind = CustomWidgetScriptCallKind.UiEvent,
                     IsPreview = true,
                     AllowCopy = false,
@@ -1088,6 +1111,7 @@ public static partial class StudioBehavioralSmokeVerifier
             return true;
         }
 
+        if (manifest.FormulaPlan.Formulas.Any(formula => ContainsStateToken(formula,stateKey))) return true;
         foreach (CustomWidgetSourceSpec src in manifest.Sources)
         {
             if (ContainsStateToken(src.Url, stateKey) || ContainsStateToken(src.Path, stateKey))
@@ -1166,6 +1190,14 @@ public static partial class StudioBehavioralSmokeVerifier
         !string.IsNullOrWhiteSpace(expr) &&
         (expr.Contains($"state.{stateKey}", StringComparison.Ordinal) ||
          string.Equals(expr.Trim(), stateKey, StringComparison.Ordinal));
+
+    private static bool IsEmptyFeedRow(CustomWidgetNodeSpec node) => node.Type.ToLowerInvariant() switch
+    {
+        "stack" or "grid" => node.Children.All(IsEmptyFeedRow),
+        "button" => string.IsNullOrWhiteSpace(node.Text ?? node.Title) && string.IsNullOrWhiteSpace(node.Icon),
+        "text" => string.IsNullOrWhiteSpace(node.Text) && node.Spans.Count == 0,
+        _ => false
+    };
 
     private static bool IsTextBearingNodeType(string? nodeType) =>
         string.Equals(nodeType, "Text", StringComparison.OrdinalIgnoreCase) ||

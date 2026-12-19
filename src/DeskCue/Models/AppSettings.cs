@@ -100,6 +100,9 @@ public sealed class AppSettings
     /// <inheritdoc cref="CoreSettingsSlice.AutoStartMode"/>
     public StartupMode? AutoStartMode { get => Core.AutoStartMode; set => Core.AutoStartMode = value; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public StartupPreference AutoStartPreference { get => Core.AutoStartPreference; set => Core.AutoStartPreference = value; }
+
     /// <inheritdoc cref="CoreSettingsSlice.SilentStartup"/>
     public bool SilentStartup { get => Core.SilentStartup; set => Core.SilentStartup = value; }
 
@@ -117,6 +120,9 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="PerformanceSettingsSlice.IdleWorkingSetTrimEnabled"/>
     public bool IdleWorkingSetTrimEnabled { get => Performance.IdleWorkingSetTrimEnabled; set => Performance.IdleWorkingSetTrimEnabled = value; }
+
+    /// <inheritdoc cref="PerformanceSettingsSlice.IdleWorkingSetTrimDelaySeconds"/>
+    public int IdleWorkingSetTrimDelaySeconds { get => Performance.IdleWorkingSetTrimDelaySeconds; set => Performance.IdleWorkingSetTrimDelaySeconds = value; }
 
     /// <inheritdoc cref="PerformanceSettingsSlice.ImmediateHiddenWorkingSetTrimEnabled"/>
     public bool ImmediateHiddenWorkingSetTrimEnabled { get => Performance.ImmediateHiddenWorkingSetTrimEnabled; set => Performance.ImmediateHiddenWorkingSetTrimEnabled = value; }
@@ -162,6 +168,7 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="CoreSettingsSlice.AutoDownloadUpdates"/>
     public bool AutoDownloadUpdates { get => Core.AutoDownloadUpdates; set => Core.AutoDownloadUpdates = value; }
+    public bool AutoSwitchUpdateRoute { get => Core.AutoSwitchUpdateRoute; set => Core.AutoSwitchUpdateRoute = value; }
 
     /// <inheritdoc cref="CoreSettingsSlice.ShowUpdateToastNotification"/>
     public bool ShowUpdateToastNotification { get => Core.ShowUpdateToastNotification; set => Core.ShowUpdateToastNotification = value; }
@@ -301,6 +308,18 @@ public sealed class AppSettings
     /// <inheritdoc cref="TodoSettingsSlice.TodoAllDayReminderTimeMinutes"/>
     public int TodoAllDayReminderTimeMinutes { get => Todo.TodoAllDayReminderTimeMinutes; set => Todo.TodoAllDayReminderTimeMinutes = value; }
 
+    public bool TodoRecognizeTime { get => Todo.TodoRecognizeTime; set => Todo.TodoRecognizeTime = value; }
+
+    public int TodoMorningMinutes { get => Todo.TodoMorningMinutes; set => Todo.TodoMorningMinutes = value; }
+
+    public int TodoNoonMinutes { get => Todo.TodoNoonMinutes; set => Todo.TodoNoonMinutes = value; }
+
+    public int TodoAfternoonMinutes { get => Todo.TodoAfternoonMinutes; set => Todo.TodoAfternoonMinutes = value; }
+
+    public int TodoEveningMinutes { get => Todo.TodoEveningMinutes; set => Todo.TodoEveningMinutes = value; }
+
+    public int TodoBedtimeMinutes { get => Todo.TodoBedtimeMinutes; set => Todo.TodoBedtimeMinutes = value; }
+
     /// <inheritdoc cref="TodoSettingsSlice.TodoUseWideDetailPane"/>
     public bool TodoUseWideDetailPane { get => Todo.TodoUseWideDetailPane; set => Todo.TodoUseWideDetailPane = value; }
 
@@ -333,6 +352,9 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="MusicSettingsSlice.MusicSpectrumStyle"/>
     public string MusicSpectrumStyle { get => Music.MusicSpectrumStyle; set => Music.MusicSpectrumStyle = value; }
+
+    /// <inheritdoc cref="MusicSettingsSlice.MusicSpectrumLiveAudioCapture"/>
+    public bool MusicSpectrumLiveAudioCapture { get => Music.MusicSpectrumLiveAudioCapture; set => Music.MusicSpectrumLiveAudioCapture = value; }
 
     /// <inheritdoc cref="QuickCaptureSettingsSlice.LastQuickCaptureFileWidgetId"/>
     public string LastQuickCaptureFileWidgetId { get => QuickCapture.LastQuickCaptureFileWidgetId; set => QuickCapture.LastQuickCaptureFileWidgetId = value; }
@@ -381,6 +403,9 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="WidgetShellSettingsSlice.WidgetMaterialIntensity"/>
     public double WidgetMaterialIntensity { get => WidgetShell.WidgetMaterialIntensity; set => WidgetShell.WidgetMaterialIntensity = value; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WidgetMicaSource { get => WidgetShell.WidgetMicaSource; set => WidgetShell.WidgetMicaSource = value; }
 
     /// <inheritdoc cref="WidgetShellSettingsSlice.WidgetForegroundMode"/>
     public string WidgetForegroundMode { get => WidgetShell.WidgetForegroundMode; set => WidgetShell.WidgetForegroundMode = value; }
@@ -512,6 +537,14 @@ public sealed class AppSettings
     /// <inheritdoc cref="WidgetShellSettingsSlice.WidgetTitleIconMode"/>
     public string WidgetTitleIconMode { get => WidgetShell.WidgetTitleIconMode; set => WidgetShell.WidgetTitleIconMode = value; }
 
+    public string WidgetTitleAlignment { get => WidgetShell.WidgetTitleAlignment; set => WidgetShell.WidgetTitleAlignment = value; }
+    public double WidgetTitleFontSize { get => WidgetShell.WidgetTitleFontSize; set => WidgetShell.WidgetTitleFontSize = value; }
+    public double WidgetTitleOpacity { get => WidgetShell.WidgetTitleOpacity; set => WidgetShell.WidgetTitleOpacity = value; }
+    public double WidgetCompactHeight { get => WidgetShell.WidgetCompactHeight; set => WidgetShell.WidgetCompactHeight = value; }
+    public bool WidgetCompactHeightIsCustom { get => WidgetShell.WidgetCompactHeightIsCustom; set => WidgetShell.WidgetCompactHeightIsCustom = value; }
+    public double WidgetCompactCustomHeight { get => WidgetShell.WidgetCompactCustomHeight; set => WidgetShell.WidgetCompactCustomHeight = value; }
+    public bool FileGridSnapEnabled { get => WidgetShell.FileGridSnapEnabled; set => WidgetShell.FileGridSnapEnabled = value; }
+
     /// <inheritdoc cref="FileWidgetSettingsSlice.DoubleClickToOpen"/>
     public bool DoubleClickToOpen { get => FileWidget.DoubleClickToOpen; set => FileWidget.DoubleClickToOpen = value; }
 
@@ -520,6 +553,11 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="FileWidgetSettingsSlice.FileItemSystemContextMenuEnabled"/>
     public bool FileItemSystemContextMenuEnabled { get => FileWidget.FileItemSystemContextMenuEnabled; set => FileWidget.FileItemSystemContextMenuEnabled = value; }
+
+    public string FileMenuToolbarLayout { get => FileWidget.FileMenuToolbarLayout; set => FileWidget.FileMenuToolbarLayout = value; }
+    public List<FileMenuEntrySetting> FileMenuEntries { get => FileWidget.FileMenuEntries; set => FileWidget.FileMenuEntries = value; }
+
+    public string FileMenuArchiveTool { get => FileWidget.FileMenuArchiveTool; set => FileWidget.FileMenuArchiveTool = value; }
 
     /// <inheritdoc cref="FileWidgetSettingsSlice.HideShortcutArrowOverlay"/>
     public bool HideShortcutArrowOverlay { get => FileWidget.HideShortcutArrowOverlay; set => FileWidget.HideShortcutArrowOverlay = value; }
@@ -544,6 +582,9 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="FileWidgetSettingsSlice.ShowFileItemPathTooltips"/>
     public bool ShowFileItemPathTooltips { get => FileWidget.ShowFileItemPathTooltips; set => FileWidget.ShowFileItemPathTooltips = value; }
+
+    /// <inheritdoc cref="FileWidgetSettingsSlice.ShowFileWidgetScrollBar"/>
+    public bool ShowFileWidgetScrollBar { get => FileWidget.ShowFileWidgetScrollBar; set => FileWidget.ShowFileWidgetScrollBar = value; }
 
     /// <inheritdoc cref="FileWidgetSettingsSlice.FileStacksEnabled"/>
     public bool FileStacksEnabled { get => FileWidget.FileStacksEnabled; set => FileWidget.FileStacksEnabled = value; }
@@ -623,6 +664,12 @@ public sealed class AppSettings
     /// <inheritdoc cref="DesktopOrganizationSettingsSlice.DesktopAutoOrganizationBaselineUtc"/>
     public DateTimeOffset? DesktopAutoOrganizationBaselineUtc { get => DesktopOrganization.DesktopAutoOrganizationBaselineUtc; set => DesktopOrganization.DesktopAutoOrganizationBaselineUtc = value; }
 
+    /// <inheritdoc cref="DesktopOrganizationSettingsSlice.DesktopShortcutAutoUpdateEnabled"/>
+    public bool DesktopShortcutAutoUpdateEnabled { get => DesktopOrganization.DesktopShortcutAutoUpdateEnabled; set => DesktopOrganization.DesktopShortcutAutoUpdateEnabled = value; }
+
+    /// <inheritdoc cref="DesktopOrganizationSettingsSlice.DesktopShortcutAutoUpdateBaselineUtc"/>
+    public DateTimeOffset? DesktopShortcutAutoUpdateBaselineUtc { get => DesktopOrganization.DesktopShortcutAutoUpdateBaselineUtc; set => DesktopOrganization.DesktopShortcutAutoUpdateBaselineUtc = value; }
+
     /// <inheritdoc cref="WidgetShellSettingsSlice.IconSize"/>
     public double IconSize { get => WidgetShell.IconSize; set => WidgetShell.IconSize = value; }
 
@@ -643,6 +690,9 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="FileWidgetSettingsSlice.FileNameWidthScale"/>
     public double FileNameWidthScale { get => FileWidget.FileNameWidthScale; set => FileWidget.FileNameWidthScale = value; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Contracts.FileIconProfile? FileIconProfile { get => FileWidget.FileIconProfile; set => FileWidget.FileIconProfile = value; }
 
     /// <inheritdoc cref="FileWidgetSettingsSlice.FileNameLineCount"/>
     public int FileNameLineCount { get => FileWidget.FileNameLineCount; set => FileWidget.FileNameLineCount = value; }
@@ -718,6 +768,9 @@ public sealed class AppSettings
     public List<string> DeletedWidgetIds { get => WidgetLayout.DeletedWidgetIds; set => WidgetLayout.DeletedWidgetIds = value; }
 
     // ─── Weather Widget Settings ───────────────────────────────────
+    public List<WeatherPlace> WeatherPlaces { get => Weather.WeatherPlaces; set => Weather.WeatherPlaces = value; }
+    public string WeatherDefaultPlaceId { get => Weather.WeatherDefaultPlaceId; set => Weather.WeatherDefaultPlaceId = value; }
+
     /// <inheritdoc cref="WeatherSettingsSlice.WeatherAutoLocation"/>
     public bool WeatherAutoLocation { get => Weather.WeatherAutoLocation; set => Weather.WeatherAutoLocation = value; }
 
@@ -794,6 +847,9 @@ public sealed class AppSettings
     /// <inheritdoc cref="SearchSettingsSlice.SearchEverythingEnabled"/>
     public bool SearchEverythingEnabled { get => Search.SearchEverythingEnabled; set => Search.SearchEverythingEnabled = value; }
 
+    /// <inheritdoc cref="SearchSettingsSlice.SearchFileIndexProvider"/>
+    public string SearchFileIndexProvider { get => Search.SearchFileIndexProvider; set => Search.SearchFileIndexProvider = value; }
+
     /// <inheritdoc cref="SearchSettingsSlice.SearchEverythingExecutablePath"/>
     public string SearchEverythingExecutablePath { get => Search.SearchEverythingExecutablePath; set => Search.SearchEverythingExecutablePath = value; }
 
@@ -802,6 +858,9 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="SearchSettingsSlice.SearchShowRecommendations"/>
     public bool SearchShowRecommendations { get => Search.SearchShowRecommendations; set => Search.SearchShowRecommendations = value; }
+
+    /// <inheritdoc cref="SearchSettingsSlice.SearchShowResumeBubble"/>
+    public bool SearchShowResumeBubble { get => Search.SearchShowResumeBubble; set => Search.SearchShowResumeBubble = value; }
 
     /// <inheritdoc cref="SearchSettingsSlice.SearchSaveHistory"/>
     public bool SearchSaveHistory { get => Search.SearchSaveHistory; set => Search.SearchSaveHistory = value; }
@@ -981,6 +1040,12 @@ public sealed class AppSettings
     /// <inheritdoc cref="ClipboardSettingsSlice.ClipboardRetentionDays"/>
     public int ClipboardRetentionDays { get => Clipboard.ClipboardRetentionDays; set => Clipboard.ClipboardRetentionDays = value; }
 
+    /// <inheritdoc cref="ClipboardSettingsSlice.ClipboardRecordingEnabled"/>
+    public bool ClipboardRecordingEnabled { get => Clipboard.ClipboardRecordingEnabled; set => Clipboard.ClipboardRecordingEnabled = value; }
+
+    /// <inheritdoc cref="ClipboardSettingsSlice.ClipboardRecordingPinnedByUser"/>
+    public bool ClipboardRecordingPinnedByUser { get => Clipboard.ClipboardRecordingPinnedByUser; set => Clipboard.ClipboardRecordingPinnedByUser = value; }
+
     /// <inheritdoc cref="ClipboardSettingsSlice.ClipboardHotkeyEnabled"/>
     public bool ClipboardHotkeyEnabled { get => Clipboard.ClipboardHotkeyEnabled; set => Clipboard.ClipboardHotkeyEnabled = value; }
 
@@ -1001,4 +1066,17 @@ public sealed class AppSettings
 
     /// <inheritdoc cref="ClipboardSettingsSlice.ClipboardFetchUrlTitles"/>
     public bool ClipboardFetchUrlTitles { get => Clipboard.ClipboardFetchUrlTitles; set => Clipboard.ClipboardFetchUrlTitles = value; }
+
+    /// <inheritdoc cref="FileWidgetSettingsSlice.SyncMappedWidgetShortcuts"/>
+    public bool SyncMappedWidgetShortcuts { get => FileWidget.SyncMappedWidgetShortcuts; set => FileWidget.SyncMappedWidgetShortcuts = value; }
+
+    /// <inheritdoc cref="FileWidgetSettingsSlice.CustomWidgetExportRootPath"/>
+    public string CustomWidgetExportRootPath { get => FileWidget.CustomWidgetExportRootPath; set => FileWidget.CustomWidgetExportRootPath = value; }
+
+    /// <inheritdoc cref="CoreSettingsSlice.EnableShellContextMenu"/>
+#if DESKCUE_STORE
+    // A Direct preference or a cross-channel backup is not consent for this extension.
+    [JsonPropertyName("storeShellContextMenuEnabled")]
+#endif
+    public bool EnableShellContextMenu { get => Core.EnableShellContextMenu; set => Core.EnableShellContextMenu = value; }
 }

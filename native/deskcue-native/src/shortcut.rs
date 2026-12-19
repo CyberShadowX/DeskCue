@@ -1,18 +1,16 @@
 use std::slice;
+use windows::Win32::UI::Shell::{SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
 
 use windows::{
     Win32::{
         Foundation::{ERROR_INVALID_DATA, HWND, RPC_E_CHANGED_MODE},
-        Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, GetShortPathNameW, WIN32_FIND_DATAW},
+        Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, GetLongPathNameW, GetShortPathNameW, WIN32_FIND_DATAW},
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoTaskMemFree, CoUninitialize, IPersistFile, IPersistStream, IStream, LOCK_WRITE,
-            STGM_READ, STGM_SHARE_DENY_NONE, STREAM_SEEK_CUR, STREAM_SEEK_SET,
+            STGC_DEFAULT, STGM_READ, STGM_SHARE_DENY_NONE, STREAM_SEEK_CUR, STREAM_SEEK_SET,
         },
-        UI::Shell::{
-            Common::ITEMIDLIST, ILFree, IShellLinkW, SHCreateStreamOnFileEx, SHGetNameFromIDList,
-            SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING, ShellLink,
-        },
+        UI::Shell::{Common::ITEMIDLIST, GPFIDL_DEFAULT, ILFree, IShellLinkDataList, IShellLinkW, SHCreateStreamOnFileEx, SHGetPathFromIDListEx, SHParseDisplayName, ShellLink},
     },
     core::{GUID, HRESULT, Interface, PCWSTR, PWSTR, Result as WinResult},
 };
@@ -215,28 +213,8 @@ unsafe fn try_stamp_long_target_parsing_property(shell_link: &IShellLinkW, targe
     }
 }
 
-// The Shell owns the length of these allocated, NUL-terminated strings. Add a
-// spare NUL for capture_field so it distinguishes them from a filled fixed buffer.
-unsafe fn copy_complete_shell_name(ptr: *const u16, minimum: usize) -> Option<Vec<u16>> {
-    const MAX_LONG_TARGET_CHARS: usize = 32_768;
-    if ptr.is_null() {
-        return None;
-    }
-    let mut len = 0;
-    // SAFETY: The caller holds the valid Shell allocation until we finish copying.
-    while len < MAX_LONG_TARGET_CHARS && unsafe { *ptr.add(len) } != 0 {
-        len += 1;
-    }
-    if len < minimum || len == MAX_LONG_TARGET_CHARS {
-        return None;
-    }
-    // SAFETY: The same allocation was readable up to the first NUL at len.
-    let mut name = unsafe { slice::from_raw_parts(ptr, len) }.to_vec();
-    name.extend_from_slice(&[0, 0]);
-    Some(name)
-}
-
 unsafe fn try_read_long_target_parsing_property(shell_link: &IShellLinkW) -> Option<Vec<u16>> {
+    const MAX_LONG_TARGET_CHARS: usize = 32_768;
     let raw_link = Interface::as_raw(shell_link);
     let mut prop_store: *mut core::ffi::c_void = core::ptr::null_mut();
     // SAFETY: Vtable slot 0 is IUnknown::QueryInterface on IShellLinkW.
@@ -290,12 +268,153 @@ unsafe fn try_read_long_target_parsing_property(shell_link: &IShellLinkW) -> Opt
         return None;
     }
 
-    // SAFETY: VT_LPWSTR holds an allocated, NUL-terminated UTF-16 string.
-    let out = unsafe { copy_complete_shell_name(pv.ptr, SHELL_LINK_LONG_PATH_THRESHOLD) };
+    let mut len = 0_usize;
+    // SAFETY: VT_LPWSTR is a NUL-terminated UTF-16 buffer allocated via CoTaskMemAlloc.
+    unsafe {
+        while len < MAX_LONG_TARGET_CHARS && *pv.ptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+
+    let out = if (SHELL_LINK_LONG_PATH_THRESHOLD..MAX_LONG_TARGET_CHARS).contains(&len) {
+        // SAFETY: Verified the length of the LPWSTR before borrowing it.
+        let chars = unsafe { slice::from_raw_parts(pv.ptr, len) };
+        Some(normalize_shell_path(chars))
+    } else {
+        None
+    };
 
     // SAFETY: Free the CoTaskMemAlloc-backed LPWSTR returned in PROPVARIANT.
     unsafe { CoTaskMemFree(Some(pv.ptr.cast())) };
     out
+}
+
+// Omit the verbatim prefix only when DOS parsing denotes exactly the same name.
+fn ordinary_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name.chars().any(|c| c < ' ' || r#"<>:"/|?*"#.contains(c))
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "NUL" | "AUX" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+fn normalize_shell_path(path: &[u16]) -> Vec<u16> {
+    let body = path.strip_suffix(&[0]).unwrap_or(path);
+    let original = || body.iter().copied().chain([0]).collect();
+    if !body.starts_with(&[92, 92, 63, 92]) {
+        return original();
+    }
+    let Ok(tail) = String::from_utf16(&body[4..]) else {
+        return original();
+    };
+    let (components, unc) = if tail
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("UNC\\"))
+    {
+        (&tail[4..], true)
+    } else if tail.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && tail.get(1..3) == Some(":\\")
+    {
+        (&tail[3..], false)
+    } else {
+        return original();
+    };
+    let parts = components.strip_suffix('\\').unwrap_or(components);
+    if (unc && parts.split('\\').count() < 2)
+        || (!components.is_empty() && !parts.split('\\').all(ordinary_component))
+    {
+        return original();
+    }
+    if unc {
+        format!("\\\\{components}")
+    } else {
+        tail
+    }
+    .encode_utf16()
+    .chain([0])
+    .collect()
+}
+
+unsafe fn read_filesystem_pidl(shell_link: &IShellLinkW) -> Option<Vec<u16>> {
+    let id = ItemIdListGuard(unsafe { shell_link.GetIDList() }.ok()?);
+    if id.0.is_null() {
+        return None;
+    }
+    let mut path = vec![0; 32768];
+    if !unsafe { SHGetPathFromIDListEx(id.0, &mut path, GPFIDL_DEFAULT) }.as_bool() {
+        return None;
+    }
+    let end = path.iter().position(|&c| c == 0)?;
+    if end == 0 {
+        return None;
+    }
+    path.truncate(end + 1);
+    if path.contains(&(b'~' as u16)) {
+        let mut expanded = vec![0; 32768];
+        let len = unsafe { GetLongPathNameW(PCWSTR(path.as_ptr()), Some(&mut expanded)) } as usize;
+        if len > 0 && len < expanded.len() {
+            expanded.truncate(len + 1);
+            path = expanded;
+        }
+    }
+    Some(normalize_shell_path(&path))
+}
+
+unsafe fn has_namespace_target(shell_link: &IShellLinkW) -> bool {
+    // Both calls inspect the stored ID list without invoking IShellLink::Resolve.
+    let Ok(id) = (unsafe { shell_link.GetIDList() }) else {
+        return false;
+    };
+    let id = ItemIdListGuard(id);
+    if id.0.is_null() {
+        return false;
+    }
+    let Ok(name) = (unsafe { SHGetNameFromIDList(id.0, SIGDN_DESKTOPABSOLUTEPARSING) }) else {
+        return false;
+    };
+    // SAFETY: Shell returns a NUL-terminated, task-allocated parsing name.
+    let namespace_prefix = [b':' as u16, b':' as u16, b'{' as u16];
+    let namespace = !name.is_null() && unsafe { name.as_wide() }.starts_with(&namespace_prefix);
+    unsafe { CoTaskMemFree(Some(name.0.cast())) };
+    namespace
+}
+
+// Keep advertised shortcuts in the Shell. Their Darwin ID does not denote a
+// stable filesystem path and may require installer activation.
+unsafe fn recover_target<'a>(shell_link: &IShellLinkW, raw: &'a [u16]) -> TargetSource<'a> {
+    if let Ok(data) = shell_link.cast::<IShellLinkDataList>()
+        && unsafe { data.GetFlags() }.is_ok_and(|flags| flags & 0x1000 != 0)
+    {
+        return TargetSource::GetPath(raw);
+    }
+    // SAFETY: Both sources are queried on the same live link and copied.
+    let property = unsafe { try_read_long_target_parsing_property(shell_link) };
+    select_target_source(raw, property, || unsafe { read_filesystem_pidl(shell_link) })
+}
+
+fn equal_utf16_path(left: &[u16], right: &[u16]) -> bool {
+    use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    // SAFETY: Both slices are valid for the duration of this ordinal comparison.
+    unsafe { CompareStringOrdinal(left, right, true) == CSTR_EQUAL }
 }
 
 fn wide_prefix(path: &[u16], prefix: &[u8]) -> bool {
@@ -306,34 +425,17 @@ fn uses_device_namespace(path: &[u16]) -> bool {
     wide_prefix(path, br"\\?\") || wide_prefix(path, br"\\.\") || wide_prefix(path, br"\??\")
 }
 
-unsafe fn try_read_pidl_target(shell_link: &IShellLinkW) -> Option<Vec<u16>> {
-    // GetPath is limited to MAX_PATH even with a larger buffer. The stored
-    // item's parsing name has its own Shell allocation.
-    // SAFETY: shell_link is a live COM interface in the caller's apartment.
-    let pidl = unsafe { shell_link.GetIDList() }.ok()?;
-    if pidl.is_null() {
-        return None;
-    }
-    let _guard = ItemIdListGuard(pidl);
-    // SAFETY: The guard keeps the Shell-allocated PIDL alive throughout this call.
-    let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING) }.ok()?;
-    // SAFETY: The Shell returned an owned, NUL-terminated parsing name.
-    let copied = unsafe { copy_complete_shell_name(name.0, 1) };
-    unsafe { CoTaskMemFree(Some(name.0.cast())) };
-    copied.filter(|path| {
-        is_absolute_drive_path(path) || wide_prefix(path, br"\\") || wide_prefix(path, br"\??\")
-    })
-}
-
 unsafe fn try_get_short_path(path: &[u16]) -> Option<Vec<u16>> {
     let extended = to_extended_dos_path(path);
-    for spelling in std::iter::once(path).chain(extended.as_deref()) {
-        let mut buffer = [0_u16; STORED_FIELD_CAPACITY + 1];
-        // SAFETY: The input is NUL-terminated, and the output length includes space for a NUL.
-        let written = unsafe { GetShortPathNameW(PCWSTR(spelling.as_ptr()), Some(&mut buffer)) };
-        if written > 0 && (written as usize) < buffer.len() {
-            return Some(buffer[..=written as usize].to_vec());
-        }
+    let query_ptr = extended
+        .as_ref()
+        .map_or(path.as_ptr(), |buf| buf.as_ptr());
+    let mut short_buf = [0_u16; 320];
+    // SAFETY: Both input and output buffers are NUL-terminated / sized accurately.
+    let written = unsafe { GetShortPathNameW(PCWSTR(query_ptr), Some(&mut short_buf)) };
+    if written > 0 && (written as usize) < short_buf.len() {
+        let out = normalize_shell_path(&short_buf[..written as usize]);
+        return (out.len() <= STORED_FIELD_CAPACITY).then_some(out);
     }
     None
 }
@@ -568,6 +670,11 @@ pub(crate) unsafe fn write_shortcut(
             return finish_write(result, DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT, hresult);
         }
     };
+    let working_directory = if working_directory.len() > STORED_FIELD_CAPACITY {
+        normalize_shell_path(&working_directory)
+    } else {
+        working_directory
+    };
     // SAFETY: The exported ABI validated every input pointer and length.
     let icon_path = match unsafe { nul_terminated_input(&request.icon_path) } {
         Ok(value) => value,
@@ -623,6 +730,9 @@ pub(crate) unsafe fn write_shortcut(
 
     let shell_namespace_target =
         request.flags & DESKCUE_SHORTCUT_WRITE_FLAG_SHELL_NAMESPACE_TARGET != 0;
+    let target_path = if !shell_namespace_target && target_path.starts_with(&[92, 92, 63, 92]) {
+        normalize_shell_path(&target_path)
+    } else { target_path };
     let is_long_target =
         !shell_namespace_target && target_path.len().saturating_sub(1) >= SHELL_LINK_LONG_PATH_THRESHOLD;
     let target_hresult = if shell_namespace_target {
@@ -726,6 +836,16 @@ pub(crate) unsafe fn write_shortcut(
             )
         }
     };
+    // A successful setter alone is insufficient for a long filesystem target:
+    // some Shell versions silently normalize or truncate it.
+    let target_hresult = if is_long_target && hresult_succeeded(target_hresult.0) {
+        let verified = unsafe { recover_target(&shell_link, &[0]) };
+        if matches!(verified, TargetSource::Complete(v) if equal_utf16_path(&v[..v.len() - 1], &target_path)) {
+            target_hresult
+        } else {
+            windows::core::HRESULT(DESKCUE_NATIVE_E_INVALIDARG)
+        }
+    } else { target_hresult };
     if let Err(hresult) = record_write_field(result, ShortcutField::Target, target_hresult.0) {
         return finish_write(result, DESKCUE_NATIVE_STATUS_OPERATION_FAILED, hresult);
     }
@@ -759,18 +879,10 @@ pub(crate) unsafe fn write_shortcut(
 
         // SAFETY: Each UTF-16 value is NUL-terminated and alive for the call.
         let working_directory_hresult = if working_directory.len().saturating_sub(1)
-            >= SHELL_LINK_LONG_PATH_THRESHOLD
+            >= STORED_FIELD_CAPACITY
         {
-            // MS-SHLLINK 2.4 limits WORKING_DIR to 260 UTF-16 code units.
-            // Windows can save a longer value, then read its tail as the arguments.
-            let short_dir;
-            let candidate = if working_directory.len() - 1 <= STORED_FIELD_CAPACITY {
-                working_directory.as_slice()
-            } else {
-                short_dir = unsafe { try_get_short_path(&working_directory) };
-                // Without an equivalent short spelling, use the Shell's default directory.
-                short_dir.as_deref().unwrap_or(&[0])
-            };
+            let short_dir = unsafe { try_get_short_path(&working_directory) };
+            let candidate = short_dir.as_deref().unwrap_or(&[0]);
             let hr = unsafe {
                 (Interface::vtable(&shell_link).SetWorkingDirectory)(
                     Interface::as_raw(&shell_link),
@@ -825,26 +937,18 @@ pub(crate) unsafe fn write_shortcut(
 
     result.attempted_phases |= DESKCUE_SHORTCUT_PHASE_SAVE;
     // SAFETY: The save path is NUL-terminated and alive for the call.
-    let mut save_hresult = unsafe {
-        (Interface::vtable(&persist_file).Save)(
-            Interface::as_raw(&persist_file),
-            PCWSTR(shortcut_path.as_ptr()),
-            true.into(),
-        )
-    };
-    if save_hresult.0 != DESKCUE_NATIVE_S_OK
-        && shortcut_path.len().saturating_sub(1) >= WIN32_PATH_THRESHOLD
-        && let Some(extended_shortcut) = to_extended_dos_path(&shortcut_path)
-    {
-        // SAFETY: Extended save path is NUL-terminated and alive for the call.
-        save_hresult = unsafe {
+    let save_hresult = if shortcut_path.len() > STORED_FIELD_CAPACITY {
+        match unsafe { save_long_link(&shell_link, &shortcut_path) } {
+            Ok(()) => windows::core::HRESULT(DESKCUE_NATIVE_S_OK),
+            Err(error) => error.code(),
+        }
+    } else {
+        unsafe {
             (Interface::vtable(&persist_file).Save)(
-                Interface::as_raw(&persist_file),
-                PCWSTR(extended_shortcut.as_ptr()),
-                true.into(),
+                Interface::as_raw(&persist_file), PCWSTR(shortcut_path.as_ptr()), true.into(),
             )
-        };
-    }
+        }
+    };
     result.save_hresult = save_hresult.0;
     if save_hresult.0 != DESKCUE_NATIVE_S_OK {
         return finish_write(
@@ -855,6 +959,41 @@ pub(crate) unsafe fn write_shortcut(
     }
 
     finish_write(result, DESKCUE_NATIVE_STATUS_OK, DESKCUE_NATIVE_S_OK)
+}
+
+// IPersistFile.Save can succeed at a truncated destination. Open the exact stream
+// ourselves and publish the completed link only after releasing the writer.
+unsafe fn save_long_link(link: &IShellLinkW, path: &[u16]) -> windows::core::Result<()> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+    use windows::Win32::System::Com::CoCreateGuid;
+
+    let destination = PathBuf::from(OsString::from_wide(&path[..path.len() - 1]));
+    let staged =
+        destination.with_file_name(format!(".{:?}.deskcue-tmp", unsafe { CoCreateGuid() }?));
+    let staged_wide: Vec<_> = staged.as_os_str().encode_wide().chain([0]).collect();
+    let exact = to_extended_dos_path(&staged_wide).unwrap_or(staged_wide);
+    let persist: IPersistStream = link.cast()?;
+    // STGM_WRITE | STGM_SHARE_EXCLUSIVE. Without STGM_CREATE an existing file is never overwritten.
+    let stream = unsafe { SHCreateStreamOnFileEx(PCWSTR(exact.as_ptr()), 0x11, 0x80, true, None) }?;
+    let saved = unsafe {
+        persist
+            .Save(&stream, false)
+            .and_then(|()| stream.Commit(STGC_DEFAULT))
+    };
+    drop(stream);
+    let result = saved.and_then(|()| {
+        std::fs::rename(&staged, &destination).map_err(|err| {
+            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                err.raw_os_error().unwrap_or(31) as u32,
+            ))
+        })
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(staged);
+    }
+    result
 }
 
 unsafe fn nul_terminated_input(value: &DeskCueNativeUtf16StringV1) -> Result<Vec<u16>, i32> {
@@ -1275,25 +1414,40 @@ fn select_target_source<'a>(
     property: Option<Vec<u16>>,
     read_pidl: impl FnOnce() -> Option<Vec<u16>>,
 ) -> TargetSource<'a> {
-    let limit = STORED_FIELD_CAPACITY - 1;
-    let fixed_length = fixed.iter().position(|&c| c == 0).unwrap_or(fixed.len());
-    // The property can itself be synthesized from GetPath. A value of exactly
-    // 259 UTF-16 units therefore needs independent confirmation as well.
-    let boundary_property = match property {
-        Some(path) if path.iter().position(|&c| c == 0) == Some(limit) => true,
-        Some(path) => return TargetSource::Complete(path),
-        None => false,
+    let len = fixed.iter().position(|&c| c == 0).unwrap_or(fixed.len());
+    let short = (1..SHELL_LINK_LONG_PATH_THRESHOLD).contains(&len);
+    if property.is_none() && short && !fixed[..len].contains(&(b'~' as u16)) {
+        return TargetSource::GetPath(fixed);
+    }
+
+    // Both the property and a saturated GetPath may be a prefix of a different,
+    // existing file. A PIDL supplies independent evidence at either boundary.
+    let mut recovered = match (property, read_pidl()) {
+        (Some(property), Some(pidl)) => {
+            let n = property.len() - 1;
+            if equal_utf16_path(&property, &pidl)
+                || (matches!(n, 258 | 259) && pidl.len() > property.len()
+                    && equal_utf16_path(&property[..n], &pidl[..n]))
+            {
+                pidl
+            } else {
+                return TargetSource::Unverified;
+            }
+        }
+        (Some(property), None) if matches!(property.len() - 1, 258 | 259) => {
+            return TargetSource::Unverified;
+        }
+        (Some(property), None) => property,
+        (None, Some(pidl)) if short && pidl.len() <= SHELL_LINK_LONG_PATH_THRESHOLD => {
+            return TargetSource::GetPath(fixed);
+        }
+        (None, Some(pidl)) => pidl,
+        (None, None) if len >= SHELL_LINK_LONG_PATH_THRESHOLD => return TargetSource::Unverified,
+        (None, None) => return TargetSource::GetPath(fixed),
     };
-    if (fixed_length >= limit || boundary_property)
-        && let Some(path) = read_pidl()
-    {
-        return TargetSource::Complete(path);
-    }
-    if fixed_length >= limit || (boundary_property && fixed_length == 0) {
-        // Existence of the clipped spelling cannot identify the linked object.
-        return TargetSource::Unverified;
-    }
-    TargetSource::GetPath(fixed)
+    // A spare NUL distinguishes a complete path from a saturated fixed buffer.
+    recovered.push(0);
+    TargetSource::Complete(recovered)
 }
 
 unsafe fn read_shell_target(
@@ -1315,11 +1469,7 @@ unsafe fn read_shell_target(
             flags,
         )
     };
-    // SAFETY: Both sources are queried on the same live link and their values are copied.
-    let property = unsafe { try_read_long_target_parsing_property(shell_link) };
-    let source = select_target_source(&target, property, || unsafe {
-        try_read_pidl_target(shell_link)
-    });
+    let source = unsafe { recover_target(shell_link, &target) };
     let (value, hr) = match &source {
         TargetSource::GetPath(value) => (*value, target_hresult.0),
         TargetSource::Complete(value) => (value.as_slice(), DESKCUE_NATIVE_S_OK),
@@ -1359,6 +1509,15 @@ unsafe fn read_stored_raw(
             description.len() as i32,
         )
     };
+    // Built-in PIDL links (e.g. Control Panel and Run) can return S_FALSE
+    // for GetPath and E_FAIL for their optional localized description.
+    // Preserve the field HRESULT but let callers use the remaining metadata.
+    let missing_namespace_description = description_hresult == windows::Win32::Foundation::E_FAIL
+        && result.present_fields & DESKCUE_SHORTCUT_FIELD_TARGET_PATH == 0
+        && unsafe { has_namespace_target(shell_link) };
+    if missing_namespace_description {
+        description[0] = 0;
+    }
     // SAFETY: The caller-owned output buffer passed ABI validation.
     unsafe {
         capture_field(
@@ -1366,10 +1525,14 @@ unsafe fn read_stored_raw(
             request,
             result,
             &description,
-            description_hresult.0,
+            if missing_namespace_description { DESKCUE_NATIVE_S_FALSE } else { description_hresult.0 },
             false,
         )
     }?;
+    if missing_namespace_description {
+        result.description_hresult = description_hresult.0;
+        result.succeeded_fields &= !ShortcutField::Description.mask();
+    }
 
     unsafe { read_arguments(shell_link, request, result, legacy, false) }?;
 
@@ -1503,7 +1666,7 @@ unsafe fn capture_field(
 
     let mut start = 0;
     let mut end = source_length;
-    if trim_whitespace {
+    if trim_whitespace && !(matches!(field, ShortcutField::Target) && source.starts_with(&[92, 92, 63, 92])) {
         while start < end && is_dotnet_whitespace(source[start]) {
             start += 1;
         }
@@ -1562,6 +1725,32 @@ const fn is_dotnet_whitespace(value: u16) -> bool {
 }
 
 #[cfg(test)]
+mod shortcut_path_tests {
+    use super::*;
+
+    #[test]
+    fn strips_only_ordinary_extended_dos_names() {
+        for (source, expected) in [
+            (r"\\?\D:\ordinary\file.txt", r"D:\ordinary\file.txt"),
+            (r"\\?\unc\host\share\file", r"\\host\share\file"),
+            (r"\\?\D:\literal. ", r"\\?\D:\literal. "),
+            (r"\\?\D:\COM².txt", r"\\?\D:\COM².txt"),
+            (r"\\?\D:\dir\..\file", r"\\?\D:\dir\..\file"),
+            (r"\\?\D:\file:stream", r"\\?\D:\file:stream"),
+            (r"\\?\Volume{x}\file", r"\\?\Volume{x}\file"),
+        ] {
+            let input: Vec<_> = source.encode_utf16().chain([0]).collect();
+            assert_eq!(
+                normalize_shell_path(&input),
+                expected.encode_utf16().chain([0]).collect::<Vec<_>>()
+            );
+        }
+        let unpaired = [92, 92, 63, 92, 68, 58, 92, 0xd800, 0];
+        assert_eq!(normalize_shell_path(&unpaired), unpaired);
+    }
+}
+
+#[cfg(test)]
 mod target_source_tests {
     use super::*;
     use std::{fs, path::PathBuf, time::SystemTime};
@@ -1597,10 +1786,9 @@ mod target_source_tests {
             let full = complete(&format!("{prefix}{}file.", "part\\".repeat(55)));
             let mut fixed = full[..STORED_FIELD_CAPACITY - 1].to_vec();
             fixed.push(0);
-            let mut capped_property = fixed.clone();
-            capped_property.push(0);
+            let capped_property = fixed.clone();
             for property in [None, Some(capped_property)] {
-                match select_target_source(&fixed, property, || Some(full.clone())) {
+                match select_target_source(&fixed, property, || Some(full[..full.len()-1].to_vec())) {
                     TargetSource::Complete(actual) => assert_eq!(actual, full),
                     _ => {
                         panic!("A 259-character GetPath result was used in place of its full PIDL")
@@ -1611,12 +1799,10 @@ mod target_source_tests {
     }
 
     #[test]
-    fn complete_paths_and_ordinary_raw_targets_do_not_require_pidl_binding() {
+    fn complete_property_survives_missing_pidl_and_ordinary_raw_paths_skip_binding() {
         let special = complete(&format!(r"\\?\C:\{}name :stream", "segment\\".repeat(50)));
         let raw = complete(r"C:\SHORT~1");
-        match select_target_source(&raw, Some(special.clone()), || {
-            panic!("unnecessary PIDL lookup")
-        }) {
+        match select_target_source(&raw, Some(special[..special.len()-1].to_vec()), || None) {
             TargetSource::Complete(actual) => assert_eq!(actual, special),
             _ => panic!("The explicit complete property was discarded"),
         }
@@ -1691,7 +1877,7 @@ mod target_source_tests {
             clipped.push(0);
             // Replay the 259 code units from Server 2022 regardless of this OS's 8.3 settings.
             let selected =
-                select_target_source(&clipped, None, || unsafe { try_read_pidl_target(&loaded) });
+                select_target_source(&clipped, None, || unsafe { read_filesystem_pidl(&loaded) });
             let TargetSource::Complete(full) = selected else {
                 panic!("The stored PIDL did not recover the filesystem target");
             };
@@ -1754,7 +1940,7 @@ mod target_source_tests {
             complete("first")
         );
         let target_bytes = |link: &IShellLinkW| {
-            let name = unsafe { try_read_pidl_target(link) }.unwrap();
+            let name = unsafe { read_filesystem_pidl(link) }.unwrap();
             let end = name.iter().position(|&c| c == 0).unwrap();
             fs::read(PathBuf::from(String::from_utf16(&name[..end]).unwrap())).unwrap()
         };
@@ -1782,10 +1968,10 @@ mod target_source_tests {
             TargetSource::Unverified
         ));
         assert!(matches!(
-            select_target_source(fixed, Some(exact.clone()), || None),
+            select_target_source(fixed, Some(exact[..exact.len()-1].to_vec()), || None),
             TargetSource::Unverified
         ));
-        match select_target_source(fixed, None, || Some(exact.clone())) {
+        match select_target_source(fixed, None, || Some(exact[..exact.len()-1].to_vec())) {
             TargetSource::Complete(actual) => assert_eq!(actual, exact),
             _ => panic!("A real exact-boundary target confirmed by its PIDL was lost"),
         }

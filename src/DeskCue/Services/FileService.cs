@@ -75,7 +75,16 @@ public sealed partial class FileService
     internal sealed record TransferOperation(
         string SourcePath,
         string DestinationPath,
-        bool SourceIsDirectory = false);
+        bool SourceIsDirectory = false)
+    {
+        internal Func<bool>? VerifyBeforeMove { get; init; }
+
+        internal void ValidateReplay()
+        {
+            if (VerifyBeforeMove?.Invoke() == false)
+                throw new IOException("The recorded source or destination has changed.");
+        }
+    }
 
     private sealed record FileSystemEntrySnapshot(
         string Path,
@@ -86,7 +95,9 @@ public sealed partial class FileService
         DateTime? CreatedAt,
         DateTime? LastModified,
         int? FolderItemCount,
-        bool IsFiltered = false);
+        bool IsFiltered = false,
+        long LastWriteTimeUtcTicks = 0,
+        bool IsCloudUnhydrated = false);
 
     /// <summary>
     /// A source file that a directory move copied to the destination, with
@@ -113,7 +124,10 @@ public sealed partial class FileService
         string DestinationFilePath,
         FileTransferSourceIdentity? Identity);
 
-    public sealed record FileTransferPlan(string SourcePath, string DestinationPath);
+    public sealed record FileTransferPlan(string SourcePath, string DestinationPath)
+    {
+        internal Func<bool>? VerifyBeforeMove { get; init; }
+    }
 
     public enum FileTransferConflictPolicy
     {
@@ -136,6 +150,22 @@ public sealed partial class FileService
     {
         internal IReadOnlyList<FileTransferResult>? MergedLeafResults { get; init; }
         internal bool HadOverwrite { get; init; }
+        internal bool FreshFolderCopy { get; init; }
+        // Display metadata may follow a completed move. Never use these
+        // observations as permission to overwrite, delete, or replay a file.
+        internal IReadOnlyList<(FileTransferSourceIdentity Source, FileTransferSourceIdentity Destination)>? MovedIdentities { get; init; }
+        internal HistoryStamp? WrittenStamp { get; init; }
+        internal FolderCopyReceipt? CopiedTree { get; init; }
+
+        internal FileTransferResult WithCopyReceipt()
+        {
+            if (HadOverwrite || MergedLeafResults is not null) return this;
+            return this with
+            {
+                WrittenStamp = ReadHistoryStamp(DestinationPath),
+                CopiedTree = Directory.Exists(DestinationPath) ? FolderCopyReceipt.Capture(DestinationPath) : null
+            };
+        }
     }
 
     public interface IFileTransferWithCompletedResults
@@ -521,7 +551,10 @@ public sealed partial class FileService
                         entry.CreationTimeUtc.LocalDateTime,
                         entry.LastWriteTimeUtc.LocalDateTime,
                         null,
-                        isFiltered);
+                        isFiltered,
+                        LastWriteTimeUtcTicks: isFolder ? 0 : entry.LastWriteTimeUtc.UtcTicks,
+                        IsCloudUnhydrated: !isFolder &&
+                            DriveMediaInterop.HasUnhydratedCloudFileAttributes((uint)entry.Attributes));
                 },
                 new EnumerationOptions
                 {
@@ -808,6 +841,8 @@ public sealed partial class FileService
             FileSize = entry.FileSize ?? 0,
             CreatedAt = entry.CreatedAt ?? default,
             LastModified = entry.LastModified ?? default,
+            LastWriteTimeUtcTicks = entry.LastWriteTimeUtcTicks,
+            IsCloudUnhydrated = entry.IsCloudUnhydrated,
             FolderItemCount = entry.FolderItemCount ?? 0,
             IsFolderItemCountLoaded = !entry.IsFolder || entry.FolderItemCount.HasValue,
             TargetPath = entry.IsShortcut ? string.Empty : entry.Path
@@ -820,11 +855,14 @@ public sealed partial class FileService
 
         if (loadIcon)
         {
-            item.Icon = await GetIconAsync(
+            IconHelper.ResolvedWidgetIconResult resolvedIcon = await GetIconDetailedAsync(
                 entry.Path,
                 hideShortcutArrowOverlay,
                 showImageFilesAsIcons);
-            if (item.Icon is not null)
+            item.Icon = resolvedIcon.Icon;
+            item.IsSharedTypeIcon = resolvedIcon.IsSharedTypeIcon;
+            item.IsProvisionalIcon = resolvedIcon.Retryable;
+            if (item.Icon is not null && !resolvedIcon.Retryable)
             {
                 item.HydratedIconFileSize = item.FileSize;
                 item.HydratedIconStamp = item.LastModified;
@@ -927,6 +965,8 @@ public sealed partial class FileService
         DateTime? createdAt = null;
         DateTime? lastModified = null;
         int? folderItemCount = null;
+        long lastWriteTimeUtcTicks = 0;
+        bool isCloudUnhydrated = false;
 
         if (!isFolder && File.Exists(path))
         {
@@ -936,6 +976,9 @@ public sealed partial class FileService
                 fileSize = fileInfo.Length;
                 createdAt = fileInfo.CreationTime;
                 lastModified = fileInfo.LastWriteTime;
+                lastWriteTimeUtcTicks = fileInfo.LastWriteTimeUtc.Ticks;
+                isCloudUnhydrated = DriveMediaInterop.HasUnhydratedCloudFileAttributes(
+                    (uint)fileInfo.Attributes);
             }
             catch
             {
@@ -969,7 +1012,9 @@ public sealed partial class FileService
             fileSize,
             createdAt,
             lastModified,
-            folderItemCount);
+            folderItemCount,
+            LastWriteTimeUtcTicks: lastWriteTimeUtcTicks,
+            IsCloudUnhydrated: isCloudUnhydrated);
     }
 
     public static string GetDisplayName(
@@ -991,58 +1036,6 @@ public sealed partial class FileService
         return string.IsNullOrWhiteSpace(nameWithoutExtension)
             ? Path.GetFileName(path)
             : nameWithoutExtension;
-    }
-
-    public async Task<BitmapImage?> GetIconAsync(
-        string path,
-        bool hideShortcutArrowOverlay = false,
-        bool showImageFilesAsIcons = false,
-        int decodePixelWidth = 0)
-    {
-        // Traversal resolution touches the disk once per path segment
-        // (junction/reparse correctness for mapped folders). Hydration
-        // batches call this synchronously up to the first await, so the
-        // resolution used to run on the UI thread — a network round trip
-        // per segment on UNC volumes. Keep it on the thread pool.
-        string iconPath = await Task.Run(() =>
-        {
-            if (!ShortcutHelper.IsShortcutPath(path) &&
-                TryResolveExistingPathForTraversal(path, out string resolvedPath))
-            {
-                return resolvedPath;
-            }
-
-            return path;
-        }).ConfigureAwait(false);
-
-        return await IconHelper.GetIconAsync(
-            iconPath,
-            hideShortcutArrowOverlay,
-            showImageFilesAsIcons,
-            decodePixelWidth).ConfigureAwait(false);
-    }
-
-    public void ClearIconCache(
-        string path,
-        bool hideShortcutArrowOverlay = false,
-        bool showImageFilesAsIcons = false,
-        bool resetTransientFailures = true)
-    {
-        IconHelper.ClearIconCache(
-            path,
-            hideShortcutArrowOverlay,
-            showImageFilesAsIcons,
-            resetTransientFailures);
-        if (!ShortcutHelper.IsShortcutPath(path) &&
-            TryResolveExistingPathForTraversal(path, out string resolvedPath) &&
-            !string.Equals(path, resolvedPath, StringComparison.OrdinalIgnoreCase))
-        {
-            IconHelper.ClearIconCache(
-                resolvedPath,
-                hideShortcutArrowOverlay,
-                showImageFilesAsIcons,
-                resetTransientFailures);
-        }
     }
 
     /// <summary>
@@ -1212,23 +1205,8 @@ public sealed partial class FileService
             .Count(ShouldDisplayEntry);
     }
 
-    private static void TryApplyFolderLastModified(WidgetItem item, string path)
-    {
-        try
-        {
-            string accessPath = TryResolveExistingPathForTraversal(
-                    path,
-                    out string resolvedPath)
-                ? resolvedPath
-                : path;
-            item.LastModified = Directory.GetLastWriteTime(accessPath);
-        }
-        catch
-        {
-        }
-    }
-
-    public async Task<IReadOnlyList<IStorageItem>> GetStorageItemsAsync(IEnumerable<string> sourcePaths)
+    public async Task<IReadOnlyList<IStorageItem>> GetStorageItemsAsync(
+        IEnumerable<string> sourcePaths, CancellationToken cancellationToken = default)
     {
         var items = new List<IStorageItem>();
 
@@ -1237,6 +1215,7 @@ public sealed partial class FileService
                      .Select(Path.GetFullPath)
                      .Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 string accessPath = ResolveStorageAccessPath(path);
@@ -1251,44 +1230,6 @@ public sealed partial class FileService
                 else if (File.Exists(accessPath))
                 {
                     var file = await TryGetStorageFileAsync(accessPath);
-                    if (file is not null)
-                    {
-                        items.Add(file);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                App.Log($"[StorageItems] Failed to access '{path}': {ex.Message}");
-            }
-        }
-
-        return items;
-    }
-
-    public IReadOnlyList<IStorageItem> GetStorageItems(IEnumerable<string> sourcePaths)
-    {
-        var items = new List<IStorageItem>();
-
-        foreach (string path in sourcePaths
-                     .Where(path => !string.IsNullOrWhiteSpace(path))
-                     .Select(Path.GetFullPath)
-                     .Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            try
-            {
-                string accessPath = ResolveStorageAccessPath(path);
-                if (Directory.Exists(accessPath))
-                {
-                    var folder = TryGetStorageFolder(accessPath);
-                    if (folder is not null)
-                    {
-                        items.Add(folder);
-                    }
-                }
-                else if (File.Exists(accessPath))
-                {
-                    var file = TryGetStorageFile(accessPath);
                     if (file is not null)
                     {
                         items.Add(file);
@@ -1451,28 +1392,6 @@ public sealed partial class FileService
         }
     }
 
-    private const int StorageBrokerSyncTimeoutMs = 800;
-
-    private static StorageFile? TryGetStorageFile(string path)
-    {
-        try
-        {
-            Task<StorageFile?> lookupTask = Task.Run(() => TryGetStorageFileAsync(path));
-            if (lookupTask.Wait(StorageBrokerSyncTimeoutMs))
-            {
-                return lookupTask.GetAwaiter().GetResult();
-            }
-
-            App.Log($"[StorageItems] Timed out ({StorageBrokerSyncTimeoutMs} ms) resolving file '{path}'");
-            return null;
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[StorageItems] Failed to resolve file '{path}': {ex.Message}");
-            return null;
-        }
-    }
-
     private static async Task<StorageFolder?> TryGetStorageFolderAsync(string path)
     {
         var originalAttrs = StripBlockingAttributes(path);
@@ -1488,26 +1407,6 @@ public sealed partial class FileService
         finally
         {
             RestoreAttributes(path, originalAttrs);
-        }
-    }
-
-    private static StorageFolder? TryGetStorageFolder(string path)
-    {
-        try
-        {
-            Task<StorageFolder?> lookupTask = Task.Run(() => TryGetStorageFolderAsync(path));
-            if (lookupTask.Wait(StorageBrokerSyncTimeoutMs))
-            {
-                return lookupTask.GetAwaiter().GetResult();
-            }
-
-            App.Log($"[StorageItems] Timed out ({StorageBrokerSyncTimeoutMs} ms) resolving folder '{path}'");
-            return null;
-        }
-        catch (Exception ex)
-        {
-            App.Log($"[StorageItems] Failed to access folder '{path}': {ex.Message}");
-            return null;
         }
     }
 
@@ -1607,10 +1506,12 @@ public sealed partial class FileService
                 .Select(plan =>
                 {
                     string sourcePath = Path.GetFullPath(plan.SourcePath);
+                    if (plan.VerifyBeforeMove is not null && !File.Exists(sourcePath) && !Directory.Exists(sourcePath))
+                        throw new FileNotFoundException("A recorded move source no longer exists.", sourcePath);
                     return new TransferOperation(
                         sourcePath,
                         Path.GetFullPath(plan.DestinationPath),
-                        Directory.Exists(sourcePath));
+                        Directory.Exists(sourcePath)) { VerifyBeforeMove = plan.VerifyBeforeMove };
                 })
                 .Where(operation =>
                     (File.Exists(operation.SourcePath) || Directory.Exists(operation.SourcePath)) &&
@@ -1652,33 +1553,31 @@ public sealed partial class FileService
 
             if (useShellProgress && onItemError is null)
             {
-                // Interactive imports use the modern Windows Shell operation on a
-                // dedicated STA thread with the 45 s inactivity watchdog. It owns
-                // enumeration, conflicts, errors, cancellation and the native
-                // progress window for both copy and move operations, on every
-                // build channel and volume relationship. The legacy
-                // SHFileOperation bridge for AOT same-volume moves was retired
-                // (2026-10-13): it ran on an unpumped MTA thread-pool thread with
-                // no watchdog, which could hang a same-volume paste forever.
-                // User-cancelled shell transfers surface as
-                // FileTransferCanceledException carrying the completed set —
-                // callers turn that into the same partial-count feedback the
-                // legacy silent return used to produce. A caller that asked for
-                // per-item error decisions must stay on the managed engine —
-                // Shell transfers cannot surface them.
-                leaseOwnedByShellWorker = true;
-                return await ExecuteModernShellTransferPlanAsync(
-                    operations,
-                    move,
-                    ownerWindowHandle,
-                    progress,
-                    cancellationToken,
-                    showElevationPrompt: ownerWindowHandle != IntPtr.Zero,
-                    activeSessionLease: transferSession);
+                // Keep Shell UI for conflicts, directories, cloud placeholders, locked
+                // files, or ACL-protected sources like Public Desktop (#138); route
+                // clean writable regular files/shortcuts to the managed engine (#1443).
+                bool bypassShell = ownerWindowHandle != IntPtr.Zero &&
+                    await Task.Run(
+                        () => CanBypassShellForInteractiveTransfer(operations, move, cancellationToken),
+                        cancellationToken);
+                if (!bypassShell)
+                {
+                    leaseOwnedByShellWorker = true;
+                    return await ExecuteModernShellTransferPlanAsync(
+                        operations,
+                        move,
+                        ownerWindowHandle,
+                        progress,
+                        cancellationToken,
+                        showElevationPrompt: ownerWindowHandle != IntPtr.Zero,
+                        activeSessionLease: transferSession);
+                }
+
+                App.Log($"[FileTransfer] Interactive fast-path routed to managed engine count={operations.Count} move={move}");
             }
 
-            if (progress is not null || cancellationToken.CanBeCanceled ||
-                onItemError is not null)
+            if (useShellProgress || progress is not null ||
+                cancellationToken.CanBeCanceled || onItemError is not null)
             {
                 // Keep synchronous filesystem probes, partial-file cleanup and
                 // rollback off the caller's synchronization context. In the UI the
@@ -1729,10 +1628,12 @@ public sealed partial class FileService
                     if (move)
                     {
                         IReadOnlyList<FileTransferResult>? mergedLeafResults = null;
-                        await Task.Run(() => MoveEntryAsync(
-                            operation.SourcePath,
-                            operation.DestinationPath,
-                            leaves => mergedLeafResults = leaves));
+                        await Task.Run(() =>
+                        {
+                            operation.ValidateReplay();
+                            return MoveEntryAsync(operation.SourcePath, operation.DestinationPath,
+                                leaves => mergedLeafResults = leaves);
+                        });
                         completedOperations.Add(operation);
                         completedResults.Add(new FileTransferResult(
                             operation.SourcePath,
@@ -1743,13 +1644,14 @@ public sealed partial class FileService
                     }
                     else
                     {
-                        await Task.Run(() => CopyEntryAsync(
-                            operation.SourcePath,
-                            operation.DestinationPath));
+                        var copy = await Task.Run(async () =>
+                        {
+                            await CopyEntryAsync(operation.SourcePath, operation.DestinationPath);
+                            return new FileTransferResult(operation.SourcePath, operation.DestinationPath)
+                                .WithCopyReceipt();
+                        });
                         completedOperations.Add(operation);
-                        completedResults.Add(new FileTransferResult(
-                            operation.SourcePath,
-                            operation.DestinationPath));
+                        completedResults.Add(copy);
                     }
                 }
             }
@@ -1946,20 +1848,21 @@ public sealed partial class FileService
         IEnumerable<string> paths,
         bool recycle,
         IntPtr ownerHandle,
-        Action<ShellDeleteOutcome>? onOutcome)
+        Action<ShellDeleteOutcome>? onOutcome,
+        bool requireAllSources = false,
+        Func<string, bool>? verifyBeforeRecycle = null)
     {
         return await DeleteEntriesWithShellCoreAsync(
-            paths,
-            recycle,
-            ownerHandle,
-            onOutcome);
+            paths, recycle, ownerHandle, onOutcome, requireAllSources, verifyBeforeRecycle);
     }
 
     private async Task<IReadOnlySet<string>> DeleteEntriesWithShellCoreAsync(
         IEnumerable<string> paths,
         bool recycle,
         IntPtr ownerHandle,
-        Action<ShellDeleteOutcome>? onOutcome)
+        Action<ShellDeleteOutcome>? onOutcome,
+        bool requireAllSources = false,
+        Func<string, bool>? verifyBeforeRecycle = null)
     {
         ArgumentNullException.ThrowIfNull(paths);
         if (ownerHandle == IntPtr.Zero)
@@ -1984,7 +1887,7 @@ public sealed partial class FileService
                 normalizedPaths,
                 ownerHandle,
                 allowUndo: recycle,
-                onOutcome));
+                onOutcome, requireAllSources, verifyBeforeRecycle: verifyBeforeRecycle));
     }
 
     private static bool DeleteEntryWithShell(
@@ -1999,26 +1902,33 @@ public sealed partial class FileService
         return deletedPaths.Contains(path);
     }
 
+    internal static string[] SelectShellDeletePaths(
+        IReadOnlyList<string> paths, bool requireAllSources, HashSet<string> completedPaths)
+    {
+        var existing = new List<string>(paths.Count);
+        foreach (string path in paths)
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+                existing.Add(path);
+            else if (requireAllSources)
+                throw new FileNotFoundException("A dropped item is no longer available.", path);
+            else
+                completedPaths.Add(path);
+        }
+        return existing.ToArray();
+    }
+
     private static IReadOnlySet<string> DeleteEntriesWithShell(
         IReadOnlyList<string> paths,
         IntPtr ownerHandle,
         bool allowUndo,
-        Action<ShellDeleteOutcome>? onOutcome = null)
+        Action<ShellDeleteOutcome>? onOutcome = null,
+        bool requireAllSources = false,
+        ManagedFolderCloseTarget? managedFolder = null,
+        Func<string, bool>? verifyBeforeRecycle = null)
     {
         var completedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string[] existingPaths = paths
-            .Where(path =>
-                File.Exists(path) ||
-                Directory.Exists(path))
-            .ToArray();
-        foreach (string path in paths)
-        {
-            if (!existingPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
-            {
-                completedPaths.Add(path);
-            }
-        }
-
+        string[] existingPaths = SelectShellDeletePaths(paths, requireAllSources, completedPaths);
         if (existingPaths.Length == 0)
         {
             onOutcome?.Invoke(new ShellDeleteOutcome(
@@ -2052,7 +1962,8 @@ public sealed partial class FileService
             existingPaths,
             ownerHandle,
             flags,
-            allowUndo);
+            allowUndo,
+            managedFolder, verifyBeforeRecycle);
         foreach (string deleted in outcome.DeletedPaths)
         {
             completedPaths.Add(deleted);
@@ -3164,7 +3075,9 @@ public sealed partial class FileService
         /// </summary>
         RequiresOpenWithPicker,
 
-        Failed
+        Failed,
+        ShortcutWorkingDirectoryTooLong,
+        LongShortcutLaunchFailed
     }
 
     /// <summary>

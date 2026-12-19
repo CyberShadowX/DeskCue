@@ -1,5 +1,9 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using DeskCue.Platform;
+using Windows.ApplicationModel;
+using Windows.Storage.Streams;
 
 namespace DeskCue.Helpers;
 
@@ -16,15 +20,19 @@ public sealed class OpenWithHandlerEntry : IDisposable
 
     internal OpenWithHandlerEntry(
         IntPtr handler,
+        string assocName,
         string displayName,
         string? iconSourcePath,
         int iconSourceIndex)
     {
         _handler = handler;
+        AssocName = assocName;
         UiName = displayName;
         IconSourcePath = iconSourcePath;
         IconSourceIndex = iconSourceIndex;
     }
+
+    public string AssocName { get; }
 
     public string UiName { get; }
 
@@ -36,8 +44,8 @@ public sealed class OpenWithHandlerEntry : IDisposable
 
     /// <summary>
     /// Opens <paramref name="filePath"/> with this application through the
-    /// Shell (works for desktop and store applications). Must be called on
-    /// the UI thread from a user gesture.
+    /// Shell (works for desktop and store applications). Must run on the same STA
+    /// that enumerated the handler, in response to a user gesture.
     /// </summary>
     public bool TryInvoke(string filePath)
     {
@@ -45,6 +53,8 @@ public sealed class OpenWithHandlerEntry : IDisposable
         {
             return false;
         }
+
+        if (IsolatedShellLaunch.InvokeHandler(filePath, AssocName) is bool invoked) return invoked;
 
         if (!ShellOpenWithInterop.TryCreateDataObjectForPath(
                 filePath,
@@ -55,8 +65,6 @@ public sealed class OpenWithHandlerEntry : IDisposable
 
         try
         {
-            using IDisposable? childScope =
-                DeskCue.Services.ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope();
             _ = Win32Helper.AllowSetForegroundWindow(uint.MaxValue);
             int hr = ShellOpenWithInterop.HandlerInvoke(_handler, dataObject);
             if (hr < 0)
@@ -98,9 +106,230 @@ public sealed class OpenWithHandlerEntry : IDisposable
 /// association APIs (SHAssocEnumHandlers); the full classic Shell menu with
 /// third-party handlers still belongs to <see cref="ShellContextMenuProxy"/>.
 /// </summary>
+public readonly record struct CachedOpenWithAppDescriptor(
+    string AssocName,
+    string UiName,
+    string? IconSourcePath,
+    int IconSourceIndex);
+
 public static class ShellOpenWithHelper
 {
     private const int MaxEntries = 12;
+    private const int MaxCachedExtensions = 64;
+    private const long ExtensionCacheTtlMs = 60_000;
+
+    private readonly record struct CachedExtensionEntry(
+        long ExpiresAtTick64,
+        IReadOnlyList<CachedOpenWithAppDescriptor> Descriptors);
+
+    private static readonly Lock s_descriptorCacheLock = new();
+    private static readonly Dictionary<string, CachedExtensionEntry> s_descriptorCache =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static string s_cachedCultureName = string.Empty;
+
+    public static void InvalidateCache()
+    {
+        lock (s_descriptorCacheLock)
+        {
+            s_descriptorCache.Clear();
+            s_cachedCultureName = string.Empty;
+        }
+    }
+
+    public static IReadOnlyList<CachedOpenWithAppDescriptor> GetRecommendedAppDescriptors(
+        string filePath)
+    {
+        string? extension = Path.GetExtension(filePath);
+        if (string.IsNullOrEmpty(extension))
+        {
+            return [];
+        }
+
+        string activeCulture = CultureInfo.CurrentUICulture.Name;
+        long now = Environment.TickCount64;
+        lock (s_descriptorCacheLock)
+        {
+            if (!string.Equals(s_cachedCultureName, activeCulture, StringComparison.Ordinal))
+            {
+                s_descriptorCache.Clear();
+                s_cachedCultureName = activeCulture;
+            }
+            else if (s_descriptorCache.TryGetValue(extension, out CachedExtensionEntry cached) &&
+                     now < cached.ExpiresAtTick64)
+            {
+                return cached.Descriptors;
+            }
+        }
+
+        IReadOnlyList<OpenWithHandlerEntry> liveEntries = GetRecommendedApps(filePath);
+        CachedOpenWithAppDescriptor[] descriptors;
+        try
+        {
+            if (liveEntries.Count == 0)
+            {
+                descriptors = [];
+            }
+            else
+            {
+                descriptors = new CachedOpenWithAppDescriptor[liveEntries.Count];
+                for (int i = 0; i < liveEntries.Count; i++)
+                {
+                    OpenWithHandlerEntry entry = liveEntries[i];
+                    descriptors[i] = new CachedOpenWithAppDescriptor(
+                        entry.AssocName,
+                        entry.UiName,
+                        entry.IconSourcePath,
+                        entry.IconSourceIndex);
+                }
+            }
+        }
+        finally
+        {
+            foreach (OpenWithHandlerEntry entry in liveEntries)
+            {
+                entry.Dispose();
+            }
+        }
+
+        lock (s_descriptorCacheLock)
+        {
+            if (!string.Equals(s_cachedCultureName, activeCulture, StringComparison.Ordinal))
+            {
+                s_descriptorCache.Clear();
+                s_cachedCultureName = activeCulture;
+            }
+            else if (s_descriptorCache.Count >= MaxCachedExtensions)
+            {
+                s_descriptorCache.Clear();
+            }
+
+            s_descriptorCache[extension] = new CachedExtensionEntry(
+                now + ExtensionCacheTtlMs,
+                descriptors);
+        }
+
+        return descriptors;
+    }
+
+    public static bool TryInvokeRecommendedApp(string filePath, string uiName) =>
+        TryInvokeRecommendedApp(filePath, string.Empty, uiName);
+
+    public static bool TryInvokeRecommendedApp(string filePath, string assocName, string uiName)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) ||
+            (string.IsNullOrWhiteSpace(assocName) && string.IsNullOrWhiteSpace(uiName)))
+        {
+            return false;
+        }
+
+        IReadOnlyList<OpenWithHandlerEntry> liveEntries = GetRecommendedApps(filePath);
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(assocName))
+            {
+                foreach (OpenWithHandlerEntry entry in liveEntries)
+                {
+                    if (string.Equals(entry.AssocName, assocName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return entry.TryInvoke(filePath);
+                    }
+                }
+            }
+
+            foreach (OpenWithHandlerEntry entry in liveEntries)
+            {
+                if (string.Equals(entry.UiName, uiName, StringComparison.CurrentCulture))
+                {
+                    return entry.TryInvoke(filePath);
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            foreach (OpenWithHandlerEntry entry in liveEntries)
+            {
+                entry.Dispose();
+            }
+        }
+    }
+
+    public static async Task<byte[]?> ResolveDescriptorIconPngBytesAsync(
+        CachedOpenWithAppDescriptor descriptor,
+        int targetPixelSize)
+    {
+        targetPixelSize = Math.Clamp(targetPixelSize, 16, 64);
+        string? resolvedPath = ShellOpenWithInterop.TryResolveIndirectResourceString(descriptor.IconSourcePath);
+        if (!string.IsNullOrWhiteSpace(resolvedPath))
+        {
+            try
+            {
+                if ((resolvedPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
+                     resolvedPath.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                     resolvedPath.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                     resolvedPath.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase)) &&
+                    File.Exists(resolvedPath))
+                {
+                    long len = new FileInfo(resolvedPath).Length;
+                    if (len > 0 && len <= 2 * 1024 * 1024)
+                    {
+                        return await File.ReadAllBytesAsync(resolvedPath).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                var extracted = IconHelper.GetIndexedIconPngBytes(
+                    resolvedPath, descriptor.IconSourceIndex, targetPixelSize);
+                if (extracted is { Length: > 0 }) return extracted;
+            }
+            catch { /* The registered icon may point to an obsolete app version. */ }
+        }
+
+        if (!string.IsNullOrWhiteSpace(descriptor.AssocName) &&
+            descriptor.AssocName.Contains('!', StringComparison.Ordinal))
+        {
+            try
+            {
+                AppInfo? appInfo = AppInfo.GetFromAppUserModelId(descriptor.AssocName);
+                AppDisplayInfo? displayInfo = appInfo?.DisplayInfo;
+                if (displayInfo is not null)
+                {
+                    RandomAccessStreamReference logoRef = displayInfo.GetLogo(
+                        new Windows.Foundation.Size(targetPixelSize, targetPixelSize));
+                    using IRandomAccessStreamWithContentType stream = await logoRef.OpenReadAsync();
+                    if (stream.Size > 0 && stream.Size <= 2 * 1024 * 1024)
+                    {
+                        byte[] buffer = new byte[(int)stream.Size];
+                        var result = await stream.ReadAsync(buffer.AsBuffer(), (uint)buffer.Length, InputStreamOptions.None);
+                        if (result.Length > 0) return result.ToArray();
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // For Win32 handlers GetName can return the full executable path
+        // even when GetIconLocation fails. Never resolve a bare name via PATH.
+        string? executable = descriptor.AssocName?.Trim().Trim('"');
+        if (!string.IsNullOrEmpty(executable) && Path.IsPathFullyQualified(executable) &&
+            executable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+            !executable.StartsWith(@"\\", StringComparison.Ordinal) &&
+            (descriptor.IconSourceIndex != 0 || !string.Equals(executable, resolvedPath, StringComparison.OrdinalIgnoreCase)))
+        {
+            try { return IconHelper.GetIndexedIconPngBytes(executable, 0, targetPixelSize); }
+            catch { /* Keep the app placeholder. */ }
+        }
+
+        return null;
+    }
 
     public static IReadOnlyList<OpenWithHandlerEntry> GetRecommendedApps(
         string filePath)
@@ -184,6 +413,14 @@ public static class ShellOpenWithHelper
             return null;
         }
 
+        string assocName = string.Empty;
+        if (ShellOpenWithInterop.HandlerGetName(
+                handlerPtr,
+                out IntPtr assocPtr) >= 0)
+        {
+            assocName = PtrToStringOrNull(assocPtr) ?? string.Empty;
+        }
+
         string? iconPath = null;
         int iconIndex = 0;
         if (ShellOpenWithInterop.HandlerGetIconLocation(
@@ -191,17 +428,21 @@ public static class ShellOpenWithHelper
                 out IntPtr iconPtr,
                 out iconIndex) >= 0)
         {
-            // No icon location is fine; the entry stays text-only.
+            // An executable path or app user model ID can also provide the icon.
             iconPath = PtrToStringOrNull(iconPtr);
         }
 
-        if (!seen.Add(displayName))
+        string dedupKey = string.IsNullOrEmpty(assocName)
+            ? displayName
+            : $"{assocName}\u001F{displayName}";
+        if (!seen.Add(dedupKey))
         {
             return null;
         }
 
         return new OpenWithHandlerEntry(
             handlerPtr,
+            assocName,
             displayName,
             iconPath,
             iconIndex);
@@ -242,9 +483,8 @@ public static class ShellOpenWithHelper
 
         try
         {
-            return ShellOpenWithInterop.TryShowOpenAsDialog(
-                ownerWindow,
-                filePath);
+            return IsolatedShellLaunch.ChooseApp(ownerWindow, filePath) ??
+                ShellOpenWithInterop.TryShowOpenAsDialog(ownerWindow, filePath);
         }
         catch (Exception ex)
         {

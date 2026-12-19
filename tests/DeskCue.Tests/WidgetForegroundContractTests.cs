@@ -72,7 +72,7 @@ public sealed class WidgetForegroundContractTests
     {
         Assert.Contains(
             "WidgetForegroundMenuBuilder.Create",
-            Read("src/DeskCue/Views/ContentWidgetWindow.Commands.cs"),
+            Read("src/DeskCue/Views/ContentWidgetWindow.AppearancePanel.cs"),
             StringComparison.Ordinal);
     }
 
@@ -327,6 +327,23 @@ public sealed class WidgetForegroundContractTests
         string clipboardCode = Read("src/DeskCue/Controls/WidgetContents/ClipboardWidgetContent.xaml.cs");
         Assert.Contains("ElementTheme popoverTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(this);", clipboardCode, StringComparison.Ordinal);
         Assert.Contains("NeutralInteractionBrush.ResolveThemedResource(\"TextFillColorSecondaryBrush\", popoverTheme)", clipboardCode, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void InlineRenameTextBox_BindsFocusAndNormalBackgroundsToOverlayInputSurface()
+    {
+        string appXaml = Read("src/DeskCue/App.xaml");
+        string contentWindowXaml = Read("src/DeskCue/Views/ContentWidgetWindow.xaml");
+
+        int renameStart = appXaml.IndexOf("x:Key=\"WidgetInlineRenameTextBoxStyle\"", StringComparison.Ordinal);
+        Assert.True(renameStart >= 0);
+        int renameEnd = appXaml.IndexOf("</Style>", renameStart, StringComparison.Ordinal);
+        string renameStyle = appXaml.Substring(renameStart, renameEnd - renameStart);
+        Assert.Contains("WidgetOverlayInputSurfaceBrush", renameStyle, StringComparison.Ordinal);
+
+        Assert.Contains("x:Key=\"TextControlBackground\"", contentWindowXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Key=\"TextControlBackgroundPointerOver\"", contentWindowXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Key=\"TextControlBackgroundFocused\"", contentWindowXaml, StringComparison.Ordinal);
     }
 
     private static string Read(string relativePath) =>

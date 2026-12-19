@@ -64,12 +64,12 @@ public sealed class DeskCueDataPathIsolationTests
         var service = new DeskCueDataPathService(rootPath: null, isMicrosoftStore: store,
             localAppDataPath: localAppData, userProfilePath: profile, deferStoreMigration: true);
 
-        Assert.Equal(store ? Path.Combine(profile, "DeskCue", ".appdata") : Path.Combine(localAppData, "DeskCue"),
+        Assert.Equal(store ? Path.Combine(profile, ".deskcue") : Path.Combine(localAppData, "DeskCue"),
             service.RootPath);
         Assert.False(service.IsDevelopmentRoot);
         Assert.Equal("DeskCue_Activate_Event_0F10D29D", service.ActivationEventName);
         Assert.Equal("DeskCue_SingleInstance_Mutex_0F10D29D", service.SingleInstanceMutexName);
-        Assert.Equal(store ? Path.Combine(profile, "DeskCue", ".appdata-recovery") : Path.Combine(localAppData, "DeskCue-Recovery"),
+        Assert.Equal(store ? Path.Combine(profile, ".deskcue-recovery") : Path.Combine(localAppData, "DeskCue-Recovery"),
             service.RecoveryDirectory);
         var before = DeskCueDataPathService.Current;
         Assert.Throws<ArgumentException>(() => DeskCueDataPathService.SetTestPaths(service));

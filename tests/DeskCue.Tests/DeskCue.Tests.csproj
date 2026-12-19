@@ -70,8 +70,12 @@
     Name="BuildDeskCueNativeTestModule"
     BeforeTargets="CoreCompile"
     DependsOnTargets="ResolveProjectReferences"
+    Condition="'$(DesignTimeBuild)' != 'true'"
     Inputs="$(MSBuildAllProjects);@(DeskCueNativeTestInput)"
     Outputs="$(DeskCueNativeTestDll);$(DeskCueNativeTestPdb)">
+    <Error
+      Condition="'$(DeskCueNativeTestPlatform)' != 'x64' and '$(DeskCueNativeTestPlatform)' != 'ARM64'"
+      Text="DeskCue test native platform must be x64 or ARM64." />
     <Error
       Condition="'$(DeskCueRustCrtLinkage)' != 'Dynamic' and '$(DeskCueRustCrtLinkage)' != 'Static'"
       Text="DeskCue test Rust CRT linkage must be Dynamic or Static." />
@@ -82,7 +86,8 @@
   <Target
     Name="CopyDeskCueNativeTestModule"
     AfterTargets="Build"
-    DependsOnTargets="BuildDeskCueNativeTestModule">
+    DependsOnTargets="BuildDeskCueNativeTestModule"
+    Condition="'$(DesignTimeBuild)' != 'true'">
     <Copy
       SourceFiles="$(DeskCueNativeTestDll);$(DeskCueNativeTestPdb)"
       DestinationFolder="$(OutDir)"
@@ -95,6 +100,7 @@
     Name="BuildDeskCueQjsTestModule"
     BeforeTargets="CoreCompile"
     DependsOnTargets="ResolveProjectReferences"
+    Condition="'$(DesignTimeBuild)' != 'true'"
     Inputs="$(MSBuildAllProjects);@(DeskCueQjsTestInput)"
     Outputs="$(DeskCueQjsTestDll);$(DeskCueQjsTestPdb)">
     <Exec
@@ -104,7 +110,8 @@
   <Target
     Name="CopyDeskCueQjsTestModule"
     AfterTargets="Build"
-    DependsOnTargets="BuildDeskCueQjsTestModule">
+    DependsOnTargets="BuildDeskCueQjsTestModule"
+    Condition="'$(DesignTimeBuild)' != 'true'">
     <Copy
       SourceFiles="$(DeskCueQjsTestDll);$(DeskCueQjsTestPdb)"
       DestinationFolder="$(OutDir)"
@@ -115,7 +122,8 @@
 
   <Target
     Name="CopyDeskCueWinRtDispatcherNativeRuntime"
-    AfterTargets="Build">
+    AfterTargets="Build"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(PkgMicrosoft_WindowsAppSDK_InteractiveExperiences)' != ''">
     <PropertyGroup>
       <_DeskCueInteractiveExperiencesNativeDir>$(PkgMicrosoft_WindowsAppSDK_InteractiveExperiences)\runtimes-framework\$(_DeskCueEffectiveTestRid)\native</_DeskCueInteractiveExperiencesNativeDir>
     </PropertyGroup>
@@ -129,6 +137,15 @@
       SkipUnchangedFiles="true">
       <Output TaskParameter="DestinationFiles" ItemName="FileWrites" />
     </Copy>
+  </Target>
+
+  <Target Name="CopyShellLaunchHostForTests" AfterTargets="Build"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueShellThumbnailProxy)' != 'false'">
+    <ItemGroup>
+      <_ShellHost Include="%(ReferenceCopyLocalPaths.RootDir)%(ReferenceCopyLocalPaths.Directory)DeskCue.ThumbnailProxy.exe"
+                  Condition="'%(ReferenceCopyLocalPaths.Filename)%(ReferenceCopyLocalPaths.Extension)' == 'DeskCue.dll'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_ShellHost)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 
 </Project>

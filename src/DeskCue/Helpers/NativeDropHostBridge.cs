@@ -54,6 +54,7 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
     private readonly Win32Helper.SubclassProc _subclassProc;
     private DispatcherQueueTimer? _registrationTimer;
     private int _registrationAttempts;
+    private IntPtr _lastFilteredChildBridgeHwnd;
     private bool _subclassInstalled;
     private bool _disposed;
 
@@ -164,12 +165,12 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
         }
     }
 
-    internal static FileDropIntent? CaptureLegacyDropFilesForcedIntent(bool stagedTemporary)
+    internal static FileDropIntent? CaptureLegacyDropFilesForcedIntent()
     {
         bool ctrl = Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Control);
         bool shift = Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Shift);
         bool alt = Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Menu);
-        if (!stagedTemporary && (alt || (ctrl && shift)))
+        if (alt || (ctrl && shift))
         {
             return FileDropIntent.Shortcut;
         }
@@ -179,12 +180,12 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
             return FileDropIntent.Copy;
         }
 
-        if (shift && !ctrl && !stagedTemporary)
+        if (shift && !ctrl)
         {
             return FileDropIntent.Move;
         }
 
-        return stagedTemporary ? FileDropIntent.Copy : null;
+        return null;
     }
 
     internal static bool IsDuplicateOfRecentNativeDrop(
@@ -216,6 +217,39 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
     internal static bool ShouldSkipOleDropTargetForUipiFallback() =>
         ShellUnelevatedLaunch.ShouldRestartAtShellIntegrity();
 
+    /// <summary>
+    /// On Windows 11+, WinUI 3's XAML <c>CoreDragDropManager</c> routes through DWM
+    /// visual drop targets (<c>IDragDropManagerInterop</c>), so registering
+    /// <see cref="NativeDropTarget"/> on <c>DesktopChildSiteBridge</c> coexists cleanly
+    /// with XAML <c>AllowDrop</c>. On Windows 10, WinUI's <c>DataExchange!CDropTargetAdapter</c>
+    /// relies on the single per-HWND <c>ole32!RegisterDragDrop</c> slot on
+    /// <c>DesktopChildSiteBridge</c>; claiming that child HWND first starves every
+    /// in-window XAML <c>AllowDrop</c> handler (Todo/QuickCapture reorder, tab drops,
+    /// cross-widget item drags). Keep <c>DesktopChildSiteBridge</c> reserved for WinUI on
+    /// Windows 10 unless registration is explicitly forced for diagnostics.
+    /// </summary>
+    internal static bool ShouldRegisterChildBridgeDropTarget(
+        bool? isWindows11OrLaterOverride = null,
+        bool? useWin10NativeShellOverride = null)
+    {
+        bool isWin11 = isWindows11OrLaterOverride ??
+            WindowsCompatibilityService.IsWindows11OrLater;
+        if (isWin11)
+        {
+            return true;
+        }
+
+        return useWin10NativeShellOverride ??
+            ForceChildBridgeRegistration;
+    }
+
+    // Legacy diagnostics can override registration of the child drop target.
+    // They do not change the source of an outbound drag.
+    internal static bool ForceChildBridgeRegistration =>
+        Environment.GetEnvironmentVariable("DESKCUE_FORCE_WIN10_SHELL_DRAG") == "1" &&
+        Environment.GetEnvironmentVariable("DESKCUE_DISABLE_WIN10_SHELL_DRAG") != "1" &&
+        !DragDropPermissionService.IsCurrentProcessElevatedCached();
+
     private void InstallTargets()
     {
         if (_disposed || !Win32Helper.IsWindow(_hostWindowHandle))
@@ -225,13 +259,17 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
 
         PruneDestroyedTargets();
         IReadOnlyList<IntPtr> windows = EnumerateDropWindowHandles();
+        IntPtr liveChildBridge = IntPtr.Zero;
         foreach (IntPtr childWindow in windows)
         {
             if (childWindow != _hostWindowHandle)
             {
+                liveChildBridge = childWindow;
                 Win32Helper.AllowShellDragDropMessageFilterOnly(childWindow);
             }
         }
+
+        _lastFilteredChildBridgeHwnd = liveChildBridge;
 
         if (ShouldSkipOleDropTargetForUipiFallback())
         {
@@ -241,10 +279,15 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
             return;
         }
 
-        bool replaceExistingChildBridge = Services.DragDrop.OutboundDragRoutePolicy
-            .ShouldUseWin10NativeShellForProcess();
+        bool registerChildBridge = ShouldRegisterChildBridgeDropTarget();
+        bool replaceExistingChildBridge = ForceChildBridgeRegistration;
         foreach (IntPtr targetWindow in windows)
         {
+            if (targetWindow != _hostWindowHandle && !registerChildBridge)
+            {
+                continue;
+            }
+
             bool replaceExisting = replaceExistingChildBridge && targetWindow != _hostWindowHandle;
             if (_targets.TryGetValue(targetWindow, out NativeDropTarget? existing))
             {
@@ -292,9 +335,11 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
 
     private bool HasRegisteredContentBridgeTarget()
     {
-        if (ShouldSkipOleDropTargetForUipiFallback())
+        if (ShouldSkipOleDropTargetForUipiFallback() ||
+            !ShouldRegisterChildBridgeDropTarget())
         {
-            return true;
+            return _lastFilteredChildBridgeHwnd != IntPtr.Zero &&
+                   Win32Helper.IsWindow(_lastFilteredChildBridgeHwnd);
         }
 
         foreach ((IntPtr window, NativeDropTarget target) in _targets)
@@ -348,6 +393,7 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
     {
         if (message == Win32Helper.WM_DROPFILES && !_disposed)
         {
+            var releaseIntent = CaptureLegacyDropFilesForcedIntent();
             IReadOnlyList<string> paths =
                 Win32Helper.GetDroppedFilePathsAndScreenPoint(
                     (IntPtr)wParam,
@@ -365,7 +411,7 @@ internal sealed class NativeDropHostBridge : INativeDropHostBridge
                         out IReadOnlyList<DroppedItemOriginKind> itemOrigins,
                         out bool stagedAny,
                         out int skippedCount);
-                FileDropIntent? forcedIntent = CaptureLegacyDropFilesForcedIntent(stagedAny);
+                FileDropIntent? forcedIntent = stagedAny ? FileDropIntent.Copy : releaseIntent;
                 var payload = new LegacyDropFilesPayload(
                     stagedPaths,
                     itemOrigins,

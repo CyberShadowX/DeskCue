@@ -28,7 +28,7 @@ public sealed partial class ContentWidgetWindow
         TimeSpan.FromMilliseconds(450);
     private bool _groupKeyboardTabGestureActive;
     private DateTimeOffset _lastGroupKeyboardSwitchAt;
-    private readonly Dictionary<string, (DateTime LastWriteUtc, bool Accepts)>
+    private readonly Dictionary<string, (DateTime LastWriteUtc, bool AcceptsFiles, CustomWidgetManifest? Manifest)>
         _customMemberFileDropCache = new(StringComparer.Ordinal);
 
     private static bool IsSelfWidgetDrag(DataPackageView dataView, string targetWidgetId)
@@ -101,12 +101,13 @@ public sealed partial class ContentWidgetWindow
                 : DataPackageOperation.None;
             if (DeskCueDragData.HasDroppedFiles(e.DataView))
             {
-                bool isInternalFileDrag =
-                    DeskCueDragData.IsInternalFileDrag(e.DataView);
-                e.DragUIOverride.IsContentVisible = isInternalFileDrag;
-                e.DragUIOverride.IsGlyphVisible = isInternalFileDrag;
-                e.DragUIOverride.IsCaptionVisible = isInternalFileDrag;
-                e.DragUIOverride.Caption = isInternalFileDrag
+                bool showXamlOverride =
+                    DeskCueDragData.IsInternalFileDrag(e.DataView) ||
+                    !HasActiveNativeShellDragWindow;
+                e.DragUIOverride.IsContentVisible = showXamlOverride;
+                e.DragUIOverride.IsGlyphVisible = showXamlOverride;
+                e.DragUIOverride.IsCaptionVisible = showXamlOverride;
+                e.DragUIOverride.Caption = showXamlOverride
                     ? App.Current.LocalizationService.T(
                         "Widget.Compact.TodoDropHint")
                     : string.Empty;
@@ -126,8 +127,11 @@ public sealed partial class ContentWidgetWindow
 
         if (CurrentContent is CustomWidgetContentAdapter custom)
         {
-            e.AcceptedOperation = custom.CanImportExternalDrop(e.DataView)
-                ? DeskCueDragData.GetFileAssociationOperation(e.DataView, e.AllowedOperations)
+            e.AcceptedOperation = custom.TryNegotiateExternalDrop(
+                    e.DataView,
+                    e.AllowedOperations,
+                    out DataPackageOperation customOp)
+                ? customOp
                 : DataPackageOperation.None;
             e.Handled = true;
             return;
@@ -237,8 +241,11 @@ public sealed partial class ContentWidgetWindow
             {
                 e.Handled = true;
                 MarkXamlDropClaimed(e.DataView);
-                e.AcceptedOperation = await custom.ImportExternalDropAsync(e.DataView)
-                    ? DeskCueDragData.GetFileAssociationDropCompletionOperation(e.DataView, allowedOperations, Config.Id)
+                (bool handled, bool wasFileDrop) = await custom.ImportExternalDropDetailedAsync(e.DataView);
+                e.AcceptedOperation = handled
+                    ? wasFileDrop
+                        ? DeskCueDragData.GetFileAssociationDropCompletionOperation(e.DataView, allowedOperations, Config.Id)
+                        : DataPackageOperation.Copy
                     : DataPackageOperation.None;
             }
             else if (CurrentContent is ClipboardWidgetContentAdapter clipboard)
@@ -293,8 +300,7 @@ public sealed partial class ContentWidgetWindow
             WidgetKind.Clipboard => DeskCueDragData.HasDroppedFiles(dataView) ||
                 dataView.Contains(StandardDataFormats.WebLink) ||
                 dataView.Contains(StandardDataFormats.Text),
-            WidgetKind.Custom => DeskCueDragData.HasDroppedFiles(dataView) &&
-                DoesCustomGroupMemberAcceptFileDrops(memberWidgetId),
+            WidgetKind.Custom => DoesCustomGroupMemberAcceptDrag(memberWidgetId, dataView),
             _ => false,
         };
     }
@@ -319,6 +325,26 @@ public sealed partial class ContentWidgetWindow
         };
     }
 
+    private bool DoesCustomGroupMemberAcceptDrag(string memberWidgetId, DataPackageView dataView)
+    {
+        const DataPackageOperation anyOps =
+            DataPackageOperation.Copy | DataPackageOperation.Move | DataPackageOperation.Link;
+        if (CurrentContent is CustomWidgetContentAdapter activeCustom &&
+            string.Equals(activeCustom.WidgetId, memberWidgetId, StringComparison.Ordinal))
+        {
+            return activeCustom.ViewModel.CanAcceptExternalDataPackage(dataView, anyOps, out _);
+        }
+
+        if (_cachedGroupContents.TryGetValue(memberWidgetId, out Contracts.IWidgetContent? cached) &&
+            cached is CustomWidgetContentAdapter cachedCustom)
+        {
+            return cachedCustom.ViewModel.CanAcceptExternalDataPackage(dataView, anyOps, out _);
+        }
+
+        return TryGetCachedCustomGroupMemberManifest(memberWidgetId, out CustomWidgetManifest? manifest) &&
+            ViewModels.CustomWidgetViewModel.CanManifestAcceptDataPackage(manifest, dataView, anyOps, out _);
+    }
+
     private bool DoesCustomGroupMemberAcceptFileDrops(string memberWidgetId)
     {
         if (CurrentContent is CustomWidgetContentAdapter activeCustom &&
@@ -333,6 +359,16 @@ public sealed partial class ContentWidgetWindow
             return cachedCustom.ViewModel.AcceptsFileDrops;
         }
 
+        return TryGetCachedCustomGroupMemberManifest(memberWidgetId, out _) &&
+            _customMemberFileDropCache.TryGetValue(memberWidgetId, out var entry) &&
+            entry.AcceptsFiles;
+    }
+
+    private bool TryGetCachedCustomGroupMemberManifest(
+        string memberWidgetId,
+        out CustomWidgetManifest? manifest)
+    {
+        manifest = null;
         try
         {
             var store = new CustomWidgetDataStore(memberWidgetId, createDirectory: false);
@@ -346,13 +382,16 @@ public sealed partial class ContentWidgetWindow
             if (_customMemberFileDropCache.TryGetValue(memberWidgetId, out var cachedEntry) &&
                 cachedEntry.LastWriteUtc == writeUtc)
             {
-                return cachedEntry.Accepts;
+                manifest = cachedEntry.Manifest;
+                return manifest is not null;
             }
 
             string rawJson = File.ReadAllText(manifestPath);
-            bool accepts = ViewModels.CustomWidgetViewModel.DoesManifestJsonAcceptFileDrops(rawJson);
-            _customMemberFileDropCache[memberWidgetId] = (writeUtc, accepts);
-            return accepts;
+            CustomWidgetParseResult parsed = CustomWidgetManifestParser.Parse(rawJson);
+            manifest = parsed.Manifest;
+            bool acceptsFiles = ViewModels.CustomWidgetViewModel.DoesManifestAcceptFileDrops(manifest);
+            _customMemberFileDropCache[memberWidgetId] = (writeUtc, acceptsFiles, manifest);
+            return manifest is not null;
         }
         catch
         {
@@ -539,6 +578,7 @@ public sealed partial class ContentWidgetWindow
                 using DroppedFileBatch batch = await DeskCueDragData.TryGetDroppedFilesAsync(e.DataView);
                 if (batch.Files.Count == 0)
                 {
+                    if (batch.SkippedCount > 0) file.NotifyUnavailableDrop();
                     e.AcceptedOperation = DataPackageOperation.None;
                     return;
                 }
@@ -612,8 +652,11 @@ public sealed partial class ContentWidgetWindow
 
             if (CurrentContent is CustomWidgetContentAdapter custom)
             {
-                e.AcceptedOperation = await custom.ImportExternalDropAsync(e.DataView)
-                    ? DeskCueDragData.GetFileAssociationDropCompletionOperation(e.DataView, allowedOperations, Config.Id)
+                (bool handled, bool wasFileDrop) = await custom.ImportExternalDropDetailedAsync(e.DataView);
+                e.AcceptedOperation = handled
+                    ? wasFileDrop
+                        ? DeskCueDragData.GetFileAssociationDropCompletionOperation(e.DataView, allowedOperations, Config.Id)
+                        : DataPackageOperation.Copy
                     : DataPackageOperation.None;
                 return;
             }
@@ -648,6 +691,16 @@ public sealed partial class ContentWidgetWindow
 
     private async void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (!e.Handled && e.Key == Windows.System.VirtualKey.G &&
+            Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control) &&
+            Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Shift) &&
+            !Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Menu) &&
+            !IsTitleEditorActive && !HasBlockingFlyoutOpen() && ShowGridSizeEditor())
+        {
+            e.Handled = true;
+            return;
+        }
+
         if (CurrentContent is FileWidgetContentAdapter fileSurface &&
             await fileSurface.TryHandleClipboardShortcutAsync(e))
         {
@@ -710,7 +763,7 @@ public sealed partial class ContentWidgetWindow
 
     private void TitleBarGrid_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (IsGroupNavigationInput(e.OriginalSource))
+        if (IsGroupNavigationInput(e.OriginalSource) || IsFileCloseButtonSource(e.OriginalSource))
         {
             return;
         }
@@ -737,8 +790,14 @@ public sealed partial class ContentWidgetWindow
             // into a drag before the unit landed.
             IntPtr foregroundAtEnqueue = Win32Helper.GetForegroundWindow();
             IntPtr windowHandle = HWnd;
+            long generation = WindowInteractionGeneration;
             UiDispatch.PostAfterCallback(() =>
             {
+                if (!IsCurrentWindowInteraction(generation))
+                {
+                    return;
+                }
+
                 // The drag guard gates on real movement: IsDragging is set
                 // synchronously by BeginWindowDragCore later in THIS press
                 // dispatch, so a bare check would drop the raise forever.
@@ -899,6 +958,9 @@ public sealed partial class ContentWidgetWindow
 
     protected override void OnResizeEnd()
     {
+        string completedDirection = _activeManualResizeDirection;
+        _activeManualResizeDirection = string.Empty;
+
         UpdateResizeChromeForCurrentState();
         if (CurrentContent is IWidgetInteractiveResizeContent resizeContent)
         {
@@ -906,6 +968,32 @@ public sealed partial class ContentWidgetWindow
             resizeContent.CompleteInteractiveResize(
                 Math.Max(1, RootGrid.ActualWidth),
                 Math.Max(1, RootGrid.ActualHeight - titleHeight));
+        }
+
+        if (!IsClosing &&
+            !IsCompactBoundsStateActive &&
+            !IsCompactTransitionActive &&
+            !_isInMultiMemberWidgetGroup &&
+            CurrentContent is CustomWidgetContentAdapter customAdapter &&
+            customAdapter.ViewModel.Manifest.AutoSize.IsHeightAuto)
+        {
+            bool touchedVerticalEdge =
+                completedDirection.Contains("Top", StringComparison.OrdinalIgnoreCase) ||
+                completedDirection.Contains("Bottom", StringComparison.OrdinalIgnoreCase);
+            bool touchedHorizontalEdge =
+                completedDirection.Contains("Left", StringComparison.OrdinalIgnoreCase) ||
+                completedDirection.Contains("Right", StringComparison.OrdinalIgnoreCase);
+
+            if (touchedVerticalEdge)
+            {
+                customAdapter.ViewModel.SetAutoSizeHeightPaused(true, persist: true);
+            }
+            else if (touchedHorizontalEdge && !customAdapter.ViewModel.IsAutoSizeHeightPaused)
+            {
+                ScheduleCustomWidgetWindowResize(new DeskCue.ViewModels.CustomWidgetWindowResizeRequest(
+                    FitHeightToContent: true,
+                    IsDeclarativeAutoSizePass: true));
+            }
         }
 
         if (RestoreDesktopLayerWhenIdle)
@@ -932,6 +1020,12 @@ public sealed partial class ContentWidgetWindow
 
     private void ContentWidgetWindow_Activated(object sender, WindowActivatedEventArgs args)
     {
+        if (!CanProcessWindowInput)
+        {
+            _groupKeyboardTabGestureActive = false;
+            return;
+        }
+
         if (args.WindowActivationState == WindowActivationState.Deactivated)
         {
             _groupKeyboardTabGestureActive = false;
@@ -988,10 +1082,11 @@ public sealed partial class ContentWidgetWindow
 
     private void QueueRestoreDesktopLayerIfForegroundLeavesDeskCue()
     {
+        long generation = WindowInteractionGeneration;
         DispatcherQueue.TryEnqueue(async () =>
         {
             await Task.Delay(80);
-            if (!Visible ||
+            if (!IsCurrentWindowInteraction(generation) ||
                 IsAtDesktopLayer ||
                 IsRaisedFromManager ||
                 ShouldDeferDesktopLayerRestore() ||
@@ -1031,6 +1126,7 @@ public sealed partial class ContentWidgetWindow
 
     private void ShowWithoutActivation(bool persistVisibility)
     {
+        InvalidateWindowInteractions();
         Visible = true;
         SuppressAppWindowCompactVisibilityNotification = true;
         try
@@ -1054,7 +1150,6 @@ public sealed partial class ContentWidgetWindow
     private long _hiddenSinceTickMs = Environment.TickCount64;
     internal bool IsSuspendedForMonitorOcclusion => _isSuspendedForMonitorOcclusion;
     internal long HiddenSinceTickMs => Visible ? 0 : _hiddenSinceTickMs;
-    internal event Action<ContentWidgetWindow>? LongHiddenCleanupElapsed;
 
     private void QueueVisibleContentResume()
     {
@@ -1195,7 +1290,6 @@ public sealed partial class ContentWidgetWindow
                         StringComparison.Ordinal))
                 {
                     _ = ReleaseLongHiddenContentResources();
-                    LongHiddenCleanupElapsed?.Invoke(this);
                 }
                 else
                 {
@@ -1213,6 +1307,7 @@ public sealed partial class ContentWidgetWindow
     internal void SuspendContentForMonitorOcclusion()
     {
         _isSuspendedForMonitorOcclusion = true;
+        WidgetShellControl.SuspendVisualActivity();
         NotifyVisibleContentSuspended();
     }
 
@@ -1222,6 +1317,11 @@ public sealed partial class ContentWidgetWindow
         if (!Visible || IsClosing)
         {
             return;
+        }
+
+        if (!IsHideAnimationRunning)
+        {
+            WidgetShellControl.ResumeVisualActivity();
         }
 
         QueueVisibleContentResume();
@@ -1245,9 +1345,11 @@ public sealed partial class ContentWidgetWindow
     private void DeferDynamicRestingClickRaiseScope()
     {
         IntPtr activatedHandle = HWnd;
+        long generation = WindowInteractionGeneration;
         UiDispatch.PostAfterCallback(() =>
         {
-            if (!Win32Helper.IsWindowInCurrentProcess(activatedHandle) ||
+            if (!IsCurrentWindowInteraction(generation) ||
+                !Win32Helper.IsWindowInCurrentProcess(activatedHandle) ||
                 (IsDragging && HasMovedTitleBarDrag) ||
                 App.Current.WidgetManager is { WidgetsRaisedFromTray: true })
             {

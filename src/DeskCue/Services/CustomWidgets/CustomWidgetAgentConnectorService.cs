@@ -53,7 +53,7 @@ public sealed record AgentBridgeSelfTestResult(
 public static class CustomWidgetAgentConnectorService
 {
     public const string StoreExecutionAlias = "deskcue.exe";
-    public const string PublicGuideUrl = "https://github.com/Tianyu199509/deskbox-agent";
+    public const string PublicGuideUrl = "https://github.com/CyberShadowX/DeskCue/blob/main/deskcue/agent.md";
 
     public static string ResolveDeskCueExecutablePath(
         string? overrideExePath = null,
@@ -189,7 +189,7 @@ public static class CustomWidgetAgentConnectorService
 
                 要求：
                 - 使用该客户端官方支持的方式添加，保留已有配置与其他 MCP 服务，不代写信任记录。
-                - 如果客户端支持 Skill，可从上述仓库安装配套 Skill；Skill 不是必需的。
+                - 如需 Skill，可查看 DeskCue 为当前格子工作区生成的 SKILL.md。无需另行安装。
                 - 没有本机配置权限或需要我在界面操作时，告诉我具体步骤。
                 - 需要刷新、重启或新建会话时说明，不要自行关闭客户端。
 
@@ -209,7 +209,7 @@ public static class CustomWidgetAgentConnectorService
 
             Requirements:
             - Use this client's official configuration mechanism, preserve existing settings and other MCP servers, and do not modify client trust stores directly.
-            - If the client supports Skills, you may install the companion Skill from the repository above; the Skill is optional.
+            - The optional SKILL.md is generated locally in the DeskCue widget workspace. No separate installation is needed.
             - If you lack local configuration permissions or need me to act in the UI, give me exact steps.
             - Let me know if a refresh, restart, or new session is required; do not close the running client yourself.
 
@@ -296,7 +296,7 @@ public static class CustomWidgetAgentConnectorService
         return list;
     }
 
-    public static bool TryLaunchMcpInstallDeepLink(
+    public static async Task<bool> TryLaunchMcpInstallDeepLinkAsync(
         string targetClient,
         string? exePathOverride = null,
         bool? isPackagedOverride = null)
@@ -315,15 +315,7 @@ public static class CustomWidgetAgentConnectorService
 
         try
         {
-            using (ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope())
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = uri,
-                    UseShellExecute = true
-                });
-            }
-            return true;
+            return await ShellLaunchService.OpenProtocolAsync(uri).ConfigureAwait(false);
         }
         catch
         {
@@ -387,6 +379,19 @@ public static class CustomWidgetAgentConnectorService
 
         string json = Encoding.UTF8.GetString(ms.ToArray());
         return $"vscode:mcp/install?{Uri.EscapeDataString(json)}";
+    }
+
+    internal static string BuildCliRegistration(string client, string executable)
+    {
+        string command = string.Equals(executable, StoreExecutionAlias, StringComparison.OrdinalIgnoreCase)
+            ? StoreExecutionAlias : $"\"{executable}\"";
+        return client switch
+        {
+            "claude-code" => $"claude mcp add -s user deskcue -- {command} --mcp",
+            "codex" => $"codex mcp add deskcue -- {command} --mcp",
+            "gemini" => $"gemini mcp add -s user deskcue {command} --mcp",
+            _ => throw new ArgumentOutOfRangeException(nameof(client))
+        };
     }
 
     public static string BuildMcpSnippet(
@@ -471,18 +476,15 @@ public static class CustomWidgetAgentConnectorService
 
             case McpConfigFormat.CliRegistration:
             {
-                string quotedOrAlias = string.Equals(exePath, StoreExecutionAlias, StringComparison.OrdinalIgnoreCase)
-                    ? StoreExecutionAlias
-                    : $"\"{exePath}\"";
                 var sb = new StringBuilder();
                 sb.AppendLine("# Claude Code");
-                sb.AppendLine($"claude mcp add -s user deskcue -- {quotedOrAlias} --mcp");
+                sb.AppendLine(BuildCliRegistration("claude-code", exePath));
                 sb.AppendLine();
                 sb.AppendLine("# OpenAI Codex CLI");
-                sb.AppendLine($"codex mcp add deskcue -- {quotedOrAlias} --mcp");
+                sb.AppendLine(BuildCliRegistration("codex", exePath));
                 sb.AppendLine();
                 sb.AppendLine("# Google Gemini CLI");
-                sb.AppendLine($"gemini mcp add -s user deskcue {quotedOrAlias} --mcp");
+                sb.AppendLine(BuildCliRegistration("gemini", exePath));
                 return sb.ToString().TrimEnd();
             }
 
@@ -617,6 +619,110 @@ public static class CustomWidgetAgentConnectorService
             LastMcpConnectedAtUtc: lastConnectedAt);
     }
 
+    public static IReadOnlyList<DeskCue.Models.StudioReferenceImageAttachment> ReadPersistedDraftReferenceImages(
+        string? workspaceDirectoryOverride = null)
+    {
+        try
+        {
+            StudioDraftSnapshot? draft = null;
+            string? attachmentsDir = null;
+            if (!string.IsNullOrWhiteSpace(workspaceDirectoryOverride))
+            {
+                string wsDir = Path.GetFullPath(workspaceDirectoryOverride);
+                attachmentsDir = Path.Combine(wsDir, DeskCue.Models.StudioReferenceImageAttachment.SubdirectoryName);
+                string draftPath = Path.Combine(wsDir, CustomWidgetStudioSessionStore.DraftFileName);
+                if (File.Exists(draftPath))
+                {
+                    draft = CustomWidgetStudioSessionStore.ParseDraftJson(
+                        File.ReadAllText(draftPath, Encoding.UTF8),
+                        attachmentsDir);
+                }
+            }
+            else
+            {
+                draft = CustomWidgetStudioSessionStore.Shared.TryLoadCreateDraft();
+                attachmentsDir = CustomWidgetStudioSessionStore.Shared.GetCreateDraftAttachmentsDirectory();
+            }
+
+            var collected = new List<DeskCue.Models.StudioReferenceImageAttachment>();
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void TryAdd(DeskCue.Models.StudioReferenceImageAttachment? att)
+            {
+                if (att is null || att.StructureOnly)
+                {
+                    return;
+                }
+
+                string? resolved = DeskCue.Platform.StudioImageAttachmentProcessor.ResolveExistingAttachmentPath(att, attachmentsDir);
+                if (string.IsNullOrWhiteSpace(resolved) || !seenPaths.Add(resolved))
+                {
+                    return;
+                }
+
+                collected.Add(string.Equals(att.FullFilePath, resolved, StringComparison.OrdinalIgnoreCase)
+                    ? att
+                    : att with { FullFilePath = resolved });
+            }
+
+            if (draft is not null)
+            {
+                foreach (DeskCue.Models.StudioReferenceImageAttachment img in draft.RefineDraftImages)
+                {
+                    TryAdd(img);
+                }
+                foreach (DeskCue.Models.StudioReferenceImageAttachment img in draft.StartDraftImages)
+                {
+                    TryAdd(img);
+                }
+                for (int i = draft.ChatMessages.Count - 1; i >= 0; i--)
+                {
+                    StudioChatMessage msg = draft.ChatMessages[i];
+                    if (!msg.IsSuperseded &&
+                        string.Equals(msg.Role, "user", StringComparison.OrdinalIgnoreCase) &&
+                        msg.ReferenceImages.Count > 0)
+                    {
+                        foreach (DeskCue.Models.StudioReferenceImageAttachment img in msg.ReferenceImages)
+                        {
+                            TryAdd(img);
+                        }
+                        break;
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(workspaceDirectoryOverride))
+            {
+                string chatPath = Path.Combine(Path.GetFullPath(workspaceDirectoryOverride), CustomWidgetStudioSessionStore.ChatFileName);
+                if (File.Exists(chatPath))
+                {
+                    List<StudioChatMessage> chat = CustomWidgetStudioSessionStore.ParseChatMessagesJson(
+                        File.ReadAllText(chatPath, Encoding.UTF8),
+                        attachmentsDir);
+                    for (int i = chat.Count - 1; i >= 0; i--)
+                    {
+                        StudioChatMessage msg = chat[i];
+                        if (!msg.IsSuperseded &&
+                            string.Equals(msg.Role, "user", StringComparison.OrdinalIgnoreCase) &&
+                            msg.ReferenceImages.Count > 0)
+                        {
+                            foreach (DeskCue.Models.StudioReferenceImageAttachment img in msg.ReferenceImages)
+                            {
+                                TryAdd(img);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return collected;
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
     public static string BuildStudioAgentMcpPrompt(
         string userIdea,
         string? uiLanguage = null,
@@ -629,7 +735,8 @@ public static class CustomWidgetAgentConnectorService
         IReadOnlyList<string>? pinnedCapabilityIds = null,
         bool isCapsuleViewport = false,
         string? currentLogicJs = null,
-        DeskCue.Models.CustomWidgetLocaleCatalog? currentLocales = null)
+        DeskCue.Models.CustomWidgetLocaleCatalog? currentLocales = null,
+        IReadOnlyList<DeskCue.Models.StudioReferenceImageAttachment>? referenceImages = null)
     {
         bool isChinese = CustomWidgetRemotePromptService.IsChineseCulture(uiLanguage);
         string goal = string.IsNullOrWhiteSpace(userIdea)
@@ -643,8 +750,28 @@ public static class CustomWidgetAgentConnectorService
         bool hasExisting = !string.IsNullOrWhiteSpace(targetWidgetId) || !string.IsNullOrWhiteSpace(currentManifestJson);
         string wid = string.IsNullOrWhiteSpace(targetWidgetId) ? string.Empty : targetWidgetId.Trim();
         string wName = string.IsNullOrWhiteSpace(targetWidgetName) ? wid : targetWidgetName.Trim();
+        IReadOnlyList<DeskCue.Models.StudioReferenceImageAttachment> effectiveRefImages =
+            referenceImages is { Count: > 0 }
+                ? referenceImages.Where(static r => r is not null && !r.StructureOnly && !string.IsNullOrWhiteSpace(r.FullFilePath) && File.Exists(r.FullFilePath)).ToList()
+                : (!string.IsNullOrWhiteSpace(manifestFilePath)
+                    ? ReadPersistedDraftReferenceImages(Path.GetDirectoryName(manifestFilePath))
+                    : []);
 
         var sb = new StringBuilder();
+        var intent = Studio.StudioProcessTracePlanner.ResolveTurnIntent(goal, hasExisting, targetNodeContext);
+        if (intent is StudioTurnIntent.Answer or StudioTurnIntent.Propose)
+        {
+            sb.AppendLine(isChinese
+                ? "工坊只读讨论：在对话中回答问题或比较方案。需要事实时读取 deskcue_get_widget_spec、deskcue_get_studio_context 或 deskcue_get_capability_spec。本轮不修改文件、不暂存、不提交。"
+                : "Read-only Workshop discussion: answer or compare design options in chat. Read deskcue_get_widget_spec, deskcue_get_studio_context or deskcue_get_capability_spec as needed. Do not edit files, stage, or commit.");
+            sb.AppendLine(goal);
+            if (!string.IsNullOrWhiteSpace(wid)) sb.AppendLine($"widgetId: {wid}");
+            if (!string.IsNullOrWhiteSpace(targetNodeContext)) sb.AppendLine(targetNodeContext);
+            if (!string.IsNullOrWhiteSpace(briefMarkdown)) sb.AppendLine(briefMarkdown);
+            if (pinnedCapabilityIds is { Count: > 0 }) sb.AppendLine(string.Join(", ", pinnedCapabilityIds));
+            foreach (var image in effectiveRefImages) sb.AppendLine(image.FullFilePath);
+            return sb.ToString().Trim();
+        }
         if (isChinese)
         {
             if (hasExisting)
@@ -685,10 +812,20 @@ public static class CustomWidgetAgentConnectorService
                 sb.AppendLine("设计纪要（请保持一致）：");
                 sb.AppendLine(briefMarkdown.Trim());
             }
+            if (effectiveRefImages.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("参考图附件（请直接读取以下本地图片文件提取空间网格布局与层级，禁止硬编码背景底色 Hex，改用 Fluent 2 语义色令牌）：");
+                foreach (DeskCue.Models.StudioReferenceImageAttachment img in effectiveRefImages)
+                {
+                    sb.AppendLine($"- `{img.FullFilePath}` ({img.Width}×{img.Height}, {img.MimeType})");
+                }
+            }
 
             sb.AppendLine();
+            sb.AppendLine("如果用户要继续修改尚未提交的预览，用 deskcue_get_studio_context 读取当前暂存和 revision，再用 baseStageId（以及当前 baseRevision）暂存后续修改。用 stageId 和 includeManifest:false 查询 previewReview 后再报告实测结果。");
             sb.AppendLine("执行步骤（优先使用 `deskcue` MCP 工具，工具名通常为 `deskcue_*` 或 `mcp__deskcue__deskcue_*`）：");
-            sb.AppendLine("1. 先调用 `deskcue_get_widget_spec`（可传 `detail: \"compact\"` 省上下文；若需能力详情可调用 `deskcue_get_capability_spec`；如需实时读取工坊当前选中节点与草稿状态也可调用 `deskcue_get_studio_context`）。");
+            sb.AppendLine("1. 先调用 `deskcue_get_widget_spec`（可传 `detail: \"compact\"` 省上下文；若需能力详情可调用 `deskcue_get_capability_spec`；如需实时读取工坊当前选中节点、参考图 `referenceImages` 与草稿状态也可调用 `deskcue_get_studio_context`）。");
             if (!string.IsNullOrEmpty(wid))
             {
                 sb.AppendLine($"2. 调用 `deskcue_list_widgets`（传入 `widgetId: \"{wid}\"`）查看当前格子配置，或直接基于下方当前 `manifest.json` 修改。");
@@ -776,10 +913,20 @@ public static class CustomWidgetAgentConnectorService
             sb.AppendLine("Design Brief:");
             sb.AppendLine(briefMarkdown.Trim());
         }
+        if (effectiveRefImages.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Reference Images (inspect these local image files for spatial grid topology & hierarchy; map accents to Fluent 2 semantic tokens instead of raw background hex colors):");
+            foreach (DeskCue.Models.StudioReferenceImageAttachment img in effectiveRefImages)
+            {
+                sb.AppendLine($"- `{img.FullFilePath}` ({img.Width}x{img.Height}, {img.MimeType})");
+            }
+        }
 
         sb.AppendLine();
+        sb.AppendLine("For an uncommitted preview, read the current stage and revision via deskcue_get_studio_context, then stage edits with baseStageId and the current baseRevision. Read previewReview by stageId with includeManifest:false before reporting measured results.");
         sb.AppendLine("Workflow (prefer `deskcue` MCP tools, typically named `deskcue_*` or `mcp__deskcue__deskcue_*`):");
-        sb.AppendLine("1. Call `deskcue_get_widget_spec` (pass `detail: \"compact\"` for token-lean context; use `deskcue_get_capability_spec` for individual capabilities, or `deskcue_get_studio_context` to inspect the live Workshop draft & selected node).");
+        sb.AppendLine("1. Call `deskcue_get_widget_spec` (pass `detail: \"compact\"` for token-lean context; use `deskcue_get_capability_spec` for individual capabilities, or `deskcue_get_studio_context` to inspect the live Workshop draft, `referenceImages`, & selected node).");
         if (!string.IsNullOrEmpty(wid))
         {
             sb.AppendLine($"2. Inspect via `deskcue_list_widgets` (`widgetId: \"{wid}\"`) or update the current `manifest.json` below.");
@@ -1009,13 +1156,14 @@ public static class CustomWidgetAgentConnectorService
         string args = File.Exists(manifestFile)
             ? $"\"{workspaceDirectory}\" \"{manifestFile}\""
             : $"\"{workspaceDirectory}\"";
-        using IDisposable? _ = ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope();
-        Process.Start(new ProcessStartInfo
+        var start = new ProcessStartInfo
         {
             FileName = exePath,
             Arguments = args,
             WorkingDirectory = Directory.Exists(workspaceDirectory) ? workspaceDirectory : string.Empty,
             UseShellExecute = false
-        });
+        };
+        ProcessEnvironmentSyncService.Apply(start);
+        using var process = Process.Start(start);
     }
 }

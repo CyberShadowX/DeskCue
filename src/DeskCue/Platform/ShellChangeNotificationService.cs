@@ -12,6 +12,7 @@ internal enum ShellFolderNotificationKind
     Updated,
     DirectoryReload,
     FolderIconChanged,
+    WatchedRootRenamed,
 }
 
 internal readonly record struct ShellFolderNotification(
@@ -73,6 +74,7 @@ internal sealed class ShellChangeNotificationService
         new(StringComparer.OrdinalIgnoreCase);
     private Subscription[] _subscriptions = [];
     private DispatcherQueue? _hostDispatcher;
+    private int _retiringRegistrations;
     private IntPtr _windowHandle;
 
     private ShellChangeNotificationService()
@@ -344,6 +346,7 @@ internal sealed class ShellChangeNotificationService
         DispatcherQueue? targetDispatcher = null;
         bool needsUiSync = false;
         IntPtr abandonedStagedPidl = IntPtr.Zero;
+        uint retiredId = 0;
 
         lock (_gate)
         {
@@ -384,6 +387,15 @@ internal sealed class ShellChangeNotificationService
                         state.StagedPidl = IntPtr.Zero;
                         _ = _rootRegistrations.Remove(subscription.RegistrationKey);
                     }
+                    else if (_hostDispatcher is { HasThreadAccess: false })
+                    {
+                        // The last subscriber is already on a worker. Retire only
+                        // this registration ID. A concurrent re-subscribe gets a
+                        // fresh ID, and the host stays alive until deregistration.
+                        retiredId = state.NativeRegistrationId;
+                        _rootRegistrations.Remove(subscription.RegistrationKey);
+                        _retiringRegistrations++;
+                    }
                     else
                     {
                         needsUiSync = true;
@@ -405,6 +417,23 @@ internal sealed class ShellChangeNotificationService
         if (abandonedStagedPidl != IntPtr.Zero)
         {
             ILFree(abandonedStagedPidl);
+        }
+
+        if (retiredId != 0)
+        {
+            try
+            {
+                _ = SHChangeNotifyDeregister(retiredId);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _retiringRegistrations--;
+                    needsUiSync = _retiringRegistrations == 0 && _subscriptions.Length == 0;
+                    targetDispatcher = _hostDispatcher;
+                }
+            }
         }
 
         if (needsUiSync && targetDispatcher is not null)
@@ -585,7 +614,7 @@ internal sealed class ShellChangeNotificationService
                 }
             }
 
-            if (_subscriptions.Length == 0 && !anyActiveRegistration)
+            if (_subscriptions.Length == 0 && !anyActiveRegistration && _retiringRegistrations == 0)
             {
                 foreach (RootRegistrationState state in _rootRegistrations.Values)
                 {
@@ -861,7 +890,26 @@ internal sealed class ShellChangeNotificationService
                 rawPath2,
                 out ReadOnlySpan<char> child2Span);
 
-            if (match1 == PathMatchKind.WatchedRoot || match2 == PathMatchKind.WatchedRoot)
+            if (match1 == PathMatchKind.WatchedRoot)
+            {
+                string oldRootPath = NormalizeWatchedRoot(rawPath1.ToString());
+                string newRootPath = NormalizeWatchedRoot(rawPath2.ToString());
+                if (!string.IsNullOrEmpty(oldRootPath) &&
+                    !string.IsNullOrEmpty(newRootPath) &&
+                    !IsDesktopNamespaceRoot(normalizedRoot))
+                {
+                    primary = new ShellFolderNotification(
+                        ShellFolderNotificationKind.WatchedRootRenamed,
+                        Path: newRootPath,
+                        OldPath: oldRootPath);
+                    return true;
+                }
+
+                primary = new ShellFolderNotification(ShellFolderNotificationKind.DirectoryReload);
+                return true;
+            }
+
+            if (match2 == PathMatchKind.WatchedRoot)
             {
                 primary = new ShellFolderNotification(ShellFolderNotificationKind.DirectoryReload);
                 return true;
@@ -1056,21 +1104,28 @@ internal sealed class ShellChangeNotificationService
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static IntPtr ShellNotifyWindowProc(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam)
     {
-        if (msg == ShellNotifyMessage)
+        try
         {
-            try
+            if (msg == ShellNotifyMessage)
             {
-                Shared.OnShellNotificationMessage(wParam, lParam);
-            }
-            catch (Exception ex)
-            {
-                App.Log($"[ShellChangeNotify] Message dispatch failed: {ex.Message}");
+                try
+                {
+                    Shared.OnShellNotificationMessage(wParam, lParam);
+                }
+                catch (Exception ex)
+                {
+                    try { App.Log($"[ShellChangeNotify] Message dispatch failed: {ex.Message}"); } catch { }
+                }
+
+                return IntPtr.Zero;
             }
 
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
+        catch
+        {
             return IntPtr.Zero;
         }
-
-        return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
     internal sealed class PreparedTarget : IDisposable

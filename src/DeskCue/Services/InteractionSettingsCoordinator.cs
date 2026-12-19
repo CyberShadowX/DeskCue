@@ -49,7 +49,8 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
             shell.ShowHoverButtons,
             shell.WidgetHoverButtonActions,
             performance.IdleWorkingSetTrimEnabled,
-            performance.ImmediateHiddenWorkingSetTrimEnabled);
+            performance.ImmediateHiddenWorkingSetTrimEnabled,
+            core.EnableShellContextMenu);
     }
 
     public InteractionPresentationSettings ReadInteractionPresentation()
@@ -62,7 +63,9 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
             SettingsService.NormalizeWidgetSnapSpacing(shell.WidgetSnapSpacing),
             _settings.Settings.FileWidget.DoubleClickToOpen,
             shell.KeepWidgetsVisibleOnShowDesktop,
-            _settings.Settings.FileWidget.FileItemSystemContextMenuEnabled);
+            _settings.Settings.FileWidget.FileItemSystemContextMenuEnabled,
+            _settings.Settings.Core.EnableShellContextMenu,
+            shell.FileGridSnapEnabled);
     }
 
     public void SetAutoStart(bool value)
@@ -101,6 +104,15 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         _settings.SaveDebounced();
     }
 
+    public void SetAutoSwitchUpdateRoute(bool value)
+    {
+        ThrowIfStopped();
+        CoreSettingsSlice core = _settings.Settings.Core;
+        if (core.AutoSwitchUpdateRoute == value) return;
+        core.AutoSwitchUpdateRoute = value;
+        _settings.SaveDebounced();
+    }
+
     public void SetShowUpdateToastNotification(bool value)
     {
         ThrowIfStopped();
@@ -128,6 +140,19 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         _settings.SaveDebounced();
     }
 
+    public FileMenuPreferences ReadFileMenu() => FileMenuPreferences.Read(_settings.Settings.FileWidget);
+
+    public void SetFileMenu(FileMenuPreferences preferences)
+    {
+        ThrowIfStopped();
+        var menu = FileMenuPreferences.Normalize(preferences.Layout, preferences.Entries, preferences.ArchiveTool);
+        var fileWidget = _settings.Settings.FileWidget;
+        fileWidget.FileMenuToolbarLayout = menu.Layout;
+        fileWidget.FileMenuEntries = [.. menu.Entries];
+        fileWidget.FileMenuArchiveTool = menu.ArchiveTool;
+        _settings.SaveDebounced();
+    }
+
     public void SetFileItemSystemContextMenuEnabled(bool value)
     {
         ThrowIfStopped();
@@ -144,6 +169,20 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         if (shell.ResizeSnapEnabled == value) return;
         shell.ResizeSnapEnabled = value;
         _settings.SaveDebounced();
+    }
+
+    public void SetFileGridSnap(bool value)
+    {
+        ThrowIfStopped();
+        SetFileGridSnap(_settings, value);
+    }
+
+    internal static void SetFileGridSnap(SettingsService owner, bool value)
+    {
+        var shell = owner.Settings.WidgetShell;
+        if (shell.FileGridSnapEnabled == value) return;
+        shell.FileGridSnapEnabled = value;
+        owner.SaveDebounced();
     }
 
     public void SetWidgetSnapSpacing(double value)
@@ -219,6 +258,15 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         PerformanceSettingsSlice performance = _settings.Settings.Performance;
         if (performance.ImmediateHiddenWorkingSetTrimEnabled == value) return;
         performance.ImmediateHiddenWorkingSetTrimEnabled = value;
+        _settings.SaveDebounced();
+    }
+
+    public void SetEnableShellContextMenu(bool value)
+    {
+        ThrowIfStopped();
+        CoreSettingsSlice core = _settings.Settings.Core;
+        if (core.EnableShellContextMenu == value) return;
+        core.EnableShellContextMenu = value;
         _settings.SaveDebounced();
     }
 

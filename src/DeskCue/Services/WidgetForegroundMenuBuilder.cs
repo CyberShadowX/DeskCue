@@ -1,3 +1,4 @@
+using DeskCue.Controls;
 using DeskCue.Models;
 using Microsoft.UI.Xaml.Controls;
 
@@ -5,55 +6,23 @@ namespace DeskCue.Services;
 
 internal static class WidgetForegroundMenuBuilder
 {
-    public static MenuFlyoutSubItem Create(
-        WidgetConfig config,
-        LocalizationService localizationService,
-        Action<string?> applyModeOverride,
-        Action chooseCustomColor)
+    public static ComboBox Create(WidgetQuickSettings panel, WidgetConfig config,
+        LocalizationService localization, Action<string?> applyMode, Action editColor)
     {
-        string? modeOverride = WidgetForegroundSettings.GetModeOverride(config);
-        var menu = new MenuFlyoutSubItem
+        string T(string key) => localization.T(key);
+        return panel.AddChoice<string?>(T("QuickSettings.TextColor"),
+        [
+            (null, T("Widget.ChromeMode.System")),
+            (WidgetForegroundSettings.ModeFollowTheme, T("Settings.WidgetForeground.FollowTheme")),
+            (WidgetForegroundSettings.ModeLight, T("Settings.WidgetForeground.Light")),
+            (WidgetForegroundSettings.ModeDark, T("Settings.WidgetForeground.Dark")),
+            (WidgetForegroundSettings.ModeCustom, T("Settings.WidgetForeground.Custom"))
+        ], () => WidgetForegroundSettings.GetModeOverride(config), value =>
         {
-            Text = localizationService.T("Widget.Foreground.Menu"),
-            Icon = new FontIcon { Glyph = "\uE790" }
-        };
-
-        menu.Items.Add(CreateChoice(
-            localizationService.T("Widget.Foreground.UseGlobal"),
-            modeOverride is null,
-            () => applyModeOverride(null)));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(CreateChoice(
-            localizationService.T("Settings.WidgetForeground.FollowTheme"),
-            modeOverride == WidgetForegroundSettings.ModeFollowTheme,
-            () => applyModeOverride(WidgetForegroundSettings.ModeFollowTheme)));
-        menu.Items.Add(CreateChoice(
-            localizationService.T("Settings.WidgetForeground.Light"),
-            modeOverride == WidgetForegroundSettings.ModeLight,
-            () => applyModeOverride(WidgetForegroundSettings.ModeLight)));
-        menu.Items.Add(CreateChoice(
-            localizationService.T("Settings.WidgetForeground.Dark"),
-            modeOverride == WidgetForegroundSettings.ModeDark,
-            () => applyModeOverride(WidgetForegroundSettings.ModeDark)));
-        menu.Items.Add(CreateChoice(
-            localizationService.T("Widget.Foreground.CustomColor"),
-            modeOverride == WidgetForegroundSettings.ModeCustom,
-            chooseCustomColor));
-
-        return menu;
-    }
-
-    private static ToggleMenuFlyoutItem CreateChoice(
-        string text,
-        bool isChecked,
-        Action apply)
-    {
-        var item = new ToggleMenuFlyoutItem
-        {
-            Text = text,
-            IsChecked = isChecked
-        };
-        item.Click += (_, _) => apply();
-        return item;
+            // Choosing Custom starts an edit. Only Save is allowed to commit it.
+            if (value == WidgetForegroundSettings.ModeCustom) editColor();
+            else applyMode(value);
+            return Task.CompletedTask;
+        });
     }
 }

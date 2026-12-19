@@ -16,7 +16,8 @@ public sealed class InstallerUninstallContractTests
         "arabic",
         "bengali",
         "russian",
-        "korean"
+        "korean",
+        "turkish"
     ];
 
     private static readonly string[] AppDataChoiceMessages =
@@ -49,6 +50,19 @@ public sealed class InstallerUninstallContractTests
         "DependencyInstallFailed",
         "DependencyInstallFailedSummary",
         "RuntimeDependencyComment"
+    ];
+
+    private static readonly string[] PerUserMigrationMessages =
+    [
+        "ProxyRepairHint",
+        "PerUserMigrateTitle",
+        "PerUserUpdateFirst",
+        "PerUserMigratePrompt",
+        "PerUserMigrateToAllUsersButton",
+        "PerUserKeepInPlaceButton",
+        "PerUserMigrateConfirmBody",
+        "PerUserMigrateElevationCancelled",
+        "PerUserMigrateCleanupFailed"
     ];
 
     [Fact]
@@ -156,6 +170,20 @@ public sealed class InstallerUninstallContractTests
             code.LastIndexOf("RemoveStartupRegistryEntry;", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void DirectInstallers_AndStoreManifestUseDeskCuePublisher()
+    {
+        string installerX64 = ReadRepositoryFile("installer/DeskCue.iss");
+        string installerArm64 = ReadRepositoryFile("installer/DeskCue.arm64.iss");
+        string storeManifest = ReadRepositoryFile("src/DeskCue/Package.appxmanifest");
+
+        Assert.Contains("#define MyAppPublisher \"CyberShadowX\"", installerX64, StringComparison.Ordinal);
+        Assert.Contains("#define MyAppPublisher \"CyberShadowX\"", installerArm64, StringComparison.Ordinal);
+        Assert.DoesNotContain("#define MyAppPublisher \"朱天雨\"", installerX64, StringComparison.Ordinal);
+        Assert.DoesNotContain("#define MyAppPublisher \"朱天雨\"", installerArm64, StringComparison.Ordinal);
+        Assert.Contains("<PublisherDisplayName>CyberShadowX</PublisherDisplayName>", storeManifest, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("installer/DeskCue.iss")]
     [InlineData("installer/DeskCue.arm64.iss")]
@@ -254,6 +282,84 @@ public sealed class InstallerUninstallContractTests
     }
 
     [Fact]
+    public void PerUserMigrationMessages_AreLocalizedAndWiredForEveryInstallerLanguage()
+    {
+        string messages = ReadRepositoryFile("installer/DeskCue.MigrationCustomMessages.iss");
+        string installerX64 = ReadRepositoryFile("installer/DeskCue.iss");
+        string installerArm64 = ReadRepositoryFile("installer/DeskCue.arm64.iss");
+        string installation = ReadRepositoryFile("installer/DeskCue.Installation.iss");
+        string migration = ReadRepositoryFile("installer/DeskCue.Migration.iss");
+
+        Assert.Contains("#include \"DeskCue.MigrationCustomMessages.iss\"", installerX64, StringComparison.Ordinal);
+        Assert.Contains("#include \"DeskCue.MigrationCustomMessages.iss\"", installerArm64, StringComparison.Ordinal);
+        Assert.Contains("RestoreMigratedPerUserAutoStart(WizardDirValue);", installerX64, StringComparison.Ordinal);
+        Assert.Contains("RestoreMigratedPerUserAutoStart(WizardDirValue);", installerArm64, StringComparison.Ordinal);
+        Assert.Contains("HasInstallerCmdArg('/CURRENTUSER')", installation, StringComparison.Ordinal);
+        Assert.Contains("MigrateOutOldPerUserInstallation", migration, StringComparison.Ordinal);
+
+        foreach (string language in InstallerLanguages)
+        {
+            foreach (string message in PerUserMigrationMessages)
+            {
+                Assert.Contains(
+                    $"{language}.{message}=",
+                    messages,
+                    StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Fact]
+    public void ScopeChoiceAndSettingsDiscloseUnsignedBuildLimitations()
+    {
+        var messages = ReadRepositoryFile("installer/DeskCue.MigrationCustomMessages.iss").Split('\n');
+        foreach (string language in InstallerLanguages)
+        {
+            string prompt = Assert.Single(messages.Where(
+                m => m.StartsWith(language + ".PerUserMigratePrompt=", StringComparison.Ordinal)));
+            Assert.Contains("Alt+V", prompt, StringComparison.Ordinal);
+            Assert.Contains("Program Files", prompt, StringComparison.Ordinal);
+            string notice = Assert.Single(messages.Where(
+                m => m.StartsWith(language + ".PerUserUpdateFirst=", StringComparison.Ordinal)));
+            Assert.Contains(".dbxwidget", notice, StringComparison.Ordinal);
+        }
+        foreach (string path in Directory.EnumerateFiles(TestPaths.FromRepository("src/DeskCue/Strings"), "*.json"))
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var root = document.RootElement;
+            string text = root.GetProperty("Settings.GlobalHotkey.ElevatedNotice.Description").GetString()!;
+            Assert.Contains("UIAccess", text, StringComparison.Ordinal);
+            Assert.Contains("Alt+V", text, StringComparison.Ordinal);
+            Assert.False(string.IsNullOrWhiteSpace(root.GetProperty("Settings.ShellContextMenu.Unavailable").GetString()));
+        }
+    }
+
+    [Theory]
+    [InlineData("installer/DeskCue.iss")]
+    [InlineData("installer/DeskCue.arm64.iss")]
+    public void WidgetPackageAssociationPreservesOtherHandlers(string path)
+    {
+        string installer = ReadRepositoryFile(path);
+        Assert.Contains("UninstallLogMode=overwrite", installer, StringComparison.Ordinal);
+        string[] shared = installer.Split('\n')
+            .Where(line => line.Contains(@"Software\Classes\.dbxwidget", StringComparison.OrdinalIgnoreCase)).ToArray();
+        Assert.Equal(2, shared.Length);
+        Assert.Contains("createvalueifdoesntexist", shared[0], StringComparison.Ordinal);
+        Assert.Contains("Check: CanSetWidgetPackageDefault", shared[0], StringComparison.Ordinal);
+        Assert.Contains(@"\OpenWithProgids", shared[1], StringComparison.Ordinal);
+        Assert.Contains("ValueName: \"DeskCue.WidgetPackage\"", shared[1], StringComparison.Ordinal);
+        Assert.All(shared, line => Assert.DoesNotMatch(@"\buninsdeletekey\b", line));
+        string installation = ReadRepositoryFile("installer/DeskCue.Installation.iss");
+        Assert.Contains("RegValueExists(HKEY_LOCAL_MACHINE, DeskCueSharedWidgetExtension", installation, StringComparison.Ordinal);
+        Assert.Contains("RegValueExists(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension", installation, StringComparison.Ordinal);
+        Assert.Contains("LegacyMigrationWouldRemoveOtherHandlers(InstallPath)", installation, StringComparison.Ordinal);
+        string uninstall = ReadRepositoryFile("installer/DeskCue.Uninstall.iss");
+        Assert.Contains("CompareText(Current, DeskCueWidgetProgId)", uninstall, StringComparison.Ordinal);
+        Assert.Contains("RegDeleteValue(Root, DeskCueSharedWidgetExtension, '')", uninstall, StringComparison.Ordinal);
+        Assert.DoesNotContain("RegDeleteKeyIncludingSubkeys(Root, DeskCueSharedWidgetExtension", uninstall, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void AllInstallerInnoScripts_StartWithUtf8ByteOrderMark()
     {
         string installerDir = Path.Combine(FindRepositoryRoot(), "installer");
@@ -323,7 +429,7 @@ public sealed class InstallerUninstallContractTests
         const string nativeSource =
             "Source: \"{#MyAppReleaseDir}\\deskcue_native.dll\"; DestDir: \"{app}\"; Flags: ignoreversion";
         const string nativeExclusions =
-            "Excludes: \"DeskCue.Updater.*,deskcue_native.dll,*.pdb,.mimosa\\*,*\\.mimosa\\*\"";
+            "Excludes: \"DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,*.pdb,.mimosa\\*,*\\.mimosa\\*\"";
 
         Assert.Contains("-p:DeskCueRustNative=true", retailPublish, StringComparison.Ordinal);
         Assert.Contains(nativeExclusions, x64, StringComparison.Ordinal);
@@ -559,6 +665,7 @@ public sealed class InstallerUninstallContractTests
     [InlineData("bengali", "bn-BD")]
     [InlineData("russian", "ru-RU")]
     [InlineData("korean", "ko-KR")]
+    [InlineData("turkish", "tr-TR")]
     [InlineData("chinesetraditional", "zh-TW")]
     public void InstallerLanguage_IsPassedToFirstAppLaunch(
         string installerLanguage,
@@ -610,6 +717,119 @@ public sealed class InstallerUninstallContractTests
     }
 
     [Fact]
+    public void InstallerScripts_RefuseUnsignedRetailBuildsUnlessTheBuildOptsIn()
+    {
+        const string gate = "#ifndef DeskCueAllowUnsignedOutput";
+        const string errorDirective = "#error Compiling a retail installer without signing.";
+
+        foreach (string script in new[] { "installer/DeskCue.iss", "installer/DeskCue.arm64.iss" })
+        {
+            string source = ReadRepositoryFile(script);
+            Assert.Contains("#ifdef DeskCueVerifiedForkRelease", source, StringComparison.Ordinal);
+            Assert.Contains("MyAppPublisher != \"CyberShadowX\"", source, StringComparison.Ordinal);
+            Assert.Contains("Str(DeskCueNativeAot) != \"1\"", source, StringComparison.Ordinal);
+            Assert.Contains("Str(DeskCueBundledRuntime) != \"1\"", source, StringComparison.Ordinal);
+            int gateIndex = source.IndexOf(gate, StringComparison.Ordinal);
+            Assert.True(gateIndex >= 0, $"{script} must carry the unsigned-output gate");
+            Assert.Contains(errorDirective, source, StringComparison.Ordinal);
+
+            // Ahead of [Setup], so a refused build never gets as far as evaluating settings.
+            Assert.True(
+                gateIndex < source.IndexOf("[Setup]", StringComparison.Ordinal),
+                $"{script}: the gate must precede [Setup]");
+        }
+
+        // The gate must stay out of the shared sections: two contract-test probes include
+        // those without any signing define and have to keep compiling.
+        foreach (string shared in new[]
+                 {
+                     "installer/DeskCue.Installation.iss",
+                     "installer/DeskCue.Migration.iss",
+                     "installer/DeskCue.Uninstall.iss",
+                     "installer/DeskCue.Dependencies.iss",
+                     "installer/DeskCue.Dependencies.arm64.iss"
+                 })
+        {
+            Assert.DoesNotContain(errorDirective, ReadRepositoryFile(shared), StringComparison.Ordinal);
+        }
+
+        // Only the fork's verified release entrypoint requests distribution.
+        string delivery = ReadRepositoryFile("deskcue/Build-DeskCue.ps1");
+        Assert.Contains("/DDeskCueVerifiedForkRelease=1", delivery, StringComparison.Ordinal);
+        Assert.DoesNotContain("/DDeskCueAllowUnsignedOutput", delivery, StringComparison.Ordinal);
+        // Preserve the distinct upstream CI audit and signing modes.
+        string stage7c1 = ReadRepositoryFile("scripts/build-stage-7c1-distribution.ps1");
+        Assert.Contains("\"/DDeskCueAllowUnsignedOutput=1\"", stage7c1, StringComparison.Ordinal);
+        Assert.Contains("\"/DDeskCueUseSignTool=1\"", stage7c1, StringComparison.Ordinal);
+
+        string? isccPath = TryFindInnoSetupCompiler();
+        if (isccPath is null)
+        {
+            return;
+        }
+
+        // Behavioural half: the compiler really refuses the build that stays silent.
+        string repoRoot = FindRepositoryRoot();
+        string scratch = Path.Combine(
+            Path.GetTempPath(),
+            "DeskCue-InstallerGate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(scratch);
+        try
+        {
+            Exception? refusal = Record.Exception(() => RunProcessOrThrow(
+                isccPath,
+                [
+                    "/Qp",
+                    "/DDeskCueNativeAot=1",
+                    "/DDeskCueBundledRuntime=1",
+                    $"/DMyAppReleaseDir={scratch}",
+                    $"/O{scratch}",
+                    Path.Combine(repoRoot, "installer", "DeskCue.iss")
+                ]));
+            Assert.NotNull(refusal);
+            Assert.Contains("retail installer without signing", refusal!.ToString(), StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFiles(scratch, "*.exe"));
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(scratch))
+                {
+                    Directory.Delete(scratch, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void LegacyUpdatesOfferLocalizedRepairWithoutLaunchingArbitraryPaths()
+    {
+        string messages = ReadRepositoryFile("installer/DeskCue.UpdateMessages.iss");
+        foreach (string lang in InstallerLanguages)
+        {
+            Assert.Contains(lang + ".UpdateManualRepair=", messages, StringComparison.Ordinal);
+            string line = Assert.Single(messages.Split('\n').Where(value =>
+                value.StartsWith(lang + ".UpdateArm64Required=", StringComparison.Ordinal)));
+            Assert.Contains("ARM64", line);
+            Assert.Contains("%1", line);
+        }
+        string update = ReadRepositoryFile("installer/DeskCue.Update.iss");
+        Assert.Contains("IsAdmin or IsAdminInstallMode", update);
+        Assert.Contains("not InstallCandidateListContains(Candidate)", update);
+        Assert.Contains("not SameInstallPath(Candidate, ExplicitDirectory)", update);
+        Assert.Contains("ExecAsOriginalUser", update);
+        Assert.Contains("https://github.com/CyberShadowX/DeskCue/releases/latest/", update);
+        string install = ReadRepositoryFile("installer/DeskCue.Installation.iss");
+        Assert.Contains("not IsX64Compatible", install);
+        Assert.True(install.IndexOf("not IsX64Compatible", StringComparison.Ordinal) <
+                    install.IndexOf("if IsDeskCueUpdateRun then", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void DirectInstaller_InstallationScript_CompilesAndEvaluatesDiscoveryRules()
     {
         string? isccPath = TryFindInnoSetupCompiler();
@@ -629,6 +849,7 @@ public sealed class InstallerUninstallContractTests
             Directory.CreateDirectory(Path.Combine(fakePublish, "Assets"));
             File.WriteAllText(Path.Combine(fakePublish, "DeskCue.exe"), "MZ");
             File.WriteAllText(Path.Combine(fakePublish, "DeskCue.Updater.exe"), "MZ");
+            File.WriteAllText(Path.Combine(fakePublish, "DeskCue.ThumbnailProxy.exe"), "MZ");
             File.WriteAllText(Path.Combine(fakePublish, "deskcue_native.dll"), "MZ");
             File.WriteAllText(Path.Combine(fakePublish, "DeskCue.InstallManifest.txt"), "DeskCue.exe");
             File.Copy(
@@ -646,11 +867,33 @@ public sealed class InstallerUninstallContractTests
                         "/Qp",
                         "/DDeskCueNativeAot=1",
                         "/DDeskCueBundledRuntime=1",
+                        // The installer scripts refuse an unsigned retail build unless the
+                        // build opts in; this probe installer is never distributed.
+                        "/DDeskCueAllowUnsignedOutput=1",
                         $"/DMyAppReleaseDir={fakePublish}",
                         $"/O{compiledInstallerDir}",
                         Path.Combine(repoRoot, "installer", scriptName)
                     ]);
             }
+
+            // Compile (never run) the fork mode on both platforms. Conflicting
+            // audit flags and partial runtime payload modes must fail at compile time.
+            string forkOutput = Directory.CreateDirectory(Path.Combine(tempRoot, "fork-probes")).FullName;
+            foreach (string scriptName in new[] { "DeskCue.iss", "DeskCue.arm64.iss" })
+            {
+                void CompileFork(params string[] defines) => RunProcessOrThrow(isccPath,
+                    [
+                        "/Qp", "/DDeskCueVerifiedForkRelease=1", "/DDeskCueNativeAot=1",
+                        .. defines, $"/DMyAppReleaseDir={fakePublish}", $"/O{forkOutput}",
+                        Path.Combine(repoRoot, "installer", scriptName)
+                    ]);
+                var partial = Record.Exception(() => CompileFork());
+                Assert.Contains("complete, offline Native AOT", partial?.ToString() ?? "", StringComparison.Ordinal);
+                var mixed = Record.Exception(() => CompileFork("/DDeskCueBundledRuntime=1", "/DDeskCueAllowUnsignedOutput=1"));
+                Assert.Contains("Audit output", mixed?.ToString() ?? "", StringComparison.Ordinal);
+                CompileFork("/DDeskCueBundledRuntime=1");
+            }
+            Assert.Equal(2, Directory.GetFiles(forkOutput, "*.exe").Length);
 
             foreach (string compiledExe in Directory.GetFiles(compiledInstallerDir, "*.exe"))
             {
@@ -685,21 +928,51 @@ public sealed class InstallerUninstallContractTests
                 Assert.Contains("_x64.exe", arm64RejectLogText, StringComparison.Ordinal);
                 Assert.Contains("仅适用于 ARM64 处理器电脑", arm64RejectLogText, StringComparison.Ordinal);
 
-                string x64InstallerExe = Directory.GetFiles(compiledInstallerDir, "*_x64.exe").Single();
-                string compatRejectLog = Path.Combine(tempRoot, "x64-win7compat.log");
-                var compatPsi = new System.Diagnostics.ProcessStartInfo
+                // Compatibility shims are host policy and can be silently ignored.
+                // Exercise Inno's real early version rejection with the shipped
+                // language tables, without ever starting an installable payload.
+                string installerDir = Path.Combine(repoRoot, "installer");
+                string retailScript = File.ReadAllText(Path.Combine(installerDir, "DeskCue.iss"));
+                Assert.Contains("MinVersion=10.0.19041", retailScript, StringComparison.Ordinal);
+                int languagesStart = retailScript.IndexOf("[Languages]", StringComparison.Ordinal);
+                int languagesEnd = retailScript.IndexOf("[Messages]", languagesStart, StringComparison.Ordinal);
+                string languages = retailScript[languagesStart..languagesEnd].Replace(
+                    "MessagesFile: \"Languages", $"MessagesFile: \"{installerDir}\\Languages", StringComparison.Ordinal);
+                string versionProbe = Path.Combine(tempRoot, "MinVersionProbe.iss");
+                File.WriteAllText(versionProbe, $$"""
+                    #define MyAppOutputBaseName "DeskCueProbe"
+                    #define MyAppVersion "1.0"
+                    #define MyAppRuntimeArchitecture "x64"
+                    [Setup]
+                    AppName=DeskCueMinVersionProbe
+                    AppVersion=1.0
+                    MinVersion=99.0
+                    CreateAppDir=no
+                    Uninstallable=no
+                    PrivilegesRequired=lowest
+                    OutputBaseFilename=MinVersionProbe
+                    {{languages}}
+                    [Messages]
+                    #include "{{Path.Combine(installerDir, "DeskCue.StartupErrorMessages.iss")}}"
+                    [Code]
+                    function InitializeSetup(): Boolean;
+                    begin
+                      Result := False;
+                    end;
+                    """, System.Text.Encoding.UTF8);
+                RunProcessOrThrow(isccPath, ["/Qp", $"/O{compiledInstallerDir}", versionProbe]);
+                string compatRejectLog = Path.Combine(tempRoot, "minversion.log");
+                using (var probe = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
                 {
-                    FileName = x64InstallerExe,
-                    Arguments = $"/CURRENTUSER /LANG=chinesesimplified /VERYSILENT /SUPPRESSMSGBOXES \"/LOG={compatRejectLog}\"",
+                    FileName = Path.Combine(compiledInstallerDir, "MinVersionProbe.exe"),
+                    Arguments = $"/LANG=chinesesimplified /VERYSILENT /SUPPRESSMSGBOXES \"/LOG={compatRejectLog}\"",
                     UseShellExecute = false,
                     CreateNoWindow = true
-                };
-                compatPsi.Environment["__COMPAT_LAYER"] = "WIN7RTM";
-                using (var compatProc = System.Diagnostics.Process.Start(compatPsi))
+                }))
                 {
-                    Assert.NotNull(compatProc);
-                    Assert.True(compatProc.WaitForExit(15000), "Compatibility-shim rejection probe timed out.");
-                    Assert.NotEqual(0, compatProc.ExitCode);
+                    Assert.NotNull(probe);
+                    Assert.True(probe.WaitForExit(15000), "Minimum-version probe timed out.");
+                    Assert.NotEqual(0, probe.ExitCode);
                 }
 
                 string compatRejectLogText = File.ReadAllText(compatRejectLog);
@@ -736,6 +1009,14 @@ public sealed class InstallerUninstallContractTests
                 MultipleInstallationsFooter=Footer
                 UpgradeDirectoryMismatch=%1 vs %2
                 PerUserUpgradeScopeMismatch=%1
+                PerUserMigrateTitle=Migrate
+                PerUserUpdateFirst=Update in place first
+                PerUserMigratePrompt=%1
+                PerUserMigrateToAllUsersButton=Yes
+                PerUserKeepInPlaceButton=No
+                PerUserMigrateConfirmBody=%1
+                PerUserMigrateElevationCancelled=Cancelled
+                PerUserMigrateCleanupFailed=%1
                 ArchitectureMismatchBody=%1
                 StoreEditionDataPreserved=Preserved
                 StoreEditionStateUnknown=Unknown
@@ -815,6 +1096,17 @@ public sealed class InstallerUninstallContractTests
                   SaveStringToFile('{{tempRoot}}\RegisteredWithUninstaller\unins000.dat', 'stub', False);
                   LogBool('FOOTPRINT_PORTABLE', HasAnyInstallFootprintForPath('{{tempRoot}}\PortableUnregistered'));
                   LogBool('FOOTPRINT_UNINS', HasAnyInstallFootprintForPath('{{tempRoot}}\RegisteredWithUninstaller'));
+                  LogBool('MIGRATE_SELF_PERUSER', CanMigrateCurrentUserInstallPath('{{currentUserProfile}}\AppData\Local\Programs\DeskCue'));
+                  LogBool('MIGRATE_OTHER_USER', CanMigrateCurrentUserInstallPath('{{usersRoot}}\AnotherDeskCueUser\AppData\Local\Programs\DeskCue'));
+                  LogBool('MIGRATE_TARGET_PF', IsPerUserMigrationTargetCompatible('C:\Program Files\DeskCue', '{{currentUserProfile}}\AppData\Local\Programs\DeskCue'));
+                  LogBool('MIGRATE_TARGET_PROFILE', IsPerUserMigrationTargetCompatible('{{currentUserProfile}}\AppData\Local\Programs\DeskCue', '{{currentUserProfile}}\AppData\Local\Programs\DeskCue'));
+                  ForceDirectories('{{tempRoot}}\PerUserMig');
+                  SaveStringToFile('{{tempRoot}}\PerUserMig\DeskCue.exe', 'stub', False);
+                  SaveStringToFile('{{tempRoot}}\PerUserMig\unrelated-user-note.txt', 'keep', False);
+                  SelfExePath := '';
+                  LogBool('MIGRATE_EXEC_CLEANUP', MigrateOutOldPerUserInstallation('{{tempRoot}}\PerUserMig', SelfExePath));
+                  LogBool('MIGRATE_EXE_GONE', not FileExists('{{tempRoot}}\PerUserMig\DeskCue.exe'));
+                  LogBool('MIGRATE_NOTE_KEPT', FileExists('{{tempRoot}}\PerUserMig\unrelated-user-note.txt'));
                   // Excluded temp root is bypassed only when probing outside %TEMP%; testHasAnyInstallFootprint directly above,
                   // and test AddRunningUnregisteredProcessPath + AddHeuristicInstallCandidate separation:
                   AddRunningUnregisteredProcessPath('D:\PortableApps\DeskCue', 'probe');
@@ -871,6 +1163,13 @@ public sealed class InstallerUninstallContractTests
             Assert.Contains("PROBE:STORE_UNKNOWN=2", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:FOOTPRINT_PORTABLE=0", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:FOOTPRINT_UNINS=1", log, StringComparison.Ordinal);
+            Assert.Contains("PROBE:MIGRATE_SELF_PERUSER=1", log, StringComparison.Ordinal);
+            Assert.Contains("PROBE:MIGRATE_OTHER_USER=0", log, StringComparison.Ordinal);
+            Assert.Contains("PROBE:MIGRATE_TARGET_PF=1", log, StringComparison.Ordinal);
+            Assert.Contains("PROBE:MIGRATE_TARGET_PROFILE=0", log, StringComparison.Ordinal);
+            Assert.Contains("PROBE:MIGRATE_EXEC_CLEANUP=1", log, StringComparison.Ordinal);
+            Assert.Contains("PROBE:MIGRATE_EXE_GONE=1", log, StringComparison.Ordinal);
+            Assert.Contains("PROBE:MIGRATE_NOTE_KEPT=1", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:UNREG_COUNT=1", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:INSTALL_COUNT_AFTER_UNREG=0", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:DONE", log, StringComparison.Ordinal);
@@ -892,6 +1191,7 @@ public sealed class InstallerUninstallContractTests
     {
         string[] candidates =
         [
+            Environment.GetEnvironmentVariable("DESKCUE_ISCC") ?? string.Empty,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Inno Setup 6", "ISCC.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Inno Setup 6", "ISCC.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Inno Setup 6", "ISCC.exe"),

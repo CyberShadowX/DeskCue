@@ -20,7 +20,10 @@ public sealed class NeutralInteractionPaletteContractTests
     {
         string visuals = Read("src/DeskCue/Controls/WidgetContents/FileSurfaceContent.ItemVisuals.cs");
         string todo = Read("src/DeskCue/Controls/WidgetContents/TodoWidgetContent.EditingAndUndo.cs");
-        string quickCapture = Read("src/DeskCue/Controls/WidgetContents/QuickCaptureSurfaceContent.xaml.cs");
+        string quickCapture =
+            Read("src/DeskCue/Controls/WidgetContents/QuickCaptureSurfaceContent.xaml.cs") + "\n" +
+            Read("src/DeskCue/Controls/WidgetContents/QuickCaptureSurfaceContent.ReorderAndDrop.cs") + "\n" +
+            Read("src/DeskCue/Controls/WidgetContents/QuickCaptureSurfaceContent.InlineComposer.cs");
         string search = Read("src/DeskCue/Views/SearchPopupWindow.xaml");
 
         Assert.Contains("NeutralInteractionBrush.Fill(", visuals, StringComparison.Ordinal);
@@ -43,7 +46,7 @@ public sealed class NeutralInteractionPaletteContractTests
         string visuals = Read("src/DeskCue/Controls/WidgetContents/FileSurfaceContent.ItemVisuals.cs");
         string surface = Read("src/DeskCue/Controls/WidgetContents/FileSurfaceContent.xaml.cs");
         string todoRowVisuals = Read("src/DeskCue/Controls/Todo/TodoRowVisualController.cs");
-        string quickCapture = Read("src/DeskCue/Controls/WidgetContents/QuickCaptureSurfaceContent.xaml.cs");
+        string quickCapture = Read("src/DeskCue/Controls/WidgetContents/QuickCaptureSurfaceContent.ReorderAndDrop.cs");
         string stackPopover = Read("src/DeskCue/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs");
 
         string reorderDrop = MethodBody(todoRowVisuals, "void ApplyReorderDropState(");
@@ -125,8 +128,8 @@ public sealed class NeutralInteractionPaletteContractTests
             "\"PivotItemBackgroundSelected\"",
             helper,
             StringComparison.Ordinal);
-        // Weather reuses the shared entry point instead of its own copy.
-        Assert.Contains("ApplyNeutralPointerStates", weather, StringComparison.Ordinal);
+        // Weather now uses a single native button and a menu, with no local accent override.
+        Assert.Contains("new MenuFlyout()", weather, StringComparison.Ordinal);
         Assert.DoesNotContain("AccentResourceScope.Apply", weather, StringComparison.Ordinal);
     }
 

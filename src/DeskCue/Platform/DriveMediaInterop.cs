@@ -194,6 +194,10 @@ internal static partial class DriveMediaInterop
                IsPathInsideDirectoryLexical(
                    normalized,
                    deskCueRecoveryDirectoryOverride ?? Services.DeskCueDataPathService.Current.RecoveryDirectory) ||
+               normalized.Contains(@"\.deskcue\", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.EndsWith(@"\.deskcue", StringComparison.OrdinalIgnoreCase) ||
+               normalized.Contains(@"\.deskcue-recovery\", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.EndsWith(@"\.deskcue-recovery", StringComparison.OrdinalIgnoreCase) ||
                normalized.Contains(@"\.appdata\", StringComparison.OrdinalIgnoreCase) ||
                trimmed.EndsWith(@"\.appdata", StringComparison.OrdinalIgnoreCase) ||
                normalized.Contains(@"\.appdata-recovery\", StringComparison.OrdinalIgnoreCase) ||

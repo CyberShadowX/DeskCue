@@ -42,7 +42,8 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
     private static readonly string[] ClickRaiseScopes =
     [
         DynamicClickRaiseScopes.Single,
-        DynamicClickRaiseScopes.Group
+        DynamicClickRaiseScopes.CurrentDisplay,
+        DynamicClickRaiseScopes.AllDisplays
     ];
     private const string ClickRaiseScopeKeyPrefix = "Settings.ClickRaiseScope.";
 
@@ -52,7 +53,7 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
     private string[]? _cachedLayerModeNames;
     private string[]? _cachedClickRaiseScopeNames;
     private string _layerMode = WidgetLayerModes.Dynamic;
-    private string _clickRaiseScope = DynamicClickRaiseScopes.Group;
+    private string _clickRaiseScope = DynamicClickRaiseScopes.CurrentDisplay;
     private string _fileOpenMethod = FileOpenMethods.SingleClick;
     private string _showDesktopBehavior = ShowDesktopBehaviors.HideWithWindows;
     private bool _fileItemContextMenuEnabled;
@@ -65,8 +66,10 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
 
     public InteractionSettingsViewModel(
         IInteractionSettings settings,
-        Func<string, string> localize)
+        Func<string, string> localize,
+        bool shellContextMenuAvailable = true)
     {
+        ShellContextMenuAvailable = shellContextMenuAvailable;
         _settings = settings;
         _localize = localize;
         SyncPresentation();
@@ -285,6 +288,35 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
     [ObservableProperty]
     public partial bool SnapEnabled { get; set; } = true;
 
+    public bool ShellContextMenuAvailable { get; }
+
+    public string ShellContextMenuDescription => _localize(ShellContextMenuAvailable
+        ? "Settings.ShellContextMenu.Description"
+        : "Settings.ShellContextMenu.Unavailable");
+
+    private bool _shellContextMenuEnabled;
+
+    public bool ShellContextMenuEnabled
+    {
+        get => ShellContextMenuAvailable && _shellContextMenuEnabled;
+        set
+        {
+            if (ShellContextMenuAvailable && SetProperty(ref _shellContextMenuEnabled, value) &&
+                !_isSyncingPresentation)
+            {
+                _settings.SetEnableShellContextMenu(value);
+            }
+        }
+    }
+
+    [ObservableProperty]
+    public partial bool GridSnap { get; set; }
+
+    partial void OnGridSnapChanged(bool value)
+    {
+        if (!_isSyncingPresentation) _settings.SetFileGridSnap(value);
+    }
+
     partial void OnSnapEnabledChanged(bool value)
     {
         if (_isSyncingPresentation)
@@ -372,6 +404,7 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
         {
             LayerMode = snapshot.LayerMode;
             ClickRaiseScope = snapshot.ClickRaiseScope;
+            GridSnap = snapshot.GridSnap;
             SnapEnabled = snapshot.SnapEnabled;
             SnapSpacing = snapshot.SnapSpacing;
             FileOpenMethod = snapshot.DoubleClickToOpen
@@ -381,6 +414,7 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
                 ? ShowDesktopBehaviors.KeepVisible
                 : ShowDesktopBehaviors.HideWithWindows;
             FileItemContextMenuEnabled = snapshot.FileItemContextMenuEnabled;
+            ShellContextMenuEnabled = snapshot.ShellContextMenuEnabled;
         }
         finally
         {
@@ -399,6 +433,7 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
         _isSyncingPresentation = true;
         try
         {
+            OnPropertyChanged(nameof(ShellContextMenuDescription));
             OnPropertyChanged(nameof(AvailableLayerModeOptions));
             OnPropertyChanged(nameof(AvailableClickRaiseScopeOptions));
             OnPropertyChanged(nameof(AvailableFileOpenMethodOptions));
@@ -454,8 +489,13 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
     public void SetAutoCheckForUpdates(bool value) => _settings.SetAutoCheckForUpdates(value);
     public void SetShowReleaseNotesAfterUpdate(bool value) => _settings.SetShowReleaseNotesAfterUpdate(value);
     public void SetAutoDownloadUpdates(bool value) => _settings.SetAutoDownloadUpdates(value);
+    public void SetAutoSwitchUpdateRoute(bool value) => _settings.SetAutoSwitchUpdateRoute(value);
     public void SetShowUpdateToastNotification(bool value) => _settings.SetShowUpdateToastNotification(value);
     public void SetSilentStartup(bool value) => _settings.SetSilentStartup(value);
+
+    public FileMenuPreferences ReadFileMenu() => _settings.ReadFileMenu();
+    public void SetFileMenu(FileMenuPreferences preferences) => _settings.SetFileMenu(preferences);
+    public string LocalizeMenu(string key) => _localize(key);
 
     public void SetFileItemSystemContextMenuEnabled(bool value) =>
         _settings.SetFileItemSystemContextMenuEnabled(value);
@@ -468,4 +508,6 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
         _settings.SetIdleWorkingSetTrimEnabled(value);
     public void SetImmediateHiddenWorkingSetTrimEnabled(bool value) =>
         _settings.SetImmediateHiddenWorkingSetTrimEnabled(value);
+    public void SetEnableShellContextMenu(bool value) =>
+        _settings.SetEnableShellContextMenu(value);
 }

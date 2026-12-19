@@ -56,7 +56,7 @@ internal static partial class AiChatTransportClient
                 omitTemperature: true);
         }
 
-        return (ok, string.IsNullOrWhiteSpace(content) ? "OK" : content, err);
+        return (ok, content, err);
     }
 
     /// <summary>
@@ -74,11 +74,13 @@ internal static partial class AiChatTransportClient
         CancellationToken requestToken,
         CancellationToken callerToken,
         int? maxOutputTokens = null,
-        bool omitTemperature = false)
+        bool omitTemperature = false,
+        IReadOnlyList<AiChatImagePart>? userImages = null,
+        Action<string>? onParameterError = null)
     {
         if (string.IsNullOrWhiteSpace(resolved.Endpoint))
         {
-            return (false, 400, string.Empty, "Invalid HTTP/HTTPS endpoint URL.");
+            return (false, 400, string.Empty, AiServiceFeedback.Text("Address"));
         }
 
         try
@@ -92,7 +94,8 @@ internal static partial class AiChatTransportClient
                 isProbe: isProbe,
                 capMicroTaskTokens: !isProbe,
                 microTaskMaxTokensOverride: maxOutputTokens,
-                omitTemperature: omitTemperature);
+                omitTemperature: omitTemperature,
+                userImages: userImages);
 
             using var req = new HttpRequestMessage(HttpMethod.Post, resolved.Endpoint)
             {
@@ -107,8 +110,12 @@ internal static partial class AiChatTransportClient
 
             if (!resp.IsSuccessStatusCode)
             {
+                if ((int)resp.StatusCode is 400 or 422) onParameterError?.Invoke(respBody);
                 return (false, (int)resp.StatusCode, string.Empty, FormatHttpError(resp.StatusCode, respBody));
             }
+
+            if (TryExtractStructuredJsonErrorMessage(respBody) is { Length: > 0 } error)
+                return (false, (int)resp.StatusCode, string.Empty, AiServiceFeedback.FromResponse(resp.StatusCode, error));
 
             if (TryExtractNonStreamingReply(respBody, out string content, out string reasoning))
             {
@@ -124,17 +131,16 @@ internal static partial class AiChatTransportClient
                     return (true, (int)resp.StatusCode, visibleContent, null);
                 }
 
-                if (isProbe)
-                {
-                    return (true, (int)resp.StatusCode, !string.IsNullOrWhiteSpace(reasoning) ? reasoning : "OK", null);
-                }
+                if (isProbe && !string.IsNullOrWhiteSpace(reasoning))
+                    return (true, (int)resp.StatusCode, "OK", null);
 
                 return (false, (int)resp.StatusCode, string.Empty, Localized.T("CustomWidget.AiApi.Error.EmptyContent"));
             }
 
             // Compatibility with OpenAI-compatible relays that return SSE chunks even when stream=false.
+            string? streamError = null;
             if (respBody.Contains("data:", StringComparison.OrdinalIgnoreCase) &&
-                TryExtractSseFullReply(respBody, out string sseContent, out string sseReasoning))
+                TryExtractSseFullReply(respBody, out string sseContent, out string sseReasoning, out streamError))
             {
                 SplitInlineThinkBlock(sseContent, out _, out string visibleSse, out _);
                 if (!string.IsNullOrWhiteSpace(visibleSse))
@@ -142,25 +148,13 @@ internal static partial class AiChatTransportClient
                     return (true, (int)resp.StatusCode, visibleSse, null);
                 }
 
-                if (isProbe)
-                {
-                    return (true, (int)resp.StatusCode, !string.IsNullOrWhiteSpace(sseReasoning) ? sseReasoning : "OK", null);
-                }
+                if (isProbe && !string.IsNullOrWhiteSpace(sseReasoning))
+                    return (true, (int)resp.StatusCode, "OK", null);
 
                 return (false, (int)resp.StatusCode, string.Empty, Localized.T("CustomWidget.AiApi.Error.EmptyContent"));
             }
 
-            if (TryExtractStructuredJsonErrorMessage(respBody) is { Length: > 0 } http200Err)
-            {
-                return (false, (int)resp.StatusCode, string.Empty, http200Err);
-            }
-
-            if (isProbe)
-            {
-                return (true, (int)resp.StatusCode, "OK", null);
-            }
-
-            return (false, (int)resp.StatusCode, string.Empty, Localized.T("CustomWidget.AiApi.Error.MalformedResponse"));
+            return (false, (int)resp.StatusCode, string.Empty, AiServiceFeedback.FromResponse(resp.StatusCode, streamError));
         }
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested)
         {
@@ -169,12 +163,11 @@ internal static partial class AiChatTransportClient
         }
         catch (OperationCanceledException)
         {
-            return (false, 0, string.Empty, Localized.T(
-                isProbe ? "CustomWidget.AiApi.Error.ProbeTimeout" : "CustomWidget.AiApi.Error.StreamTimeout"));
+            return (false, 0, string.Empty, AiServiceFeedback.Text("Timeout"));
         }
         catch (Exception ex)
         {
-            return (false, 0, string.Empty, ex.Message);
+            return (false, 0, string.Empty, AiServiceFeedback.FromTransport(ex, resolved));
         }
     }
 
@@ -194,7 +187,9 @@ internal static partial class AiChatTransportClient
         bool includeStreamUsageOptions = false,
         bool forceIncludeReasoningHistory = false,
         bool omitTemperature = false,
-        IReadOnlyList<AiChatTurnMessage>? prefixMessages = null)
+        IReadOnlyList<AiChatTurnMessage>? prefixMessages = null,
+        IReadOnlyList<AiChatImagePart>? userImages = null,
+        bool readOnlyStudioTools = false, StudioToolScope toolScope = StudioToolScope.Full)
     {
         bool reasoningOnly = AiProviderCatalog.IsReasoningOnlyModel(resolved.Model);
         int? effectiveMaxTokens = ResolveEffectiveMaxOutputTokens(
@@ -273,19 +268,26 @@ internal static partial class AiChatTransportClient
 
             if (includeStudioTools && !isProbe)
             {
-                StudioToolTransport.WriteOpenAiToolsArray(writer);
+                StudioToolTransport.WriteOpenAiToolsArray(writer, readOnlyStudioTools, toolScope);
             }
 
             bool requireReasoningHistory = ShouldIncludeAssistantReasoningContentInHistory(
                 resolved,
                 includeThinkingParams,
                 forceIncludeReasoningHistory);
+            bool explicitlyDisabledThinkingOnWire = emitThinkingParams && !enableThinking;
             bool isDeepSeekRoute =
                 string.Equals(resolved.Preset.Id, "deepseek", StringComparison.OrdinalIgnoreCase) ||
-                resolved.Model.Contains("deepseek", StringComparison.OrdinalIgnoreCase);
-            bool preserveNonEmptyReasoning = forceIncludeReasoningHistory ||
-                                             isDeepSeekRoute ||
-                                             (includeThinkingParams && resolved.ThinkingMode == AiThinkingMode.Auto);
+                resolved.Model.Contains("deepseek", StringComparison.OrdinalIgnoreCase) ||
+                resolved.Endpoint.Contains("deepseek", StringComparison.OrdinalIgnoreCase);
+            bool isStrictStandardEndpoint =
+                string.Equals(resolved.Preset.Id, "openai", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(resolved.Preset.Id, "anthropic", StringComparison.OrdinalIgnoreCase);
+            bool preserveNonEmptyReasoning =
+                requireReasoningHistory ||
+                forceIncludeReasoningHistory ||
+                isDeepSeekRoute ||
+                (!explicitlyDisabledThinkingOnWire && !isStrictStandardEndpoint);
 
             writer.WriteStartArray("messages");
             if (!string.IsNullOrWhiteSpace(systemPrompt))
@@ -306,20 +308,41 @@ internal static partial class AiChatTransportClient
             {
                 foreach (AiChatTurnMessage prefix in prefixMessages)
                 {
-                    WriteStructuredChatTurn(writer, prefix, requireReasoningHistory, preserveNonEmptyReasoning);
+                    WriteStructuredChatTurn(
+                        writer,
+                        prefix,
+                        requireReasoningContentOnAssistant: forceIncludeReasoningHistory,
+                        preserveNonEmptyReasoning: preserveNonEmptyReasoning);
                 }
             }
 
-            writer.WriteStartObject();
-            writer.WriteString("role", "user");
-            writer.WriteString("content", userPrompt);
-            writer.WriteEndObject();
+            bool skipRedundantEmptyUserTurn =
+                string.IsNullOrEmpty(userPrompt) &&
+                userImages is not { Count: > 0 } &&
+                structuredTurns is { Count: > 0 } &&
+                string.Equals(structuredTurns[0].Role, "user", StringComparison.OrdinalIgnoreCase);
+            if (!skipRedundantEmptyUserTurn)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("role", "user");
+                WriteUserMessageContent(writer, userPrompt, userImages);
+                writer.WriteEndObject();
+            }
 
             if (structuredTurns is { Count: > 0 })
             {
+                bool activeToolChainUsesThinking =
+                    preserveNonEmptyReasoning &&
+                    structuredTurns.Any(static t =>
+                        string.Equals(t.Role, "assistant", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(t.ReasoningContent));
+
                 foreach (AiChatTurnMessage turn in structuredTurns)
                 {
-                    WriteStructuredChatTurn(writer, turn, requireReasoningHistory, preserveNonEmptyReasoning);
+                    bool requireOnTurn =
+                        requireReasoningHistory ||
+                        (activeToolChainUsesThinking && turn.ToolCalls is { Count: > 0 });
+                    WriteStructuredChatTurn(writer, turn, requireOnTurn, preserveNonEmptyReasoning);
                 }
             }
 
@@ -415,7 +438,14 @@ internal static partial class AiChatTransportClient
             }
         }
 
-        writer.WriteString("content", turn.Content ?? string.Empty);
+        if (string.Equals(turn.Role, "user", StringComparison.OrdinalIgnoreCase))
+        {
+            WriteUserMessageContent(writer, turn.Content, turn.Images);
+        }
+        else
+        {
+            writer.WriteString("content", turn.Content ?? string.Empty);
+        }
 
         if (hasToolCalls)
         {
@@ -437,6 +467,75 @@ internal static partial class AiChatTransportClient
         writer.WriteEndObject();
     }
 
+    private static bool HasAnyValidImagePart(IReadOnlyList<AiChatImagePart>? images)
+    {
+        if (images is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        for (int i = 0; i < images.Count; i++)
+        {
+            if (images[i] is { Base64Data: { } b64 } && !string.IsNullOrWhiteSpace(b64))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void WriteUserMessageContent(
+        Utf8JsonWriter writer,
+        string? textContent,
+        IReadOnlyList<AiChatImagePart>? images)
+    {
+        if (!HasAnyValidImagePart(images))
+        {
+            writer.WriteString("content", textContent ?? string.Empty);
+            return;
+        }
+
+        writer.WriteStartArray("content");
+        if (!string.IsNullOrEmpty(textContent))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", "text");
+            writer.WriteString("text", textContent);
+            writer.WriteEndObject();
+        }
+
+        int emitted = 0;
+        foreach (AiChatImagePart img in images!)
+        {
+            if (img is null || string.IsNullOrWhiteSpace(img.Base64Data))
+            {
+                continue;
+            }
+
+            if (emitted >= StudioReferenceImageAttachment.MaxAttachmentsPerTurn)
+            {
+                break;
+            }
+
+            string mime = string.IsNullOrWhiteSpace(img.MimeType) ? "image/jpeg" : img.MimeType.Trim();
+            string b64 = img.Base64Data.Trim();
+            string dataUrl = b64.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                ? b64
+                : $"data:{mime};base64,{b64}";
+
+            writer.WriteStartObject();
+            writer.WriteString("type", "image_url");
+            writer.WriteStartObject("image_url");
+            writer.WriteString("url", dataUrl);
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+            emitted++;
+        }
+
+        writer.WriteEndArray();
+    }
+
     internal static ByteArrayContent CreateJsonContent(byte[] payload)
     {
         var content = new ByteArrayContent(payload);
@@ -456,7 +555,7 @@ internal static partial class AiChatTransportClient
 
         if (endpoint.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))
         {
-            req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://deskbox.app");
+            req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/CyberShadowX/DeskCue");
             req.Headers.TryAddWithoutValidation("X-Title", "DeskCue");
         }
     }
@@ -481,7 +580,10 @@ internal static partial class AiChatTransportClient
         Func<string>? compactUserPromptFactory = null,
         bool allowAutoSynthesisThinking = false,
         bool forceReasoningHistory = false,
-        IReadOnlyList<AiChatTurnMessage>? prefixMessages = null)
+        IReadOnlyList<AiChatTurnMessage>? prefixMessages = null,
+        IReadOnlyList<AiChatImagePart>? userImages = null,
+        bool readOnlyStudioTools = false,
+        StudioRequestBudget? requestBudget = null, StudioToolScope toolScope = StudioToolScope.Full)
     {
         if (string.IsNullOrWhiteSpace(resolved.Endpoint))
         {
@@ -491,7 +593,7 @@ internal static partial class AiChatTransportClient
                 string.Empty,
                 [],
                 null,
-                "Invalid HTTP/HTTPS endpoint URL.",
+                AiServiceFeedback.Text("Address"),
                 retriedWithoutTools);
         }
 
@@ -504,7 +606,7 @@ internal static partial class AiChatTransportClient
         int? currentMaxTokensOverride = studioMaxTokensOverride;
         bool currentRetriedWithoutTools = retriedWithoutTools;
         bool currentRetriedContextOverflow = retriedContextOverflow;
-        bool currentForceReasoningHistory = forceReasoningHistory;
+        bool currentForceReasoningHistory = forceReasoningHistory || aiService.IsReasoningHistoryRequiredRoute(resolved);
         bool currentOmitTemperature = false;
         ResolvedAiInvocation activeAttemptResolved = currentResolved;
 
@@ -544,7 +646,9 @@ internal static partial class AiChatTransportClient
                     includeStreamUsageOptions: currentAllowParamFallback && !AiContextBudgetResolver.IsLocalModelRoute(activeAttemptResolved),
                     forceIncludeReasoningHistory: currentForceReasoningHistory,
                     omitTemperature: currentOmitTemperature,
-                    prefixMessages: prefixMessages);
+                    prefixMessages: prefixMessages,
+                    userImages: userImages,
+                    readOnlyStudioTools: readOnlyStudioTools, toolScope: toolScope);
 
                 using var req = new HttpRequestMessage(HttpMethod.Post, activeAttemptResolved.Endpoint)
                 {
@@ -553,6 +657,10 @@ internal static partial class AiChatTransportClient
                 req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 ApplyAuthHeaders(req, activeAttemptResolved.Endpoint, activeAttemptResolved.ApiKey);
+
+                if (requestBudget is not null && !requestBudget.TrySpend())
+                    return new StudioStreamRoundOutcome(false, string.Empty, string.Empty, [], null,
+                        Localized.T("CustomWidget.Workshop.Review.Budget"), currentRetriedWithoutTools);
 
                 using HttpResponseMessage resp = await aiService.HttpClient.SendAsync(
                     req,
@@ -572,8 +680,9 @@ internal static partial class AiChatTransportClient
                             statusCode is 400 or 422 &&
                             ErrorRequiresReasoningContentInHistory(errBody))
                         {
+                            aiService.MarkReasoningHistoryRequiredRoute(activeAttemptResolved);
                             App.Log(
-                                $"[StudioAI] HTTP {statusCode} missing reasoning_content in history (provider={activeAttemptResolved.Preset.Id}, model={activeAttemptResolved.Model}, err={errExcerpt}); retrying with reasoning_content preserved on all assistant turns");
+                                $"[StudioAI] HTTP {statusCode} missing reasoning_content in history (provider={activeAttemptResolved.Preset.Id}, model={activeAttemptResolved.Model}, err={errExcerpt}); caching route and retrying with reasoning_content preserved on all assistant turns");
                             currentForceReasoningHistory = true;
                             continue;
                         }
@@ -614,7 +723,14 @@ internal static partial class AiChatTransportClient
                         {
                             int learnedLimit = parsedContextLimit ?? 16_384;
                             aiService.RecordLearnedContextLimit(activeAttemptResolved, learnedLimit);
-                            currentUserPrompt = compactUserPromptFactory?.Invoke() ?? currentUserPrompt;
+                            if (compactUserPromptFactory is not null)
+                            {
+                                string compactPrompt = compactUserPromptFactory();
+                                if (currentUserPrompt.Length == 0 && currentTurns.Count > 0 && currentTurns[0].Images is { Count: > 0 })
+                                    currentTurns = StudioContextCompactor.ReplaceImagePrompt(currentTurns, compactPrompt);
+                                else
+                                    currentUserPrompt = compactPrompt;
+                            }
                             currentTurns = StudioContextCompactor.CompactSupersededStructuredTurns(
                                 currentTurns,
                                 compactAllWriteBundles: true,
@@ -655,7 +771,7 @@ internal static partial class AiChatTransportClient
                         [],
                         null,
                         FormatHttpError(resp.StatusCode, errBody),
-                        currentRetriedWithoutTools);
+                        currentRetriedWithoutTools, ImageRejected: StudioRenderEvidence.RejectedImage(errBody), ServiceUnavailable: AiServiceFeedback.IsServiceFailure(resp.StatusCode, errBody));
                 }
 
                 var callLatencySw = Stopwatch.StartNew();
@@ -705,8 +821,8 @@ internal static partial class AiChatTransportClient
                         string.Empty,
                         [],
                         null,
-                        TryExtractStructuredJsonErrorMessage(jsonBody) ?? Localized.T("CustomWidget.AiApi.Error.MalformedResponse"),
-                        currentRetriedWithoutTools);
+                        AiServiceFeedback.FromResponse(resp.StatusCode, jsonBody),
+                        currentRetriedWithoutTools, ImageRejected: StudioRenderEvidence.RejectedImage(jsonBody), ServiceUnavailable: AiServiceFeedback.IsServiceFailure(resp.StatusCode, jsonBody));
                 }
 
                 var accumulator = new StreamingTurnAccumulator();
@@ -760,8 +876,8 @@ internal static partial class AiChatTransportClient
                                 string.Empty,
                                 [],
                                 lastFinishReason,
-                                streamError,
-                                currentRetriedWithoutTools);
+                                AiServiceFeedback.FromResponse(HttpStatusCode.OK, streamError),
+                                currentRetriedWithoutTools, ImageRejected: StudioRenderEvidence.RejectedImage(streamError), ServiceUnavailable: AiServiceFeedback.IsServiceFailure(HttpStatusCode.OK, streamError));
                             return false;
                         }
                         return true;
@@ -777,7 +893,7 @@ internal static partial class AiChatTransportClient
                             string.Empty,
                             [],
                             lastFinishReason,
-                            Localized.T("CustomWidget.AiApi.Error.MalformedResponse"),
+                            AiServiceFeedback.Text("Response"),
                             currentRetriedWithoutTools);
                         return false;
                     }
@@ -806,7 +922,7 @@ internal static partial class AiChatTransportClient
                         lastStage = stage;
                         lastActiveTool = activeTool;
                         lastEmitMs = nowMs;
-                        EmitBoundedProgress(onProgress, stage, activeAttemptResolved, accumulator, sw.Elapsed, sseCompletionTokens);
+                        EmitBoundedProgress(onProgress, stage, activeAttemptResolved, accumulator, sw.Elapsed, sseCompletionTokens, readOnlyStudioTools);
                     }
 
                     if (hasMoreAttempts &&
@@ -842,7 +958,7 @@ internal static partial class AiChatTransportClient
                         string.Empty,
                         [],
                         lastFinishReason,
-                        Localized.T("CustomWidget.AiApi.Error.MalformedResponse"),
+                        AiServiceFeedback.Text("Response"),
                         currentRetriedWithoutTools);
                 }
 
@@ -890,7 +1006,7 @@ internal static partial class AiChatTransportClient
 
                     if (TryExtractStructuredJsonErrorMessage(rawBody) is { Length: > 0 } nonSseErr)
                     {
-                        return new StudioStreamRoundOutcome(false, string.Empty, string.Empty, [], null, nonSseErr, currentRetriedWithoutTools);
+                        return new StudioStreamRoundOutcome(false, string.Empty, string.Empty, [], null, AiServiceFeedback.FromResponse(HttpStatusCode.OK, nonSseErr), currentRetriedWithoutTools, ImageRejected: StudioRenderEvidence.RejectedImage(nonSseErr), ServiceUnavailable: AiServiceFeedback.IsServiceFailure(HttpStatusCode.OK, nonSseErr));
                     }
                 }
 
@@ -979,19 +1095,19 @@ internal static partial class AiChatTransportClient
         }
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
         {
-            App.Log($"[StudioAI] Studio SSE stream timed out (provider={activeAttemptResolved.Preset.Id}, model={activeAttemptResolved.Model}, elapsedMs={sw.ElapsedMilliseconds}, err={ex.Message})");
+            App.Log($"[StudioAI] Studio SSE stream timed out (provider={activeAttemptResolved.Preset.Id}, model={activeAttemptResolved.Model}, elapsedMs={sw.ElapsedMilliseconds}, err={ex.GetType().Name})");
             return new StudioStreamRoundOutcome(
                 false,
                 string.Empty,
                 string.Empty,
                 [],
                 null,
-                Localized.T("CustomWidget.AiApi.Error.StreamTimeout"),
+                AiServiceFeedback.Text("Timeout"),
                 currentRetriedWithoutTools);
         }
         catch (Exception ex)
         {
-            return new StudioStreamRoundOutcome(false, string.Empty, string.Empty, [], null, ex.Message, currentRetriedWithoutTools);
+            return new StudioStreamRoundOutcome(false, string.Empty, string.Empty, [], null, AiServiceFeedback.FromTransport(ex, activeAttemptResolved), currentRetriedWithoutTools, ServiceUnavailable:true);
         }
     }
 
@@ -1080,7 +1196,8 @@ internal static partial class AiChatTransportClient
         ResolvedAiInvocation resolved,
         StreamingTurnAccumulator accumulator,
         TimeSpan elapsed,
-        int reportedCompletionTokens = 0)
+        int reportedCompletionTokens = 0,
+        bool includeReplyPreview = false)
     {
         if (onProgress is null)
         {
@@ -1107,7 +1224,9 @@ internal static partial class AiChatTransportClient
             StreamingHint: accumulator.GetStreamingHint(),
             ThinkingTokens: thinkTokens,
             ContentTokens: contentTokens,
-            TotalOutputTokens: totalOutTokens));
+            TotalOutputTokens: totalOutTokens,
+            LiveThoughtTitle: accumulator.LatestThoughtTitle,
+            ReplyPreview: includeReplyPreview ? accumulator.GetStreamingReply() : null));
     }
 
     internal static async Task<(bool Success, int StatusCode, TimeSpan? RetryAfter, string Content, string? Error)>
@@ -1125,7 +1244,7 @@ internal static partial class AiChatTransportClient
     {
         if (string.IsNullOrWhiteSpace(resolved.Endpoint))
         {
-            return (false, 400, null, string.Empty, "Invalid HTTP/HTTPS endpoint URL.");
+            return (false, 400, null, string.Empty, AiServiceFeedback.Text("Address"));
         }
 
         bool effectiveIncludeThinking = includeThinkingParams && !aiService.IsThinkingParamsUnsupportedRoute(resolved);
@@ -1206,8 +1325,7 @@ internal static partial class AiChatTransportClient
                 }
 
                 return (false, (int)resp.StatusCode, null, string.Empty,
-                    TryExtractStructuredJsonErrorMessage(jsonBody)
-                    ?? Localized.T("CustomWidget.AiApi.Error.MalformedResponse"));
+                    AiServiceFeedback.FromResponse(resp.StatusCode, jsonBody));
             }
 
             var rawContentBuilder = new StringBuilder(1024);
@@ -1246,7 +1364,7 @@ internal static partial class AiChatTransportClient
                 {
                     if (!string.IsNullOrWhiteSpace(streamError))
                     {
-                        sseErrorResult = (false, 200, null, string.Empty, streamError);
+                        sseErrorResult = (false, 200, null, string.Empty, AiServiceFeedback.FromResponse(HttpStatusCode.OK, streamError));
                         return false;
                     }
                     return true;
@@ -1254,7 +1372,7 @@ internal static partial class AiChatTransportClient
 
                 if ((long)rawContentBuilder.Length + reasoningBuilder.Length > MaxSseCumulativeChars)
                 {
-                    sseErrorResult = (false, 502, null, string.Empty, Localized.T("CustomWidget.AiApi.Error.MalformedResponse"));
+                    sseErrorResult = (false, 502, null, string.Empty, AiServiceFeedback.Text("Response"));
                     return false;
                 }
 
@@ -1278,7 +1396,7 @@ internal static partial class AiChatTransportClient
 
             if (exitKind == SseStreamExitKind.Oversized)
             {
-                return (false, 502, null, string.Empty, Localized.T("CustomWidget.AiApi.Error.MalformedResponse"));
+                return (false, 502, null, string.Empty, AiServiceFeedback.Text("Response"));
             }
 
             if (sseErrorResult.HasValue)
@@ -1305,7 +1423,7 @@ internal static partial class AiChatTransportClient
 
                 if (TryExtractStructuredJsonErrorMessage(rawBody) is { Length: > 0 } nonSseErr)
                 {
-                    return (false, 200, null, string.Empty, nonSseErr);
+                    return (false, 200, null, string.Empty, AiServiceFeedback.FromResponse(HttpStatusCode.OK, nonSseErr));
                 }
             }
 
@@ -1325,16 +1443,16 @@ internal static partial class AiChatTransportClient
         }
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
         {
-            return (false, 503, null, string.Empty, Localized.T("CustomWidget.AiApi.Error.StreamTimeout"));
+            return (false, 503, null, string.Empty, AiServiceFeedback.Text("Timeout"));
         }
         catch (HttpRequestException ex)
         {
             int code = ex.StatusCode.HasValue ? (int)ex.StatusCode.Value : 503;
-            return (false, code, null, string.Empty, ex.Message);
+            return (false, code, null, string.Empty, AiServiceFeedback.FromTransport(ex, resolved));
         }
         catch (Exception ex)
         {
-            return (false, 0, null, string.Empty, ex.Message);
+            return (false, 0, null, string.Empty, AiServiceFeedback.FromTransport(ex, resolved));
         }
     }
 

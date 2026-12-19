@@ -82,11 +82,13 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
         Thickness? hostBorderThickness = null,
         Brush? hostRestBackground = null,
         Brush? hostHoverBackground = null,
-        Brush? hostBorderBrush = null)
+        Brush? hostBorderBrush = null,
+        bool isolatedLayout = false)
     {
         _ownerHwndResolver = ownerHwndResolver ?? (static () => IntPtr.Zero);
         _cultureResolver = cultureResolver ?? LocalizationService.ResolveAmbientCultureName;
-        _isInteractiveAllowed = isInteractiveAllowed;
+        _isInteractiveAllowed = isInteractiveAllowed && !isolatedLayout;
+        if (isolatedLayout) IsHitTestVisible = false;
         _restLabelText = initialTitle;
         _dropHintText = initialDropHint;
         _clearTooltipText = initialClearTooltip;
@@ -294,9 +296,12 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
             _clearButton.Click += OnClearButtonClick;
         }
 
-        Loaded += OnLoaded;
-        Unloaded += OnUnloaded;
-        ActualThemeChanged += OnActualThemeChanged;
+        if (!isolatedLayout)
+        {
+            Loaded += OnLoaded;
+            Unloaded += OnUnloaded;
+            ActualThemeChanged += OnActualThemeChanged;
+        }
     }
 
     public long CurrentItemCount => Math.Max(0, _itemCount);
@@ -360,7 +365,7 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
     /// </summary>
     public bool ContainsScreenPoint(int screenX, int screenY, IntPtr hostHwnd)
     {
-        if (_isDisposed ||
+        if (!_isInteractiveAllowed || _isDisposed ||
             !IsLoaded ||
             Visibility != Visibility.Visible ||
             _cardSurface.ActualWidth <= 0 ||
@@ -433,8 +438,8 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
 
     public async Task<int> HandleDroppedPathsAsync(IReadOnlyList<string> paths)
     {
-        PlaySwallowAnimation();
-        if (paths is not { Count: > 0 })
+        SetDragHover(false);
+        if (!_isInteractiveAllowed || _isDisposed || paths is not { Count: > 0 })
         {
             return 0;
         }
@@ -444,6 +449,11 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
                 paths,
                 _ownerHwndResolver(),
                 _cultureResolver());
+        if (outcome.RecycledCount > 0)
+        {
+            PlaySwallowAnimation();
+        }
+
         return outcome.RecycledCount;
     }
 
@@ -849,13 +859,11 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
             return;
         }
 
-        bool hasFiles = e.DataView.Contains(StandardDataFormats.StorageItems) ||
-                        DeskCueDragData.IsInternalFileDrag(e.DataView);
-        if (hasFiles)
+        if (DeskCueDragData.HasDroppedFiles(e.DataView))
         {
-            e.AcceptedOperation = (e.AllowedOperations & DataPackageOperation.Move) != 0
-                ? DataPackageOperation.Move
-                : DataPackageOperation.Copy;
+            e.AcceptedOperation = (e.AllowedOperations & DataPackageOperation.Copy) != 0
+                ? DataPackageOperation.Copy
+                : DataPackageOperation.Move;
             e.DragUIOverride.Caption = LocalizationService.TranslateForCulture(
                 _cultureResolver(),
                 "Widget.DropOnRecycleBinHint");
@@ -876,21 +884,25 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
 
     private async void OnCardXamlDrop(object sender, DragEventArgs e)
     {
-        if (!_isInteractiveAllowed)
+        if (!_isInteractiveAllowed || !DeskCueDragData.HasDroppedFiles(e.DataView))
         {
+            SetDragHover(false);
             return;
         }
 
         e.Handled = true;
+        DataPackageOperation allowedOperations = e.AllowedOperations;
         DragOperationDeferral deferral = e.GetDeferral();
         try
         {
-            var paths = DeskCueDragData.GetInternalDroppedFiles(e.DataView)
-                .Select(static f => f.Path)
-                .Where(static p => !string.IsNullOrWhiteSpace(p))
-                .ToList();
-
-            if (paths.Count == 0 && e.DataView.Contains(StandardDataFormats.StorageItems))
+            e.AcceptedOperation = DataPackageOperation.None;
+            var paths = new List<string>();
+            if (DeskCueDragData.GetRawInternalSourcePaths(e.DataView).Any())
+            {
+                using var batch = await DeskCueDragData.TryGetDroppedFilesAsync(e.DataView);
+                paths.AddRange(batch.Files.Select(f => f.Path));
+            }
+            else if (e.DataView.Contains(StandardDataFormats.StorageItems))
             {
                 IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
                 foreach (IStorageItem item in items)
@@ -909,14 +921,31 @@ internal sealed partial class CustomWidgetRecycleBinCard : Grid, IDisposable
                 return;
             }
 
-            e.AcceptedOperation = (e.AllowedOperations & DataPackageOperation.Move) != 0
-                ? DataPackageOperation.Move
-                : DataPackageOperation.Copy;
-            await HandleDroppedPathsAsync(paths);
+            if (DeskCueDragData.IsInternalFileDrag(e.DataView) &&
+                e.DataView.Properties.TryGetValue(DeskCueDragData.DragSessionIdProperty, out object? rawSessionId) &&
+                rawSessionId is string sessionId &&
+                !string.IsNullOrWhiteSpace(sessionId))
+            {
+                ActiveDeskCueDragRegistry.MarkClaimedByDeskCueDropTarget(sessionId, "custom-recycle-bin");
+            }
+            else if (ActiveDeskCueDragRegistry.TryMatch(paths, out string matchedSessionId, out string matchedWidgetId, out _) &&
+                     !string.IsNullOrWhiteSpace(matchedSessionId))
+            {
+                ActiveDeskCueDragRegistry.MarkClaimedByDeskCueDropTarget(
+                    matchedSessionId,
+                    string.IsNullOrWhiteSpace(matchedWidgetId) ? "custom-recycle-bin" : matchedWidgetId);
+            }
+
+            int recycled = await HandleDroppedPathsAsync(paths);
+            // The bin already performed the operation. Never authorize a
+            // second deletion by the source, including on partial results.
+            e.AcceptedOperation = recycled == paths.Count && allowedOperations.HasFlag(DataPackageOperation.Copy)
+                ? DataPackageOperation.Copy : DataPackageOperation.None;
         }
         catch (Exception ex)
         {
             SetDragHover(false);
+            e.AcceptedOperation = DataPackageOperation.None;
             App.Log($"[CustomWidget.RecycleBin] XAML drop failed: {ex.Message}");
         }
         finally

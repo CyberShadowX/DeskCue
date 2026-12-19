@@ -3,17 +3,15 @@ namespace DeskCue.Services;
 using DeskCue.Models;
 
 /// <summary>
-/// Capsule-override reset operations on an AppSettings graph (batch R2).
-/// Shared by the settings view model (host-local mirror, for immediate UI
-/// feedback) and the layout-write command executor (main-process
-/// authoritative state) so both sides run identical logic. Extracted
-/// verbatim from the pre-split SettingsViewModel capsule commands.
+/// Capsule mutations run on the main layout. The settings host receives the resulting slice.
+/// The caller owns locking, persistence and presentation updates.
 /// </summary>
 internal static class CapsuleOverrideResetter
 {
     internal static bool ClearWidget(WidgetConfig widget)
     {
         bool changed = widget.Metadata?.Remove(WidgetCollapseBehaviorNames.MetadataKey) == true;
+        changed |= widget.Metadata?.Remove(WidgetCompactExpansionDirectionPolicy.OverrideMetadataKey) == true;
         if (widget.CompactWidth is not null)
         {
             widget.CompactWidth = null;
@@ -50,6 +48,12 @@ internal static class CapsuleOverrideResetter
             changed = true;
         }
 
+        if (group.CompactExpansionDirection is not null)
+        {
+            group.CompactExpansionDirection = null;
+            changed = true;
+        }
+
         return changed;
     }
 
@@ -73,7 +77,7 @@ internal static class CapsuleOverrideResetter
     private static bool ResetBehaviorOnly(AppSettings settings)
     {
         int changed = 0;
-        foreach (WidgetConfig widget in settings.Widgets)
+        foreach (WidgetConfig widget in settings.WidgetLayout.Widgets)
         {
             if (widget.Metadata?.Remove(WidgetCollapseBehaviorNames.MetadataKey) == true)
             {
@@ -81,7 +85,7 @@ internal static class CapsuleOverrideResetter
             }
         }
 
-        foreach (WidgetGroupConfig group in settings.WidgetGroups)
+        foreach (WidgetGroupConfig group in settings.WidgetLayout.WidgetGroups)
         {
             if (!string.Equals(group.CollapseBehavior, WidgetCollapseBehaviorNames.System, StringComparison.Ordinal))
             {
@@ -96,7 +100,7 @@ internal static class CapsuleOverrideResetter
     private static bool ResetWidthsOnly(AppSettings settings)
     {
         int changed = 0;
-        foreach (WidgetConfig widget in settings.Widgets)
+        foreach (WidgetConfig widget in settings.WidgetLayout.Widgets)
         {
             if (widget.CompactWidth is not null)
             {
@@ -105,7 +109,7 @@ internal static class CapsuleOverrideResetter
             }
         }
 
-        foreach (WidgetGroupConfig group in settings.WidgetGroups)
+        foreach (WidgetGroupConfig group in settings.WidgetLayout.WidgetGroups)
         {
             if (group.CompactWidth is not null)
             {
@@ -119,7 +123,7 @@ internal static class CapsuleOverrideResetter
 
     private static bool ResetForWidget(AppSettings settings, string widgetId)
     {
-        WidgetConfig? widget = settings.Widgets.FirstOrDefault(candidate =>
+        WidgetConfig? widget = settings.WidgetLayout.Widgets.FirstOrDefault(candidate =>
             string.Equals(candidate.Id, widgetId, StringComparison.Ordinal));
         if (widget is null)
         {
@@ -130,7 +134,7 @@ internal static class CapsuleOverrideResetter
         WidgetGroupConfig? group = WidgetGroupSettings.FindByMember(settings, widgetId);
         if (group is not null)
         {
-            foreach (WidgetConfig member in settings.Widgets.Where(candidate =>
+            foreach (WidgetConfig member in settings.WidgetLayout.Widgets.Where(candidate =>
                          group.MemberIds.Contains(candidate.Id, StringComparer.Ordinal)))
             {
                 changed |= ClearWidget(member);
@@ -145,12 +149,12 @@ internal static class CapsuleOverrideResetter
     private static bool ResetAll(AppSettings settings)
     {
         bool changed = false;
-        foreach (WidgetConfig widget in settings.Widgets)
+        foreach (WidgetConfig widget in settings.WidgetLayout.Widgets)
         {
             changed |= ClearWidget(widget);
         }
 
-        foreach (WidgetGroupConfig group in settings.WidgetGroups)
+        foreach (WidgetGroupConfig group in settings.WidgetLayout.WidgetGroups)
         {
             changed |= ClearGroup(group);
         }

@@ -206,7 +206,7 @@ public sealed class WidgetTextShadowContractTests
     public void Setting_TogglesThroughTheSchemaAndBothWindows()
     {
         Assert.Contains(
-            "CurrentSchemaVersion = 19",
+            "CurrentSchemaVersion = 22",
             File.ReadAllText(TestPaths.FromRepository(
                 "src/DeskCue/Services/SettingsMigrationService.cs")),
             StringComparison.Ordinal);

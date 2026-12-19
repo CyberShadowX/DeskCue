@@ -57,16 +57,128 @@ public partial class App
                 ? history.GetFrecencyBoost
                 : null,
             clipboardPreviewImageResolver: clip =>
-                ClipboardRuntimePolicy.IsMonitoringActive(SettingsService.Settings)
+                ClipboardRuntimePolicy.IsHistoryInUse(SettingsService.Settings)
                     ? EnsureClipboardHistoryService().ResolveThumbnailPath(clip)
-                    : null);
+                    : null,
+            clipboardProgressiveOcrTrigger: TriggerClipboardSearchOcrAsync)
+        {
+            History = _searchHistoryService
+        };
+    }
+
+    private CancellationTokenSource? _globalSearchClipboardOcrCts;
+    private int _globalSearchClipboardOcrRunning;
+
+    internal void CancelGlobalSearchClipboardOcr()
+    {
+        if (Interlocked.Exchange(ref _globalSearchClipboardOcrCts, null) is { } cts)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private static int CountPendingSearchOcrImages(IReadOnlyList<ClipboardHistoryItem> items)
+    {
+        int count = 0;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (ClipboardHistoryService.IsEligibleForProgressiveSearchOcr(items[i]))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private Task TriggerClipboardSearchOcrAsync(CancellationToken unusedSearchToken)
+    {
+        _ = unusedSearchToken;
+        if (IsShuttingDown ||
+            !ClipboardOcrService.IsSupported ||
+            !ClipboardRuntimePolicy.IsHistoryInUse(SettingsService.Settings))
+        {
+            return Task.CompletedTask;
+        }
+
+        if (Volatile.Read(ref _globalSearchClipboardOcrRunning) == 1)
+        {
+            return Task.CompletedTask;
+        }
+
+        CancelGlobalSearchClipboardOcr();
+        var cts = new CancellationTokenSource();
+        CancellationToken token = cts.Token;
+        _globalSearchClipboardOcrCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(350, token).ConfigureAwait(false);
+                if (IsShuttingDown ||
+                    token.IsCancellationRequested ||
+                    _searchPopupWindow is not { IsPopupVisible: true })
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _globalSearchClipboardOcrRunning, 1, 0) != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    ClipboardHistoryService service = EnsureClipboardHistoryService();
+                    while (!IsShuttingDown &&
+                           !token.IsCancellationRequested &&
+                           _searchPopupWindow is { IsPopupVisible: true })
+                    {
+                        int beforePending = CountPendingSearchOcrImages(service.Items);
+                        if (beforePending == 0)
+                        {
+                            break;
+                        }
+
+                        _ = await service
+                            .ScanPendingImagesForSearchAsync(maxImages: 14, token)
+                            .ConfigureAwait(false);
+                        int afterPending = CountPendingSearchOcrImages(service.Items);
+                        if (afterPending == 0 || afterPending >= beforePending)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    Volatile.Write(ref _globalSearchClipboardOcrRunning, 0);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref _globalSearchClipboardOcrCts, null, cts);
+                cts.Dispose();
+            }
+        });
+
+        return Task.CompletedTask;
     }
 
     private async Task<IReadOnlyList<ClipboardHistoryItem>> GetClipboardItemsForSearchAsync(
         CancellationToken cancellationToken)
     {
         if (IsShuttingDown ||
-            !ClipboardRuntimePolicy.IsMonitoringActive(SettingsService.Settings))
+            !ClipboardRuntimePolicy.IsHistoryInUse(SettingsService.Settings))
         {
             return [];
         }
@@ -102,14 +214,14 @@ public partial class App
         if (actionId.StartsWith(SearchWebAndUrlEvaluator.OpenUrlActionPrefix, StringComparison.Ordinal))
         {
             string targetUrl = actionId[SearchWebAndUrlEvaluator.OpenUrlActionPrefix.Length..].Trim();
-            SearchWebAndUrlEvaluator.TryLaunchSafeExternalUri(targetUrl);
+            _ = SearchWebAndUrlEvaluator.TryLaunchSafeExternalUriAsync(targetUrl);
             return;
         }
 
         if (actionId.StartsWith(SearchWebAndUrlEvaluator.WebSearchActionPrefix, StringComparison.Ordinal))
         {
             string searchUrl = actionId[SearchWebAndUrlEvaluator.WebSearchActionPrefix.Length..].Trim();
-            SearchWebAndUrlEvaluator.TryLaunchSafeExternalUri(searchUrl);
+            _ = SearchWebAndUrlEvaluator.TryLaunchSafeExternalUriAsync(searchUrl);
             return;
         }
 
@@ -119,7 +231,7 @@ public partial class App
             string calcText = actionId[copyCalcPrefix.Length..];
             if (!string.IsNullOrEmpty(calcText))
             {
-                CopyPlainTextToSystemClipboard(calcText);
+                await CopyPlainTextToSystemClipboardAsync(calcText);
             }
             return;
         }
@@ -129,7 +241,7 @@ public partial class App
         {
             string clipId = actionId[clipboardCopyPrefix.Length..].Trim();
             if (!string.IsNullOrWhiteSpace(clipId) &&
-                ClipboardRuntimePolicy.IsMonitoringActive(SettingsService.Settings))
+                ClipboardRuntimePolicy.IsHistoryInUse(SettingsService.Settings))
             {
                 ClipboardHistoryService clipService = EnsureClipboardHistoryService();
                 IReadOnlyList<ClipboardHistoryItem> items = await clipService.GetItemsAsync();
@@ -187,14 +299,16 @@ public partial class App
         }
     }
 
-    private static void CopyPlainTextToSystemClipboard(string value)
+    private static async Task CopyPlainTextToSystemClipboardAsync(string value)
     {
         try
         {
             var dataPackage = new Windows.ApplicationModel.DataTransfer.DataPackage();
             dataPackage.SetText(value);
-            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
-            Windows.ApplicationModel.DataTransfer.Clipboard.Flush();
+            if (await Platform.ClipboardAccess.TryWriteAsync(dataPackage))
+                DeskCueClipboardWriteScope.MarkText(value);
+            else
+                Log("[Search] Clipboard unavailable.");
         }
         catch (Exception ex)
         {
@@ -202,9 +316,21 @@ public partial class App
         }
     }
 
-    private async Task QuickCreateTodoFromSearchAsync(string todoText, bool openAfterSave = false)
+    private Task QuickCreateTodoFromSearchAsync(string todoText, bool openAfterSave = false)
     {
-        var result = await CreateTodoItemWithResultFromTextAsync(todoText);
+        var schedule = Helpers.TodoNaturalDateParser.Parse(todoText, DateTimeOffset.Now, SettingsService.Settings.Todo);
+        if (!schedule.CanSave && schedule.Visible)
+        {
+            // Finish closing the selected result before reopening the unresolved draft.
+            UiDispatcherQueue.TryEnqueue(() => OpenSearchPopupWithQuery("+ " + todoText));
+            return Task.CompletedTask;
+        }
+        return SaveSearchTodoAsync(schedule, openAfterSave);
+    }
+
+    private async Task SaveSearchTodoAsync(Helpers.TodoSchedule schedule, bool openAfterSave)
+    {
+        var result = await CreateTodoItemWithResultFromTextAsync(schedule.Title, schedule);
         if (!result.Succeeded)
         {
             return;
@@ -409,7 +535,7 @@ public partial class App
         return result.Succeeded;
     }
 
-    internal async Task<(bool Succeeded, string? WidgetId, string? ItemId, string NormalizedText)> CreateTodoItemWithResultFromTextAsync(string todoText)
+    internal async Task<(bool Succeeded, string? WidgetId, string? ItemId, string NormalizedText)> CreateTodoItemWithResultFromTextAsync(string todoText, Helpers.TodoSchedule? schedule = null)
     {
         if (WidgetManager is null ||
             string.IsNullOrWhiteSpace(todoText) ||
@@ -456,12 +582,11 @@ public partial class App
         }
 
         string newItemId = Guid.NewGuid().ToString("N");
-        bool? liveAdded = await WidgetManager.TryAddExternalTodoItemAsync(
-            todoConfig.Id,
-            normalized,
-            dueDate: null,
-            DeskCue.ViewModels.TodoPriority.Normal,
-            newItemId);
+        if (schedule is not null) schedule = schedule with { Title = normalized };
+        bool? liveAdded = schedule is { Due: not null }
+            ? await WidgetManager.TryAddScheduledTodoItemAsync(todoConfig.Id, schedule, newItemId)
+            : await WidgetManager.TryAddExternalTodoItemAsync(
+                todoConfig.Id, normalized, dueDate: null, DeskCue.ViewModels.TodoPriority.Normal, newItemId);
         if (liveAdded is not null)
         {
             return liveAdded.Value
@@ -486,6 +611,7 @@ public partial class App
             CreatedAt = now,
             UpdatedAt = now
         };
+        schedule?.ApplyTo(item);
         if (addToBottom)
         {
             data.Items.Add(item);

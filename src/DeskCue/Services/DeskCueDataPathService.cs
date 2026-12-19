@@ -8,17 +8,31 @@ public sealed class DeskCueDataPathService
 {
     public const string DevelopmentRootEnvironmentVariable = "DESKCUE_DEV_DATA_ROOT";
     public const string AotPreviewRootEnvironmentVariable = "DESKCUE_AOT_PREVIEW_DATA_ROOT";
-    internal const string StoreDurableSubdirectoryName = ".appdata";
-    internal const string StoreDurableRecoverySubdirectoryName = ".appdata-recovery";
+    internal const string StoreDurableRootDirectoryName = ".deskcue";
+    internal const string StoreDurableRecoveryDirectoryName = ".deskcue-recovery";
+    internal const string LegacyStoreDurableSubdirectoryName = ".appdata";
+    internal const string LegacyStoreDurableRecoverySubdirectoryName = ".appdata-recovery";
     private const string ProductionInstanceScope = "0F10D29D";
 
     private static readonly object s_currentGate = new();
     private static DeskCueDataPathService? s_current;
 
     private readonly string _recoveryDirectory;
+    private readonly string _updatesDirectory;
+    private readonly string _updaterLogFilePath;
     private readonly string _legacyLocalAppDataRoot;
     private readonly string _legacyRecoveryRoot;
+    private readonly string _legacyStoreAppDataRoot;
+    private readonly string _legacyStoreRecoveryRoot;
     private readonly bool _isMicrosoftStore;
+
+    internal static void ResetCurrentInstance()
+    {
+        lock (s_currentGate)
+        {
+            Volatile.Write(ref s_current, null);
+        }
+    }
 
     public static DeskCueDataPathService Current
     {
@@ -35,7 +49,11 @@ public sealed class DeskCueDataPathService
                 existing = s_current;
                 if (existing is null)
                 {
-                    existing = new(ResolveConfiguredRoot(), deferStoreMigration: true);
+                    string? devOverride = ResolveConfiguredRoot();
+                    existing = new(
+                        devOverride,
+                        deferStoreMigration: true,
+                        useBootstrapStore: string.IsNullOrWhiteSpace(devOverride));
                     Volatile.Write(ref s_current, existing);
                 }
 
@@ -50,7 +68,7 @@ public sealed class DeskCueDataPathService
     internal static void InitializeForTests(string rootPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(rootPath);
-        SetTestPaths(new DeskCueDataPathService(rootPath, deferStoreMigration: true));
+        SetTestPaths(new DeskCueDataPathService(rootPath, deferStoreMigration: true, useBootstrapStore: false));
     }
 
     internal static void SetTestPaths(DeskCueDataPathService paths)
@@ -72,17 +90,19 @@ public sealed class DeskCueDataPathService
     }
 
     public DeskCueDataPathService(string? rootPath = null)
-        : this(rootPath, deferStoreMigration: false)
+        : this(rootPath, deferStoreMigration: false, useBootstrapStore: false)
     {
     }
 
-    private DeskCueDataPathService(string? rootPath, bool deferStoreMigration)
+    private DeskCueDataPathService(string? rootPath, bool deferStoreMigration, bool useBootstrapStore)
         : this(
             rootPath,
             AppDistributionService.Current.IsMicrosoftStore,
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            deferStoreMigration)
+            deferStoreMigration,
+            useBootstrapStore,
+            allowRegistrySelfHeal: useBootstrapStore)
     {
     }
 
@@ -91,7 +111,9 @@ public sealed class DeskCueDataPathService
         bool isMicrosoftStore,
         string localAppDataPath,
         string userProfilePath,
-        bool deferStoreMigration = false)
+        bool deferStoreMigration = false,
+        bool useBootstrapStore = false,
+        bool allowRegistrySelfHeal = false)
     {
         _isMicrosoftStore = isMicrosoftStore;
         string legacyLocalAppDataRoot = Path.GetFullPath(Path.Combine(
@@ -101,20 +123,52 @@ public sealed class DeskCueDataPathService
         _legacyRecoveryRoot = Path.Combine(
             Path.GetDirectoryName(legacyLocalAppDataRoot) ?? legacyLocalAppDataRoot,
             "DeskCue-Recovery");
-        string storeDurableRoot = Path.GetFullPath(Path.Combine(
-            userProfilePath,
-            "DeskCue",
-            StoreDurableSubdirectoryName));
+        _legacyStoreAppDataRoot = !string.IsNullOrWhiteSpace(userProfilePath)
+            ? Path.GetFullPath(Path.Combine(userProfilePath, "DeskCue", LegacyStoreDurableSubdirectoryName))
+            : string.Empty;
+        _legacyStoreRecoveryRoot = !string.IsNullOrWhiteSpace(userProfilePath)
+            ? Path.GetFullPath(Path.Combine(userProfilePath, "DeskCue", LegacyStoreDurableRecoverySubdirectoryName))
+            : string.Empty;
+
+        string storeDurableRoot = !string.IsNullOrWhiteSpace(userProfilePath)
+            ? Path.GetFullPath(Path.Combine(userProfilePath, StoreDurableRootDirectoryName))
+            : legacyLocalAppDataRoot;
         string productionRoot = isMicrosoftStore && !string.IsNullOrWhiteSpace(userProfilePath)
             ? storeDurableRoot
             : legacyLocalAppDataRoot;
-        RootPath = string.IsNullOrWhiteSpace(rootPath)
-            ? productionRoot
-            : Path.GetFullPath(rootPath.Trim());
-        IsDevelopmentRoot = !string.Equals(
-            RootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-            productionRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
-            StringComparison.OrdinalIgnoreCase);
+        DefaultProductionRootPath = productionRoot;
+
+        bool hasExplicitDevRoot = !string.IsNullOrWhiteSpace(rootPath);
+        if (hasExplicitDevRoot)
+        {
+            RootPath = Path.GetFullPath(rootPath!.Trim());
+            IsDevelopmentRoot = !string.Equals(
+                RootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                productionRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase);
+            IsCustomUserDataRoot = false;
+        }
+        else if (useBootstrapStore)
+        {
+            AppDataRootBootstrapResolution bootstrap = AppDataRootBootstrapStore.Resolve(
+                isMicrosoftStore,
+                localAppDataPath,
+                userProfilePath,
+                allowRegistrySelfHeal);
+            RootPath = bootstrap.EffectiveRootPath;
+            IsDevelopmentRoot = false;
+            IsCustomUserDataRoot = bootstrap.State == AppDataRootBootstrapState.CustomRootReady;
+            IsConfiguredCustomRootUnavailable = bootstrap.State == AppDataRootBootstrapState.CustomRootOfflineOrUnavailable;
+            UnavailableCustomRootPath = bootstrap.ConfiguredCustomRootPath;
+            LegacyDataCopyRootPath = bootstrap.LegacyCopyRootPath;
+        }
+        else
+        {
+            RootPath = productionRoot;
+            IsDevelopmentRoot = false;
+            IsCustomUserDataRoot = false;
+        }
+
         InstanceScope = IsDevelopmentRoot
             ? CreateInstanceScope(RootPath)
             : ProductionInstanceScope;
@@ -125,39 +179,51 @@ public sealed class DeskCueDataPathService
             $"DeskCue_Studio_Ipc_{InstanceScope}_S{sessionId}";
         AgentBridgePipeName =
             $"DeskCue_Agent_Ipc_{InstanceScope}_S{sessionId}";
+        ShellIpcPipeName =
+            $"DeskCue_Shell_Ipc_{InstanceScope}_S{sessionId}";
         PrimaryOwnerMappingName =
             $"DeskCue_PrimaryOwner_{InstanceScope}_S{sessionId}";
 
         if (IsDevelopmentRoot)
         {
             _recoveryDirectory = $"{RootPath}-Recovery";
+            _updatesDirectory = Path.Combine(RootPath, "updates");
+            _updaterLogFilePath = Path.Combine(RootPath, "DeskCue.Updater.log");
         }
         else if (isMicrosoftStore && !string.IsNullOrWhiteSpace(userProfilePath))
         {
             _recoveryDirectory = Path.GetFullPath(Path.Combine(
                 userProfilePath,
-                "DeskCue",
-                StoreDurableRecoverySubdirectoryName));
-            if (!deferStoreMigration)
+                StoreDurableRecoveryDirectoryName));
+            _updatesDirectory = Path.Combine(RootPath, "updates");
+            _updaterLogFilePath = Path.Combine(RootPath, "DeskCue.Updater.log");
+            if (!deferStoreMigration && !IsConfiguredCustomRootUnavailable)
             {
                 EnsureStoreDurableRootInitialized();
             }
         }
         else
         {
+            // Keep default recovery and transient Direct updater staging anchored at
+            // %LOCALAPPDATA% so a custom user DataRoot never spawns an unexpected sibling
+            // -Recovery folder on another volume or diverges from DeskCue.Updater.exe's log path.
             _recoveryDirectory = Path.Combine(
-                Path.GetDirectoryName(RootPath) ?? RootPath,
+                Path.GetDirectoryName(productionRoot) ?? productionRoot,
                 "DeskCue-Recovery");
+            _updatesDirectory = Path.Combine(productionRoot, "updates");
+            _updaterLogFilePath = Path.Combine(productionRoot, "DeskCue.Updater.log");
         }
     }
 
     internal string LegacyLocalAppDataRoot => _legacyLocalAppDataRoot;
     internal string LegacyRecoveryRoot => _legacyRecoveryRoot;
+    internal string LegacyStoreAppDataRoot => _legacyStoreAppDataRoot;
+    internal string LegacyStoreRecoveryRoot => _legacyStoreRecoveryRoot;
     internal bool IsMicrosoftStoreRoot => _isMicrosoftStore;
 
     internal void EnsureStoreDurableRootInitialized()
     {
-        if (IsDevelopmentRoot || !_isMicrosoftStore)
+        if (IsDevelopmentRoot || !_isMicrosoftStore || IsConfiguredCustomRootUnavailable)
         {
             return;
         }
@@ -166,11 +232,18 @@ public sealed class DeskCueDataPathService
             _legacyLocalAppDataRoot,
             RootPath,
             _legacyRecoveryRoot,
-            _recoveryDirectory);
+            _recoveryDirectory,
+            _legacyStoreAppDataRoot,
+            _legacyStoreRecoveryRoot);
     }
 
     public string RootPath { get; }
+    public string DefaultProductionRootPath { get; }
     public bool IsDevelopmentRoot { get; }
+    public bool IsCustomUserDataRoot { get; }
+    public bool IsConfiguredCustomRootUnavailable { get; }
+    public string? UnavailableCustomRootPath { get; }
+    public string? LegacyDataCopyRootPath { get; }
     public string InstanceScope { get; }
     public string ActivationEventName => $"DeskCue_Activate_Event_{InstanceScope}";
     public string SingleInstanceMutexName => $"DeskCue_SingleInstance_Mutex_{InstanceScope}";
@@ -188,13 +261,15 @@ public sealed class DeskCueDataPathService
     public string SettingsIpcPipeName { get; }
     public string StudioIpcPipeName { get; }
     public string AgentBridgePipeName { get; }
+    public string ShellIpcPipeName { get; }
     public string DataDirectory => Path.Combine(RootPath, "data");
-    public string UpdatesDirectory => Path.Combine(RootPath, "updates");
+    public string UpdatesDirectory => _updatesDirectory;
     // Recovery snapshots intentionally live beside, rather than inside, the
     // app-data root. Direct install uses %LOCALAPPDATA%\DeskCue-Recovery;
-    // Store (MSIX) uses %USERPROFILE%\DeskCue\.appdata-recovery alongside
-    // %USERPROFILE%\DeskCue\.appdata so MSIX LocalCache resets/reinstalls
-    // never wipe automatic snapshots or user-owned attachments.
+    // Store (MSIX) uses %USERPROFILE%\.deskcue-recovery alongside
+    // %USERPROFILE%\.deskcue so MSIX LocalCache resets/reinstalls never wipe
+    // automatic snapshots or user-owned attachments, and %USERPROFILE%\DeskCue
+    // stays 100% clean for user file widgets.
     public string RecoveryDirectory => _recoveryDirectory;
     public string LogFilePath => Path.Combine(RootPath, "DeskCue.log");
 
@@ -205,7 +280,7 @@ public sealed class DeskCueDataPathService
     /// </summary>
     public string SettingsHostLogFilePath => Path.Combine(RootPath, "DeskCue.Settings.log");
     public string StudioHostLogFilePath => Path.Combine(RootPath, "DeskCue.Studio.log");
-    public string UpdaterLogFilePath => Path.Combine(RootPath, "DeskCue.Updater.log");
+    public string UpdaterLogFilePath => _updaterLogFilePath;
 
     private static string? ResolveConfiguredRoot()
     {

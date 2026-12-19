@@ -17,11 +17,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskcue-shell-ext"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "deskcue-thumbnail-proxy"
 version = "0.1.0"
 dependencies = [
  "windows",
  "windows-future",
+]
+
+[[package]]
+name = "deskcue-uiaccess"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

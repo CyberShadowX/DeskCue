@@ -65,15 +65,10 @@ public sealed partial class SearchPopupWindow
                 _viewModel.CurrentResults
                     .Where(_multiSelectedItems.Contains)
                     .ToList());
-        // Same rule as the grid pipeline: members that no longer exist drop
-        // out silently, never a text ghost of a deleted file.
+        // Keep the complete selection through the asynchronous availability check.
         string[] draggedPaths = draggedItems
             .Select(result => result.DetailPath)
-            .Where(path =>
-                !string.IsNullOrWhiteSpace(path) &&
-                (DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path) ||
-                 File.Exists(path) ||
-                 Directory.Exists(path)))
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
             .Select(path => path!)
             .ToArray();
         if (draggedPaths.Length == 0)
@@ -121,8 +116,9 @@ public sealed partial class SearchPopupWindow
         bool shouldSuppressDesktop = false;
         try
         {
-            dropResult = await dragSource.StartDragAsync(
-                e.GetCurrentPoint(dragSource));
+            var dragPoint = e.GetCurrentPoint(dragSource);
+            if (!await CheckSearchDragSourcesAsync(draggedPaths)) return;
+            dropResult = await dragSource.StartDragAsync(dragPoint);
             if (_hasEnteredPlatformDragLoop)
             {
                 DropReleaseSnapshot releaseSnapshot = DesktopToastHudInterop.SampleDropReleaseState();
@@ -133,14 +129,16 @@ public sealed partial class SearchPopupWindow
                     releaseSnapshot.TargetKind is not (
                         DropTargetWindowKind.NonExplorerWindow or
                         DropTargetWindowKind.DeskCueOwnWindow);
+                bool keepOpen = Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Menu);
                 bool sourceMovedOut = dropResult == DataPackageOperation.None &&
                                       !releaseSnapshot.EscapePressed &&
                                       leftPopup &&
-                                      HasNonNetworkSourceDisappeared(draggedPaths);
+                                      await DesktopOutboundDropCoordinator.HasLocalSourceDisappearedAsync(draggedPaths);
                 shouldSuppressDesktop = dropResult != DataPackageOperation.None ||
                                         droppedOnShellSurface;
-                shouldAutoHide = (dropResult != DataPackageOperation.None || sourceMovedOut) &&
-                                 !Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Menu);
+                bool completed = dropResult != DataPackageOperation.None || sourceMovedOut;
+                if (completed && IsPopupVisible) _viewModel.Session.MarkDropped(draggedPaths);
+                shouldAutoHide = completed && !keepOpen;
             }
         }
         catch (Exception ex)
@@ -195,12 +193,12 @@ public sealed partial class SearchPopupWindow
         bool prepared = FileItemDragPackage.TryPreparePaths(
             args.Data,
             paths,
-            candidatePaths => fileService?.GetStorageItems(candidatePaths) ?? [],
+            (data, selected) => FileItemDragPackage.ProvideStorageItems(data, selected, fileService),
             list => list.Count == 1
                 ? Path.GetFileName(list[0])
                 : list.Count.ToString(),
             "search",
-            out FileItemDragPackageResult result);
+            out FileItemDragPackageResult result, allowNativeShellDataObject: true, availabilityVerified: true);
         if (!prepared)
         {
             args.Cancel = true;
@@ -273,6 +271,7 @@ public sealed partial class SearchPopupWindow
                 forceCopyOnly,
                 originTag: "search-results",
                 useSecondaryDragButton: candidate.IsRightButtonDrag);
+            if (dropSucceeded && IsPopupVisible) _viewModel.Session.MarkDropped(draggedPaths);
             shouldAutoHide = dropSucceeded &&
                              !Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Menu);
         }
@@ -326,11 +325,7 @@ public sealed partial class SearchPopupWindow
         }
 
         string[] existingPaths = candidatePaths
-            .Where(static path =>
-                !string.IsNullOrWhiteSpace(path) &&
-                (DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path) ||
-                 File.Exists(path) ||
-                 Directory.Exists(path)))
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
         if (existingPaths.Length == 0)
@@ -380,6 +375,7 @@ public sealed partial class SearchPopupWindow
         bool shouldSuppressDesktop = false;
         try
         {
+            if (!await CheckSearchDragSourcesAsync(draggedPaths)) return;
             dropResult = await dragSource.StartDragAsync(dragPoint);
             if (_hasEnteredPlatformDragLoop)
             {
@@ -443,12 +439,12 @@ public sealed partial class SearchPopupWindow
         bool prepared = FileItemDragPackage.TryPreparePaths(
             args.Data,
             paths,
-            candidatePaths => fileService?.GetStorageItems(candidatePaths) ?? [],
+            (data, selected) => FileItemDragPackage.ProvideStorageItems(data, selected, fileService),
             list => list.Count == 1
                 ? Path.GetFileNameWithoutExtension(list[0])
                 : list.Count.ToString(),
             "search-recommend",
-            out FileItemDragPackageResult result);
+            out FileItemDragPackageResult result, allowNativeShellDataObject: true, availabilityVerified: true);
         if (!prepared)
         {
             args.Cancel = true;
@@ -507,25 +503,6 @@ public sealed partial class SearchPopupWindow
         (cursor.X < rect.Left || cursor.X >= rect.Right ||
          cursor.Y < rect.Top || cursor.Y >= rect.Bottom);
 
-    private static bool HasNonNetworkSourceDisappeared(IReadOnlyList<string> draggedPaths)
-    {
-        foreach (string path in draggedPaths)
-        {
-            if (string.IsNullOrWhiteSpace(path) ||
-                DesktopOutboundDropCoordinator.IsFastNetworkCandidatePath(path))
-            {
-                continue;
-            }
-
-            if (!File.Exists(path) && !Directory.Exists(path))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private async Task RunRecommendedDragOutAsync(
         UIElement dragSource,
         string[] draggedPaths,
@@ -571,27 +548,24 @@ public sealed partial class SearchPopupWindow
         }
     }
 
+    private async Task<bool> CheckSearchDragSourcesAsync(string[] paths)
+    {
+        if (await DesktopOutboundDropCoordinator.AreAllSourcesAvailableAsync(paths)) return true;
+        DesktopToastHudService.Shared.TryShow(new DesktopToastRequest("search-drag-source-unavailable",
+            _localizationService.T("Widget.Error.DragSourcesUnavailable"), DesktopToastSeverity.Warning), _settingsService);
+        return false;
+    }
+
     private async Task<bool> ExecuteElevatedSearchOutboundDragAsync(
         string[] draggedPaths,
         bool forceCopyOnly,
         string originTag,
         bool useSecondaryDragButton = false)
     {
-        if (draggedPaths.Any(DesktopOutboundDropCoordinator.MightTouchNetworkPath))
+        if (!await CheckSearchDragSourcesAsync(draggedPaths))
         {
-            DesktopOutboundDropCoordinator.BoundedSourcePathProbeResult probe =
-                await Task.Run(() => DesktopOutboundDropCoordinator.FilterExistingPathsWithBoundedNetworkProbe(
-                    draggedPaths,
-                    timeoutMs: 650));
-            if (probe.TimedOut || probe.ExistingPaths.Length == 0)
-            {
-                App.Log(
-                    $"[SearchDragOut] canceled elevated drag reason={(probe.TimedOut ? "network-source-timeout" : "no-existing-paths")} " +
-                    $"items={draggedPaths.Length}");
-                return false;
-            }
-
-            draggedPaths = probe.ExistingPaths;
+            App.Log($"[SearchDragOut] canceled elevated drag reason=network-selection-unavailable items={draggedPaths.Length}");
+            return false;
         }
 
         bool hasAppAlias = FileItemDragPackage.ContainsAppExecutionAliasSource(draggedPaths);
@@ -776,6 +750,7 @@ public sealed partial class SearchPopupWindow
         bool lastShiftHeld = false;
         bool lastAltHeld = false;
         bool canceledByEscape = false;
+        bool hoveredWidgetCanDrop = false;
 
         try
         {
@@ -822,6 +797,7 @@ public sealed partial class SearchPopupWindow
                     hoveredPopover = null;
                     hoveredWidget?.LeaveElevatedPointerDrag();
                     hoveredWidget = null;
+                    hoveredWidgetCanDrop = false;
                     lastOutboundHitHwnd = IntPtr.Zero;
                     lastOutboundRootHwnd = IntPtr.Zero;
                     ghost.UpdateTracking(cursor.X, cursor.Y, string.Empty, canDrop: false);
@@ -839,6 +815,7 @@ public sealed partial class SearchPopupWindow
 
                     hoveredWidget?.LeaveElevatedPointerDrag();
                     hoveredWidget = null;
+                    hoveredWidgetCanDrop = false;
                     lastOutboundHitHwnd = IntPtr.Zero;
                     lastOutboundRootHwnd = IntPtr.Zero;
 
@@ -873,6 +850,7 @@ public sealed partial class SearchPopupWindow
                         _localizationService,
                         out bool canDrop,
                         forceCopyUnlessExplicit: true);
+                    hoveredWidgetCanDrop = canDrop;
                     ghost.UpdateTracking(cursor.X, cursor.Y, caption, canDrop);
                     await Task.Delay(16);
                     continue;
@@ -880,6 +858,7 @@ public sealed partial class SearchPopupWindow
 
                 hoveredWidget?.LeaveElevatedPointerDrag();
                 hoveredWidget = null;
+                hoveredWidgetCanDrop = false;
 
                 bool immediatelyClassified = ElevatedShellOutboundDropInterop.TryClassifyImmediateOutboundTarget(
                     hitHwnd,
@@ -964,6 +943,12 @@ public sealed partial class SearchPopupWindow
             if (hoveredWidget is { } targetWidget)
             {
                 hoveredWidget = null;
+                if (!hoveredWidgetCanDrop)
+                {
+                    targetWidget.LeaveElevatedPointerDrag();
+                    return false;
+                }
+
                 bool moveRequested = lastShiftHeld && !forceCopyOnly;
                 bool controlOverride = lastCtrlHeld || (!useSecondaryDragButton && !lastAltHeld && !moveRequested);
                 return await targetWidget.AcceptElevatedPointerDropAsync(
@@ -1025,7 +1010,7 @@ public sealed partial class SearchPopupWindow
                 IReadOnlySet<string> deleted = await binFileService.DeleteEntriesWithShellAsync(
                     draggedPaths,
                     recycle: true,
-                    ownerHandle: _hwnd);
+                    ownerHandle: _hwnd, onOutcome: null, requireAllSources: true);
                 if (deleted.Count > 0)
                 {
                     DesktopToastHudService.Shared.TryShow(
@@ -1050,14 +1035,7 @@ public sealed partial class SearchPopupWindow
                     return false;
                 }
 
-                bool mightTouchNetwork =
-                    DesktopOutboundDropCoordinator.MightTouchNetworkPath(destinationFolder) ||
-                    draggedPaths.Any(DesktopOutboundDropCoordinator.MightTouchNetworkPath);
-                bool destinationExists = mightTouchNetwork
-                    ? await DesktopOutboundDropCoordinator.IsDestinationDirectoryReachableAsync(
-                        destinationFolder,
-                        800)
-                    : Directory.Exists(destinationFolder);
+                bool destinationExists = await DesktopOutboundDropCoordinator.IsDestinationDirectoryReachableAsync(destinationFolder, 800);
 
                 if (!destinationExists ||
                     Services.DragDrop.StoreVirtualizedPathPolicy.IsWriteBlockedDestination(destinationFolder) ||
@@ -1182,11 +1160,11 @@ public sealed partial class SearchPopupWindow
 
             if (resolvedTarget.Kind == ElevatedOutboundTargetKind.ForeignWindow)
             {
-                _ = ShellClipboardHelper.TrySetFileDropList(draggedPaths, cut: false);
+                bool staged = await ShellClipboardHelper.TrySetFileDropListAsync(draggedPaths, cut: false);
                 DesktopToastHudService.Shared.TryShow(
                     new DesktopToastRequest(
                         HintId: "search-elevated-uipi-tip",
-                        Message: _localizationService.T("Search.DragOut.ElevatedThirdPartyHint"),
+                        Message: _localizationService.T(staged ? "Search.DragOut.ElevatedThirdPartyHint" : "Widget.Error.ClipboardWrite"),
                         Severity: DesktopToastSeverity.Warning,
                         Priority: DesktopToastPriority.ContextualGuide,
                         DurationMs: 5000),

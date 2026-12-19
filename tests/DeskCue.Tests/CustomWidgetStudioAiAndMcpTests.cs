@@ -349,7 +349,7 @@ public sealed class CustomWidgetStudioAiAndMcpTests
     }
 
     [Fact]
-    public async Task McpProtocol_Exposes8AnnotatedTools_CompactSpec_BidirectionalStudioContext_AndDshSnippet()
+    public async Task McpProtocol_ExposesAnnotatedCatalog_CompactSpec_BidirectionalStudioContext_AndDshSnippet()
     {
         string dshYaml = CustomWidgetAgentConnectorService.BuildMcpSnippet(
             McpConfigFormat.DeepSeekHarnessYaml,
@@ -422,7 +422,8 @@ public sealed class CustomWidgetStudioAiAndMcpTests
         using (JsonDocument listDoc = JsonDocument.Parse(lines[1]))
         {
             JsonElement tools = listDoc.RootElement.GetProperty("result").GetProperty("tools");
-            Assert.Equal(8, tools.GetArrayLength());
+            Assert.Equal(DeskCueAgentCliEntry.GetMcpToolSummaries().Select(tool => tool.Name).Order(),
+                tools.EnumerateArray().Select(tool => tool.GetProperty("name").GetString()!).Order());
             foreach (JsonElement tool in tools.EnumerateArray())
             {
                 Assert.False(tool.GetProperty("inputSchema").GetProperty("additionalProperties").GetBoolean());
@@ -454,6 +455,10 @@ public sealed class CustomWidgetStudioAiAndMcpTests
                 .GetString()!;
         }
 
+        Assert.InRange(Encoding.UTF8.GetByteCount(compactSpecText), 1, 2600);
+        Assert.Contains("Specification source: local MCP", compactSpecText);
+        Assert.Contains("Design options: compare in chat", compactSpecText);
+        Assert.Contains("baseStageId", compactSpecText);
         Assert.True(compactSpecText.Length < fullSpecText.Length * 0.40,
             $"Expected compact spec ({compactSpecText.Length} chars) < 40% of full spec ({fullSpecText.Length} chars).");
         foreach (CustomWidgetCapabilitySpec cap in CustomWidgetCapabilityRegistry.All)

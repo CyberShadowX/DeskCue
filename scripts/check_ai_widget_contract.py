@@ -11,7 +11,7 @@
   6. 对外协议文本不再承诺「保存文件即热重载到桌面」；
   7. 重复提交同一 stageId 必须幂等（Bridge 返回 idempotent，SKILL.md 有说明）；
   8. 每个暂存 op 都有工坊侧消费入口，且暂存文案真的被界面引用；
-  9. 13 语用户文案不再宣称「桌面自动实时刷新 / 热重载到桌面」；
+  9. 14 语用户文案不再宣称「桌面自动实时刷新 / 热重载到桌面」；
   10. 统一使用纯 schemaVersion: 1 Flat Element Graph（root + elements）与 edit_manifest / upsertElements（移除 manifestOps、patch_manifest 与 flattener）；
   11. 远程 Prompt Pack 是否仍为空占位（提示，不阻塞）。
 
@@ -57,6 +57,7 @@ TOOL_KEYS = {
     "deskcue_upsert_widget": "CustomWidget.AgentHub.Tool.Upsert",
     "deskcue_capture_widget_preview": "CustomWidget.AgentHub.Tool.Capture",
     "deskcue_push_widget_data": "CustomWidget.AgentHub.Tool.PushData",
+    "deskcue_test_widget": "CustomWidget.AgentHub.Tool.TestWidget",
 }
 
 TOOL_NAME = re.compile(r'writer\.WriteString\("name",\s*"(deskcue_[a-z_]+)"\)')
@@ -75,7 +76,17 @@ def main() -> int:
     problems: list[str] = []
     cli = CLI.read_text(encoding="utf-8-sig")
     templates = TEMPLATES.read_text(encoding="utf-8-sig")
-    tools = sorted(set(TOOL_NAME.findall(cli)))
+    personal = CLI.with_name("PersonalTools.cs").read_text(encoding="utf-8-sig")
+    operations = re.findall(r'new\("((?:todo|note|todo_note)\.[a-z]+)"', personal)
+    if not operations or "WritePersonalTools(writer)" not in cli:
+        fail(problems, "找不到待办与随记 MCP 工具注册")
+    personal_keys = {
+        "deskcue_" + op.replace(".", "_"): "CustomWidget.TodoBridge." +
+        (op[5:] if op.startswith("todo.") else op.replace(".", "_"))
+        for op in operations
+    }
+    tools = sorted(set(TOOL_NAME.findall(cli)) | personal_keys.keys())
+    TOOL_KEYS.update(personal_keys)
 
     unregistered = [t for t in tools if t not in TOOL_KEYS]
     if unregistered:
@@ -250,7 +261,7 @@ def main() -> int:
         fail(problems, "SKILL.md 未说明重复提交的幂等语义，Agent 会把重试当成失败")
 
     # 协议已改为「先暂存、确认后写桌面」，但用户看到的是 Strings 里的文案。
-    # 之前只扫 Templates/Connector，导致 13 语仍在承诺「桌面自动实时刷新」而门禁是绿的。
+    # 之前只扫 Templates/Connector，导致 14 语仍在承诺「桌面自动实时刷新」而门禁是绿的。
     string_forbidden = {
         "zh-hans": ("桌面热重载", "桌面会自动实时刷新", "桌面将自动实时更新", "桌面 200ms 内实时刷新",
                     "直接创建、校验、热更新格子"),
@@ -274,7 +285,7 @@ def main() -> int:
 
     # 这 8 条已按「先进预览、确认后写桌面」重写，回归时不允许再退回旧承诺。
     desktop_claim_keys = (
-        "CustomWidget.Workshop.AgentMcp.Step3",
+        "CustomWidget.Workshop.AgentMcp.PasteHint",
         "CustomWidget.Workshop.AgentMcp.Tour3Subtitle",
         "CustomWidget.Workshop.AgentMcp.SyncedBanner",
         "CustomWidget.Workshop.AgentStage.ReviewHint",

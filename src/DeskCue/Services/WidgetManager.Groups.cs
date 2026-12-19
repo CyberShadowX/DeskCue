@@ -186,74 +186,6 @@ public sealed partial class WidgetManager
         RaiseWidgetGroupsChanged();
     }
 
-    public WidgetGroupPresentation? GetWidgetGroupPresentation(string widgetId)
-    {
-        WidgetGroupConfig? group = WidgetGroupSettings.FindByMember(
-            _settingsService.Settings,
-            widgetId);
-        if (group is null)
-        {
-            return null;
-        }
-
-        var contentFactory = new WidgetContentFactory(_localizationService);
-        var members = new List<WidgetGroupMemberPresentation>(group.MemberIds.Count);
-        foreach (string memberId in group.MemberIds)
-        {
-            WidgetConfig? config = FindConfig(memberId);
-            if (config is null)
-            {
-                continue;
-            }
-
-            string glyph;
-            try
-            {
-                glyph = contentFactory.GetDescriptor(config.WidgetKind).DefaultGlyph;
-            }
-            catch
-            {
-                glyph = "\uE8A5";
-            }
-
-            string customEmoji =
-                WidgetTitleIconCustomization.GetEmojiOverride(config) ??
-                string.Empty;
-            string? customImagePath = customEmoji.Length == 0
-                ? WidgetTitleIconAssetStore.Current.ResolveImagePath(
-                    config.Id,
-                    WidgetTitleIconCustomization.GetImageFileNameOverride(config))
-                : null;
-            members.Add(new WidgetGroupMemberPresentation(
-                config.Id,
-                ResolveGroupMemberDisplayName(config),
-                config.WidgetKind,
-                glyph,
-                WidgetTitleIconKindNames.FromWidgetConfig(config),
-                string.Equals(group.ActiveMemberId, config.Id, StringComparison.Ordinal),
-                customEmoji,
-                customImagePath));
-        }
-
-        return members.Count < 2
-            ? null
-            : new WidgetGroupPresentation(
-                group.Id,
-                group.SurfaceId,
-                group.ActiveMemberId,
-                WidgetGroupNavigationStyles.Resolve(
-                    group.NavigationStyle,
-                    _settingsService.Settings.WidgetGroupDefaultNavigationStyle),
-                WidgetGroupTitleDisplayModes.Resolve(
-                    group.TitleDisplayMode,
-                    _settingsService.Settings.WidgetGroupDefaultTitleDisplayMode),
-                group.WheelSwitchEnabled ??
-                    _settingsService.Settings.WidgetGroupWheelSwitchEnabled,
-                group.HoverSwitchEnabled ??
-                    _settingsService.Settings.WidgetGroupHoverSwitchEnabled,
-                members);
-    }
-
     public async Task<bool> SetWidgetGroupNavigationStyleAsync(
         string widgetId,
         string navigationStyle)
@@ -640,30 +572,21 @@ public sealed partial class WidgetManager
             {
                 if ((sourceGroup is not null &&
                      string.Equals(sourceGroup.Id, targetGroup.Id, StringComparison.Ordinal)) ||
-                    !seenGroupIds.Add(targetGroup.Id) ||
-                    targetGroup.MemberIds.Count + sourceMemberCount >
-                    WidgetGroupSettings.MaximumMemberCount)
+                    !seenGroupIds.Add(targetGroup.Id))
                 {
                     continue;
                 }
 
                 WidgetConfig? active = FindConfig(targetGroup.ActiveMemberId);
-                string name = ResolveGroupMemberDisplayName(active ?? config);
-                bool targetModeResolved = TryResolveGroupingChromeMode(
+                targets.Add(CreateJoinTarget(
+                    targetGroup.ActiveMemberId,
+                    ResolveGroupMemberDisplayName(active ?? config),
+                    targetGroup.MemberIds.Count,
                     config,
                     targetGroup,
-                    out WidgetChromeMode targetMode);
-                bool canJoin = sourceModeResolved &&
-                               targetModeResolved &&
-                               WidgetGroupChromePolicy.EvaluateMerge(
-                                   sourceMode,
-                                   targetMode).IsAllowed;
-                targets.Add(new WidgetGroupJoinTarget(
-                    targetGroup.ActiveMemberId,
-                    name,
-                    targetGroup.MemberIds.Count,
-                    canJoin,
-                    canJoin ? null : "Widget.Group.RequiresVisibleTitle"));
+                    sourceMemberCount,
+                    sourceModeResolved,
+                    sourceMode));
                 continue;
             }
 
@@ -672,31 +595,37 @@ public sealed partial class WidgetManager
                 continue;
             }
 
-            if (sourceMemberCount + 1 > WidgetGroupSettings.MaximumMemberCount)
-            {
-                continue;
-            }
-
-            bool standaloneModeResolved = TryResolveGroupingChromeMode(
-                config,
-                group: null,
-                out WidgetChromeMode standaloneMode);
-            bool standaloneCanJoin = sourceModeResolved &&
-                                     standaloneModeResolved &&
-                                     WidgetGroupChromePolicy.EvaluateMerge(
-                                         sourceMode,
-                                         standaloneMode).IsAllowed;
-            targets.Add(new WidgetGroupJoinTarget(
+            targets.Add(CreateJoinTarget(
                 config.Id,
                 ResolveGroupMemberDisplayName(config),
-                1,
-                standaloneCanJoin,
-                standaloneCanJoin ? null : "Widget.Group.RequiresVisibleTitle"));
+                memberCount: 1,
+                config,
+                targetGroup: null,
+                sourceMemberCount,
+                sourceModeResolved,
+                sourceMode));
         }
 
         return targets
             .OrderBy(target => target.DisplayName, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
+    }
+
+    private WidgetGroupJoinTarget CreateJoinTarget(
+        string targetId,
+        string displayName,
+        int memberCount,
+        WidgetConfig targetConfig,
+        WidgetGroupConfig? targetGroup,
+        int sourceMemberCount,
+        bool sourceModeResolved,
+        WidgetChromeMode sourceMode)
+    {
+        bool exceedsMaxMembers = memberCount + sourceMemberCount > WidgetGroupSettings.MaximumMemberCount;
+        bool targetModeResolved = TryResolveGroupingChromeMode(targetConfig, targetGroup, out WidgetChromeMode targetMode);
+        bool chromeAllowed = sourceModeResolved && targetModeResolved && WidgetGroupChromePolicy.EvaluateMerge(sourceMode, targetMode).IsAllowed;
+        string? rejectionKey = exceedsMaxMembers ? "Widget.Group.MaxMembersReached" : chromeAllowed ? null : "Widget.Group.RequiresVisibleTitle";
+        return new WidgetGroupJoinTarget(targetId, displayName, memberCount, !exceedsMaxMembers && chromeAllowed, rejectionKey);
     }
 
     private string ResolveGroupMemberDisplayName(WidgetConfig config)
@@ -875,6 +804,8 @@ public sealed partial class WidgetManager
                     CaptureGroupLayout(mergedGroup, loadedTargetConfig);
                 }
             }
+
+            WidgetGroupCompactStatePolicy.ScrubCompactGeometryIfAlwaysExpanded(mergedGroup, _settingsService.Settings.WidgetShell.WidgetCollapseBehavior);
 
             mergedGroup.MemberIds = combinedMembers;
             mergedGroup.ActiveMemberId = activeTargetId;
@@ -1441,6 +1372,7 @@ public sealed partial class WidgetManager
 
         IWidgetContent? cachedContent =
             persistentWindow.TakeCachedGroupContent(targetConfig.Id);
+        bool hadMaterializedView = IsCachedGroupMemberViewMaterialized(cachedContent);
         var timeline = new WidgetGroupSwitchTimeline(
             cachedContent is null
                 ? WidgetGroupSwitchTimeline.SourceFresh
@@ -1532,7 +1464,8 @@ public sealed partial class WidgetManager
             try
             {
                 await persistentWindow.WaitForFirstPresentedFrameAsync(
-                    frameTimeout.Token);
+                    frameTimeout.Token,
+                    ResolveGroupSwitchFirstFrameCount(group, hadMaterializedView, request));
                 timeline.MarkFirstFrame(System.Diagnostics.Stopwatch.GetTimestamp());
             }
             catch (OperationCanceledException)
@@ -1578,10 +1511,14 @@ public sealed partial class WidgetManager
             int previousIndex = group.MemberIds.IndexOf(previousActiveId);
             int targetIndex = group.MemberIds.IndexOf(targetConfig.Id);
             bool forward = request.PreferredForward ?? (targetIndex >= previousIndex);
+            using CancellationTokenRegistration supersedeFastForward =
+                request.CancellationToken.Register(
+                    static state => ((ContentWidgetWindow)state!).FastForwardContentSwitchAnimation(),
+                    persistentWindow);
             await transition.CompleteAsync(
                 request.Origin,
                 forward: forward,
-                CancellationToken.None);
+                request.CancellationToken);
         }
         catch
         {
@@ -1789,6 +1726,7 @@ public sealed partial class WidgetManager
                     FindConfig(remainingId) is { } remainingConfig)
                 {
                     ApplyGroupLayoutToMember(group, remainingConfig);
+                    WidgetGroupCompactStatePolicy.ClearStaleCompactPlacementOnUngroup(group, remainingConfig, _settingsService.Settings.WidgetShell.WidgetCollapseBehavior);
                     if (WidgetGroupStandaloneSizeMemory.RestoreAndClear(remainingConfig))
                     {
                         remainingConfig.LastUserPlacementUtc = DateTimeOffset.UtcNow;
@@ -2057,6 +1995,7 @@ public sealed partial class WidgetManager
             for (int index = 0; index < members.Count; index++)
             {
                 ApplyGroupLayoutToMember(group, members[index]);
+                if (index == 0) WidgetGroupCompactStatePolicy.ClearStaleCompactPlacementOnUngroup(group, members[0], _settingsService.Settings.WidgetShell.WidgetCollapseBehavior);
                 bool restoredSize = index > 0
                     ? PlaceDetachedMember(members[index], group, index)
                     : WidgetGroupStandaloneSizeMemory.RestoreAndClear(members[index]);
@@ -2227,6 +2166,7 @@ public sealed partial class WidgetManager
         }
 
         CaptureGroupLayout(group, member);
+        WidgetGroupCompactStatePolicy.ScrubCompactGeometryIfAlwaysExpanded(group, _settingsService.Settings.WidgetShell.WidgetCollapseBehavior);
         ApplyGroupLayoutToMembers(group);
         _settingsService.SaveDebounced(notifySubscribers: false);
     }
@@ -2271,13 +2211,22 @@ public sealed partial class WidgetManager
             return;
         }
 
-        group.CollapseBehavior = WidgetCollapseBehaviorNames.ToSettingValue(behavior);
+        WidgetGroupCompactStatePolicy.ApplyGroupCollapseBehaviorChange(
+            group,
+            group.MemberIds.Select(FindConfig).Where(static c => c is not null)!,
+            behavior,
+            _settingsService.Settings.WidgetShell.WidgetCollapseBehavior);
+        _settingsService.SaveDebounced(notifySubscribers: false);
+        RaiseWidgetGroupsChanged();
+    }
+
+    public void SetWidgetGroupCompactExpansionDirection(WidgetConfig member, string? direction)
+    {
+        if (WidgetGroupSettings.FindByMember(_settingsService.Settings, member.Id) is not { } group) return;
+        group.CompactExpansionDirection = WidgetCompactExpansionDirectionPolicy.NormalizeOverride(direction);
         foreach (string memberId in group.MemberIds)
         {
-            if (FindConfig(memberId) is { } config)
-            {
-                WidgetCollapseBehaviorNames.SetOverride(config, behavior);
-            }
+            if (FindConfig(memberId) is { } config) WidgetCompactExpansionDirectionPolicy.SetOverride(config, group.CompactExpansionDirection);
         }
         _settingsService.SaveDebounced(notifySubscribers: false);
         RaiseWidgetGroupsChanged();
@@ -2334,12 +2283,11 @@ public sealed partial class WidgetManager
             WheelSwitchEnabled = null,
             HoverSwitchEnabled = null,
             IsVisible = target.IsVisible,
-            ChromeMode = WidgetChromeModeNames.ToSettingValue(
-                groupMode),
-            CollapseBehavior = WidgetCollapseBehaviorNames.ToSettingValue(
-                WidgetCollapseBehavior.System)
+            ChromeMode = WidgetChromeModeNames.ToSettingValue(groupMode),
+            CollapseBehavior = WidgetGroupCompactStatePolicy.ResolveInitialGroupCollapseBehavior(target)
         };
         CaptureGroupLayout(group, target);
+        WidgetGroupCompactStatePolicy.ScrubCompactGeometryIfAlwaysExpanded(group, target, _settingsService.Settings.WidgetShell.WidgetCollapseBehavior);
         return group;
     }
 
@@ -2381,7 +2329,8 @@ public sealed partial class WidgetManager
             WheelSwitchEnabled = source.WheelSwitchEnabled,
             HoverSwitchEnabled = source.HoverSwitchEnabled,
             ChromeMode = source.ChromeMode,
-            CollapseBehavior = source.CollapseBehavior
+            CollapseBehavior = source.CollapseBehavior,
+            CompactExpansionDirection = source.CompactExpansionDirection
         };
     }
 
@@ -2409,6 +2358,7 @@ public sealed partial class WidgetManager
         group.IsCollapsed = member.IsCollapsed;
         group.CompactPlacement = CloneCompactPlacement(member.CompactPlacement);
         group.CompactWidth = member.CompactWidth;
+        group.CompactExpansionDirection = WidgetCompactExpansionDirectionPolicy.GetOverride(member);
     }
 
     private void ApplyGroupLayoutToMembers(WidgetGroupConfig group)
@@ -2454,6 +2404,7 @@ public sealed partial class WidgetManager
                 group.CollapseBehavior,
                 WidgetCollapseBehavior.System,
                 allowSystem: true));
+        WidgetCompactExpansionDirectionPolicy.SetOverride(member, group.CompactExpansionDirection);
     }
 
     private static WidgetCompactPlacement? CloneCompactPlacement(WidgetCompactPlacement? source)

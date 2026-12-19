@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using DeskCue.Models;
+using DeskCue.Services;
 
 namespace DeskCue.ViewModels;
 
@@ -64,7 +65,7 @@ public partial class WidgetViewModel
             RebuildStackDisplayItems();
         }
 
-        if (_renderWindowReconcileQueued ||
+        if (_renderWindowReconcileQueued || _filterSourceChanged ||
             RenderedItems.Count != EffectiveRenderTarget)
         {
             _renderWindowReconcileQueued = false;
@@ -83,9 +84,9 @@ public partial class WidgetViewModel
     /// </summary>
     internal event Action? RenderWindowSourceChanged;
 
-    private int VisibleItemCount => UsesStackProjection
+    private int VisibleItemCount => _filteredItems?.Length ?? (UsesStackProjection
         ? _stackDisplayItems.Count
-        : Items.Count;
+        : Items.Count);
 
     private int EffectiveRenderTarget
     {
@@ -136,15 +137,19 @@ public partial class WidgetViewModel
         }
 
         _openPopoverStackKey = stackKey;
-        if (!string.IsNullOrWhiteSpace(stackKey) &&
-            FindStackByKey(stackKey) is { } stack &&
-            stack.Members.Any(member =>
-                member.Icon is null ||
-                (member.IsFolder && !member.IsFolderItemCountLoaded) ||
-                (member.IsShortcut && !member.IsShortcutTargetLoaded)) &&
-            IsItemHydrationActive)
+        if (!string.IsNullOrWhiteSpace(stackKey))
         {
-            StartItemHydration();
+            TryApplyWarmIconsSynchronously();
+            if (FindStackByKey(stackKey) is { } stack &&
+                stack.Members.Any(member =>
+                    member.Icon is null ||
+                    member.IsProvisionalIcon ||
+                    (member.IsFolder && !member.IsFolderItemCountLoaded) ||
+                    (member.IsShortcut && !member.IsShortcutTargetLoaded)) &&
+                IsItemHydrationActive)
+            {
+                StartItemHydration();
+            }
         }
     }
 
@@ -179,7 +184,7 @@ public partial class WidgetViewModel
 
     internal bool HasMissingTargetIcons() =>
         ResolveIconHydrationItems(HydrationUniverseItems)
-            .Any(item => item.Icon is null);
+            .Any(item => item.Icon is null || item.IsProvisionalIcon);
 
     internal IEnumerable<WidgetItem> ResolveDisplayedMetadataHydrationItems(
         IEnumerable<WidgetItem> fallbackUniverse)
@@ -540,7 +545,7 @@ public partial class WidgetViewModel
     private int IndexInVisibleItems(WidgetItem item)
     {
         int index = 0;
-        foreach (WidgetItem candidate in VisibleItems)
+        foreach (WidgetItem candidate in DisplayedItems)
         {
             if (ReferenceEquals(candidate, item))
             {
@@ -577,13 +582,18 @@ public partial class WidgetViewModel
             Math.Max(currentCount + 1, aligned));
     }
 
+    private bool _filterSourceChanged;
+
     private void ReconcileRenderWindow()
     {
+        _filterSourceChanged = false;
+        var source = ProjectSections();
         ReconcileRenderWindowPrefix(
-            VisibleItems,
+            source,
             RenderedItems,
             EffectiveRenderTarget,
             VisibleItemCount);
+        if (GroupBy != FileGrouping.None) OnPropertyChanged(nameof(Sections));
         if (VisibleItemCount > RenderWindowActivationThreshold)
         {
             // Verbose since 1.5.4: one line per reconcile on large folders

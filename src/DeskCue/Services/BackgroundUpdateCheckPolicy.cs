@@ -8,7 +8,7 @@ namespace DeskCue.Services;
 /// verifiably up to date — waits a full day, while anything that left the
 /// question open retries in two hours. Invalid manifests retry short too:
 /// a partially deployed feed self-heals on the next attempt. The short
-/// retry exists because deskbox.fun DNS blackouts on individual machines
+/// retry exists because GitHub DNS blackouts on individual machines
 /// are a documented field reality, and a one-shot launch check that fails
 /// used to silence updates for the whole process lifetime.
 /// </summary>

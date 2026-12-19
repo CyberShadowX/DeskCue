@@ -48,7 +48,9 @@ public sealed partial class TodoWidgetViewModel
             out bool hasDueTime,
             out string? colorMarker,
             out string recurrenceMode);
-        var item = await AddItemAsync(InputText, isImportant, dueDate, colorMarker, hasDueTime, recurrenceMode);
+        var schedule = ScheduleDraft.Current;
+        if (schedule.Issue != Helpers.ScheduleIssue.None) return null;
+        var item = await AddItemCoreAsync(InputText, isImportant, dueDate, colorMarker, hasDueTime, recurrenceMode, schedule);
         if (item is not null)
         {
             _suppressDraftManualOverrideTracking = true;
@@ -77,13 +79,18 @@ public sealed partial class TodoWidgetViewModel
         return item;
     }
 
-    public async Task<TodoItemViewModel?> AddItemAsync(
+    public Task<TodoItemViewModel?> AddItemAsync(
         string? text,
         bool isImportant = false,
         DateTimeOffset? dueDate = null,
         string? colorMarker = null,
         bool hasDueTime = true,
-        string? recurrenceMode = null)
+        string? recurrenceMode = null) =>
+        AddItemCoreAsync(text, isImportant, dueDate, colorMarker, hasDueTime, recurrenceMode, null);
+
+    private async Task<TodoItemViewModel?> AddItemCoreAsync(
+        string? text, bool isImportant, DateTimeOffset? dueDate, string? colorMarker,
+        bool hasDueTime, string? recurrenceMode, Helpers.TodoSchedule? schedule)
     {
         string normalizedText = NormalizeText(text);
         if (string.IsNullOrWhiteSpace(normalizedText))
@@ -118,6 +125,7 @@ public sealed partial class TodoWidgetViewModel
             UpdatedAt = now,
             SortOrder = 0
         };
+        schedule?.ApplyTo(item);
         var viewModel = CreateItemViewModel(item);
 
         if (NewTaskPosition == SettingsService.TodoNewTaskPositionBottom)
@@ -262,7 +270,9 @@ public sealed partial class TodoWidgetViewModel
         return createdViewModels;
     }
 
-    public async Task<int> ImportQuickCaptureItemsAsync(IReadOnlyList<QuickCaptureItem> sourceItems)
+    public async Task<int> ImportQuickCaptureItemsAsync(
+        IReadOnlyList<QuickCaptureItem> sourceItems,
+        bool applyActiveFilterContext = true)
     {
         if (sourceItems is null || sourceItems.Count == 0)
         {
@@ -280,11 +290,11 @@ public sealed partial class TodoWidgetViewModel
 
         string fallbackTitle = _localizationService.T("QuickCapture.Untitled");
         DateTimeOffset now = CurrentUtcNow;
-        bool contextImportant = SelectedFilter == TodoFilter.Important;
-        DateTimeOffset? contextDueDate = SelectedFilter == TodoFilter.Today
+        bool contextImportant = applyActiveFilterContext && SelectedFilter == TodoFilter.Important;
+        DateTimeOffset? contextDueDate = applyActiveFilterContext && SelectedFilter == TodoFilter.Today
             ? TodoWidgetStore.NormalizeAllDayDueDate(_clock())
             : null;
-        string? contextColor = MapColorFilterToMarker(SelectedColorFilter);
+        string? contextColor = applyActiveFilterContext ? MapColorFilterToMarker(SelectedColorFilter) : null;
         bool insertBottom = NewTaskPosition == SettingsService.TodoNewTaskPositionBottom;
         int topInsertIndex = 0;
         var createdIds = new List<string>();
@@ -806,6 +816,8 @@ public sealed partial class TodoWidgetViewModel
         }
 
         bool resolvedHasDueTime = dueDate is not null && (hasDueTime ?? true);
+        ManualScheduleEdit(item)?.Draft.SetDue(dueDate, resolvedHasDueTime);
+        OnPropertyChanged(nameof(DetailSchedule));
         DateTimeOffset? normalizedDueDate = NormalizeDueDate(dueDate, resolvedHasDueTime);
         TodoRecurrence? updatedRecurrence = normalizedDueDate is null
             ? null
@@ -954,6 +966,8 @@ public sealed partial class TodoWidgetViewModel
         }
 
         string normalizedMode = TodoRecurrenceMode.Normalize(mode);
+        var session = ManualScheduleEdit(item);
+        session?.Draft.SetRecurrence(normalizedMode);
         bool wantsRecurrence = !string.Equals(normalizedMode, TodoRecurrenceMode.None, StringComparison.Ordinal);
         DateTimeOffset? targetDueDate = item.DueDate;
         bool assignedDefaultToday = false;
@@ -963,6 +977,9 @@ public sealed partial class TodoWidgetViewModel
             assignedDefaultToday = true;
         }
 
+        if (session is not null && targetDueDate.HasValue && !session.Draft.Current.Due.HasValue)
+            session.Draft.SetDue(targetDueDate, item.HasDueTime);
+        OnPropertyChanged(nameof(DetailSchedule));
         TodoRecurrence? recurrence = TodoRecurrenceService.CreateRecurrence(normalizedMode, targetDueDate);
         if (!assignedDefaultToday && AreRecurrenceEqual(item.Recurrence, recurrence))
         {
@@ -1135,6 +1152,8 @@ public sealed partial class TodoWidgetViewModel
         }
 
         int? normalizedOffset = TodoReminderOptions.NormalizeOffsetMinutes(offsetMinutes);
+        ManualScheduleEdit(item)?.Draft.SetReminder(normalizedOffset);
+        OnPropertyChanged(nameof(DetailSchedule));
         if (Nullable.Equals(item.ReminderOffsetMinutes, normalizedOffset))
         {
             return true;

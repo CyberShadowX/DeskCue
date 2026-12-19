@@ -1,3 +1,4 @@
+using DeskCue.Platform;
 using DeskCue.Helpers;
 using DeskCue.Models;
 using Windows.ApplicationModel.DataTransfer;
@@ -282,11 +283,11 @@ internal static class ShortcutLaunchPolicy
 
         try
         {
-            return Environment.ExpandEnvironmentVariables(targetPath.Trim());
+            return Environment.ExpandEnvironmentVariables(ShortcutShellPath.Unquote(targetPath));
         }
         catch
         {
-            return targetPath.Trim();
+            return ShortcutShellPath.Unquote(targetPath);
         }
     }
 

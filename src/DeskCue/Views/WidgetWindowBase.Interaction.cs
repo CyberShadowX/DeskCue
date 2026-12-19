@@ -67,6 +67,8 @@ public abstract partial class WidgetWindowBase
         StartTopMostSafetyTimer();
     }
 
+    internal void EmphasizeNewPlacement() => WidgetShellControl.PlayLayerRaiseMicroImpulse();
+
     public void RaiseTemporarilyFromManager()
     {
         if (!Visible || IsClosing)
@@ -304,6 +306,9 @@ public abstract partial class WidgetWindowBase
         _titleBarDragFrameMetrics = new BoundsInteractionFrameMetrics();
         BeginWidgetBoundsInteraction();
         IsDragging = true;
+        InteractionBreadcrumbRecorder.Record(
+            "drag-start",
+            $"kind={Config.WidgetKind} compact={IsCompactBoundsStateActive}");
         _deferTitleBarDragConfigUpdates = true;
         SimplifyBackdropForInteraction();
         HasMovedTitleBarDrag = false;
@@ -401,7 +406,7 @@ public abstract partial class WidgetWindowBase
             deltaX,
             deltaY);
         _titleBarDragFrameRegistration ??=
-            WidgetCompactAnimationCoordinator.Register(ApplyPendingTitleBarDragFrame, HWnd, paceToDisplay: true);
+            WidgetCompactAnimationCoordinator.Register(ApplyPendingTitleBarDragFrame, HWnd, paceToDisplay: true, onFault: CancelPendingTitleBarDragFrame);
     }
 
     private void ApplyPendingTitleBarDragFrame()
@@ -461,7 +466,9 @@ public abstract partial class WidgetWindowBase
         // (align beside / stack onto) never fight over the window position.
         bool groupTargetEngaged =
             !IsCompactBoundsStateActive &&
-            App.Current?.WidgetManager?.UpdateWidgetGroupDragPreview(Config.Id) == true;
+            App.Current?.WidgetManager?.UpdateWidgetGroupDragPreview(
+                Config.Id,
+                new PointInt32(currentPointerX, currentPointerY)) == true;
         RectInt32 snappedBounds =
             App.Current?.ResizeGuideOverlay.UpdateGuidesAndSnapForDrag(
                 crossDpiBounds,
@@ -515,14 +522,50 @@ public abstract partial class WidgetWindowBase
         _deferTitleBarDragConfigUpdates = false;
         IsDragging = false;
         bool hasMoved = HasMovedTitleBarDrag;
-        DragCaptureElement?.ReleasePointerCapture(e.Pointer);
+        FrameworkElement? dragCaptureElement = DragCaptureElement;
         DragCaptureElement = null;
+        InteractionBreadcrumbRecorder.Record("drag-end", $"kind={Config.WidgetKind} moved={hasMoved}");
+        TryReleasePointerCapture(dragCaptureElement, e, "drag-ended");
 
         FinishTitleBarDragCore(
             hasMoved,
             "coordinated-drag-ended",
             "drag-ended");
         e.Handled = true;
+    }
+
+    /// <summary>
+    /// Releases pointer capture without letting a closed Microsoft.UI.Input
+    /// pointer abort the rest of a gesture's cleanup. Once the shell was
+    /// re-templated during the gesture, the event args hand out Input objects
+    /// that are already closed (ObjectDisposedException); the capture left
+    /// with that pointer either way, and skipping the remaining teardown here
+    /// used to strand the bounds interaction and the desktop-layer restore.
+    /// </summary>
+    private static void TryReleasePointerCapture(
+        UIElement? captureElement,
+        PointerRoutedEventArgs e,
+        string gesture)
+    {
+        if (captureElement is null)
+        {
+            return;
+        }
+
+        try
+        {
+            captureElement.ReleasePointerCapture(e.Pointer);
+        }
+        catch (Exception ex) when (
+            ex is ObjectDisposedException or
+            System.Runtime.InteropServices.COMException or
+            ArgumentException or
+            InvalidOperationException)
+        {
+            App.Log(
+                $"[Interaction] Pointer capture release skipped gesture={gesture} " +
+                $"hr=0x{ex.HResult:X8} type={ex.GetType().Name}");
+        }
     }
 
     private void FinishTitleBarDragCore(
@@ -657,9 +700,31 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
+        try
+        {
+            if (!_resizeGesture.TryStart(() => element.CapturePointer(e.Pointer)))
+            {
+                return;
+            }
+        }
+        catch (Exception ex) when (
+            ex is ObjectDisposedException or
+            System.Runtime.InteropServices.COMException or
+            ArgumentException or
+            InvalidOperationException)
+        {
+            App.Log(
+                $"[Interaction] Resize capture refused hr=0x{ex.HResult:X8} " +
+                $"type={ex.GetType().Name}");
+            return;
+        }
+
         OnWidgetBoundsInteractionStarting();
         BeginWidgetBoundsInteraction();
-        IsResizing = true;
+        _resizeStartedInCompactBoundsState = IsCompactBoundsStateActive;
+        InteractionBreadcrumbRecorder.Record(
+            "resize-start",
+            $"kind={Config.WidgetKind} compact={_resizeStartedInCompactBoundsState}");
         // Per-commit config sync from AppWindow.Changed would fight the
         // frame-coordinator cadence; the final bounds are persisted once in
         // ResizeBorder_PointerReleasedCore instead.
@@ -681,9 +746,15 @@ public abstract partial class WidgetWindowBase
             initialBounds.Y,
             initialBounds.Width,
             initialBounds.Height);
+        if (!_resizeStartedInCompactBoundsState)
+        {
+            _interactiveResizeMinimumSize = ApplyExpandedCapsuleFloor(_interactiveResizeMinimumSize);
+        }
+        _gridResize = !_resizeStartedInCompactBoundsState && SettingsService.Settings.WidgetShell.FileGridSnapEnabled
+            ? CaptureFileGrid(initialBounds) : null;
+        _gridLatch = default;
         BeginInteractiveResizePerformanceSession();
         SimplifyBackdropForInteraction();
-        element.CapturePointer(e.Pointer);
         App.Current.ResizeGuideOverlay.BeginResize(HWnd, RootElement);
         e.Handled = true;
     }
@@ -703,6 +774,12 @@ public abstract partial class WidgetWindowBase
         e.Handled = true;
     }
 
+    private FileGridResize? _gridResize;
+    private FileGridLatch _gridLatch;
+    private RectInt32? _gridWorkArea;
+    private protected virtual FileGridResize? CaptureFileGrid(RectInt32 bounds) => null;
+    private protected virtual void ShowGridSize((double Columns, double Rows)? size) { }
+
     private RectInt32 ResolveInteractiveResizeBounds(PointInt32 currentPt)
     {
         int deltaX = currentPt.X - InitialPointerPt.X;
@@ -713,7 +790,11 @@ public abstract partial class WidgetWindowBase
         int newX = InitialWindowPos.X;
         int newY = InitialWindowPos.Y;
 
-        if (IsCompactBoundsStateActive)
+        // The gesture keeps the bounds math of the state it started in. An
+        // expansion landing mid-gesture must not move a capsule resize onto
+        // the expanded math, which pins the height to the capsule height
+        // captured at press and is then persisted as the expanded size.
+        if (_resizeStartedInCompactBoundsState)
         {
             var limits = GetCompactPhysicalWidthLimits();
             if (ResizeDirection == "Right")
@@ -736,6 +817,20 @@ public abstract partial class WidgetWindowBase
             return compactSnapped;
         }
 
+        var overlay = App.Current.ResizeGuideOverlay;
+        if (_gridResize is { } captured)
+        {
+            var display = overlay.ResizeDisplay(currentPt);
+            if (!_gridWorkArea.Equals(display.WorkArea) || Math.Abs(display.Scale - captured.Scale) > .0001)
+            {
+                _gridLatch = default;
+                _gridWorkArea = display.WorkArea;
+                _gridResize = captured.AtScale(display.Scale);
+                if (display.WorkArea is { } area)
+                    _interactiveResizeMinimumSize = ApplyExpandedCapsuleFloor(
+                        GetPhysicalMinimumWindowSize(area.X, area.Y, area.Width, area.Height));
+            }
+        }
         SizeInt32 minSize = _interactiveResizeMinimumSize;
 
         if (ResizeDirection.Contains("Right"))
@@ -761,32 +856,47 @@ public abstract partial class WidgetWindowBase
         }
 
         var proposed = new RectInt32(newX, newY, newWidth, newHeight);
-        var snapped = App.Current.ResizeGuideOverlay.UpdateGuidesAndSnap(proposed, ResizeDirection);
+        bool bypass = _gridResize.HasValue && Win32Helper.IsAsyncKeyPressed(Windows.System.VirtualKey.Menu);
+        var snapped = overlay.UpdateGuidesAndSnap(proposed, ResizeDirection, minimumWidth: minSize.Width,
+            minimumHeight: minSize.Height, bypass: bypass);
+        if (_gridResize is { } grid)
+        {
+            if (bypass) _gridLatch = default;
+            else
+                snapped = grid.Snap(snapped, ResizeDirection, minSize.Width, minSize.Height,
+                    overlay.ResizeXMatched || deltaX == 0, overlay.ResizeYMatched || deltaY == 0, _gridWorkArea, ref _gridLatch);
+            ShowGridSize(bypass ? null : grid.Measure(snapped));
+        }
         return AnchorExpandedResizeBounds(snapped);
     }
 
-    private void CommitInteractiveResizeBounds()
+    private void CommitInteractiveResizeBounds(Action releaseCapture)
     {
-        // Keep the resize guard active while the final coalesced frame is
-        // committed. In particular, compact-bound settlement must not restore
-        // the pre-drag capsule width before Win10 has exposed the final HWND
-        // rectangle to GetWindowRect.
-        FlushPendingInteractiveResizeBounds();
-        RectInt32 finalBounds = GetActualWindowBounds();
-
-        // Capture-lost can be raised synchronously when pointer capture is
-        // released below. Mark the gesture complete first, but keep AppWindow
-        // config synchronization deferred until the authoritative bounds have
-        // been persisted and any capsule-bar constraint has been refreshed.
-        IsResizing = false;
-        try
-        {
-            PersistCompletedWidgetResize(finalBounds);
-        }
-        finally
-        {
-            _deferInteractiveResizeConfigUpdates = false;
-        }
+        _resizeGesture.Finish(
+            () =>
+            {
+                // Commit the displayed geometry. Never run a second rounding policy on release.
+                FlushPendingInteractiveResizeBounds();
+                return GetActualWindowBounds();
+            },
+            PersistCompletedWidgetResize,
+            () =>
+            {
+                if (_gridResize.HasValue) ShowGridSize(null);
+                _gridLatch = default;
+                _gridResize = null;
+                _gridWorkArea = null;
+                _resizeStartedInCompactBoundsState = false;
+                _deferInteractiveResizeConfigUpdates = false;
+                try
+                {
+                    releaseCapture();
+                }
+                finally
+                {
+                    CompleteWidgetResizeGesture();
+                }
+            });
     }
 
     protected void ResizeBorder_PointerReleasedCore(object sender, PointerRoutedEventArgs e)
@@ -796,8 +906,16 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
-        CommitInteractiveResizeBounds();
-        element.ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
+        CommitInteractiveResizeBounds(() => TryReleasePointerCapture(element, e, "resize-released"));
+    }
+
+    /// <summary>
+    /// Gesture teardown shared by the released and capture-lost paths.
+    /// </summary>
+    private void CompleteWidgetResizeGesture()
+    {
+        InteractionBreadcrumbRecorder.Record("resize-end", $"kind={Config.WidgetKind}");
         App.Current.ResizeGuideOverlay.EndResize();
         ResizeDirection = string.Empty;
         EndWidgetBoundsInteraction();
@@ -806,7 +924,6 @@ public abstract partial class WidgetWindowBase
         DisplayChangeWatcher?.ResumeRestore();
         RestoreBackdropAfterInteraction();
         QueueBackdropRefresh();
-        e.Handled = true;
     }
 
     /// <summary>
@@ -822,17 +939,8 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
-        CommitInteractiveResizeBounds();
-        DragCaptureElement = null;
-        App.Current?.ResizeGuideOverlay.EndResize();
-        ResizeDirection = string.Empty;
-        EndWidgetBoundsInteraction();
-        OnResizeEnd();
-        EndInteractiveResizePerformanceSession();
-        DisplayChangeWatcher?.ResumeRestore();
-        RestoreBackdropAfterInteraction();
-        QueueBackdropRefresh();
         e.Handled = true;
+        CommitInteractiveResizeBounds(static () => { });
     }
 
     protected InputSystemCursorShape GetResizeCursorShapeForCurrentState(string? direction)

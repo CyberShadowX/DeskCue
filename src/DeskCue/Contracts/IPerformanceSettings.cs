@@ -23,7 +23,7 @@ public interface IPerformanceSettings
     /// onto the settings and the caller re-projects its surface. Selecting
     /// the already-selected mode is a no-op.
     /// </summary>
-    void SetPerformanceMode(string? mode);
+    Action? SetPerformanceMode(string? mode);
 
     void SetHiddenCacheCleanupDelaySeconds(int delaySeconds);
 
@@ -42,6 +42,12 @@ public interface IPerformanceSettings
     void SetDecorativeAnimationEnabled(string option, bool enabled);
 
     void SetQuiescenceWorkingSetTrimEnabled(bool enabled);
+
+    /// <summary>
+    /// Quiet time before the idle working-set trim. The on/off state stays
+    /// on <see cref="IInteractionSettings.SetIdleWorkingSetTrimEnabled"/>.
+    /// </summary>
+    void SetIdleWorkingSetTrimDelaySeconds(int delaySeconds);
 
     void SetKeepCapsuleContentWarm(bool enabled);
 }

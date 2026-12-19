@@ -19,13 +19,13 @@
                     <ControlTemplate TargetType="ContentControl">
                         <Viewbox Stretch="Uniform">
                             <Grid Width="36" Height="36">
-                                <Border
-                                    Margin="2"
-                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                    BorderThickness="1"
-                                    CornerRadius="8"
-                                    Opacity="0.62" />
+                                <ContentPresenter
+                                    Content="{TemplateBinding Content}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                    FontSize="27"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                             </Grid>
                         </Viewbox>
                     </ControlTemplate>
@@ -49,7 +49,7 @@
                         Style="{StaticResource FileIconLoadingPlaceholderStyle}"
                         Width="{x:Bind LayoutContext.IconImageSize, Mode=OneWay}"
                         Height="{x:Bind LayoutContext.IconImageSize, Mode=OneWay}"
-                        Visibility="{Binding FallbackIconVisibility}" />
+                        Content="{Binding FallbackGlyph}" Visibility="{Binding FallbackIconVisibility}" />
                     <Border
                         Width="20"
                         Height="20"
@@ -93,11 +93,14 @@
         <DataTemplate x:Key="ListItemLayoutTemplate" x:DataType="controls:FileItemSurface">
             <Grid
                 HorizontalAlignment="Stretch"
-                ColumnSpacing="10"
+                ColumnSpacing="0"
                 Visibility="{x:Bind ListLayoutVisibility, Mode=OneWay}">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="{x:Bind LayoutContext.DateColumnWidth, Mode=OneWay}" />
+                    <ColumnDefinition Width="{x:Bind LayoutContext.TypeColumnWidth, Mode=OneWay}" />
+                    <ColumnDefinition Width="{x:Bind LayoutContext.SizeColumnWidth, Mode=OneWay}" />
                 </Grid.ColumnDefinitions>
                 <Grid x:Name="ListItemIconHost" Width="{x:Bind LayoutContext.ListIconSize, Mode=OneWay}">
                     <Image
@@ -111,7 +114,7 @@
                         Style="{StaticResource FileIconLoadingPlaceholderStyle}"
                         Width="{x:Bind LayoutContext.ListIconSize, Mode=OneWay}"
                         Height="{x:Bind LayoutContext.ListIconSize, Mode=OneWay}"
-                        Visibility="{Binding FallbackIconVisibility}" />
+                        Content="{Binding FallbackGlyph}" Visibility="{Binding FallbackIconVisibility}" />
                     <Border
                         Width="18"
                         Height="18"
@@ -137,6 +140,7 @@
                 <StackPanel
                     x:Name="ListItemTextHost"
                     Grid.Column="1"
+                    Margin="10,0,0,0"
                     HorizontalAlignment="Left"
                     VerticalAlignment="Center"
                     MaxWidth="{x:Bind ListItemTextMaxWidth, Mode=OneWay}"
@@ -162,7 +166,20 @@
                         Visibility="{x:Bind LayoutContext.ListItemDetailVisibility, Mode=OneWay}"
                         TextTrimming="CharacterEllipsis"
                         TextWrapping="NoWrap" />
+                    <TextBlock helpers:WidgetTextShadow.Cast="True" Text="{Binding ContentText}" MaxLines="2"
+                        FontSize="{x:Bind LayoutContext.ListItemDetailFontSize, Mode=OneWay}"
+                        TextTrimming="CharacterEllipsis" TextWrapping="Wrap" Opacity="0.8"
+                        Visibility="{x:Bind LayoutContext.ContentMetadataVisibility, Mode=OneWay}" />
                 </StackPanel>
+                <TextBlock Grid.Column="2" helpers:WidgetTextShadow.Cast="True" Text="{Binding DateText}"
+                    FontSize="{x:Bind LayoutContext.ListItemDetailFontSize, Mode=OneWay}" VerticalAlignment="Center"
+                    Visibility="{x:Bind LayoutContext.DateColumnVisibility, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="3" helpers:WidgetTextShadow.Cast="True" Text="{Binding TypeText}"
+                    FontSize="{x:Bind LayoutContext.ListItemDetailFontSize, Mode=OneWay}" VerticalAlignment="Center"
+                    Visibility="{x:Bind LayoutContext.TypeColumnVisibility, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="4" helpers:WidgetTextShadow.Cast="True" Text="{Binding SizeText}"
+                    FontSize="{x:Bind LayoutContext.ListItemDetailFontSize, Mode=OneWay}" VerticalAlignment="Center"
+                    Visibility="{x:Bind LayoutContext.SizeColumnVisibility, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
             </Grid>
         </DataTemplate>
     </UserControl.Resources>

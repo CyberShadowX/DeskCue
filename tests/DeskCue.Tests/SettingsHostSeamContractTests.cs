@@ -121,14 +121,14 @@ public sealed class SettingsHostSeamContractTests
 
     private static string FindRepositoryRoot()
     {
-        string directory = AppContext.BaseDirectory;
+        string? directory = AppContext.BaseDirectory;
         while (directory is not null &&
                !File.Exists(Path.Combine(directory, "DeskCue.sln")))
         {
             directory = Path.GetDirectoryName(directory);
         }
 
-        Assert.False(directory is null, "Repository root (DeskCue.sln) not found.");
-        return directory;
+        Assert.NotNull(directory);
+        return directory!;
     }
 }

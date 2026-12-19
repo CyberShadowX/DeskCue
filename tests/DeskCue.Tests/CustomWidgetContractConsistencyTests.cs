@@ -266,28 +266,41 @@ public sealed class CustomWidgetContractConsistencyTests
     {
         var streamedLines = new List<string>();
 
-        // 1) Long-running command producing periodic CR/LF output resets idle watchdog and completes
-        CustomWidgetCommandOutcome activeOutcome = await CustomWidgetCommandRunner.ExecuteAsync(
-            command: "powershell",
-            argumentList:
-            [
-                "-NoProfile",
-                "-Command",
-                "[Console]::Write(\"step1`rstep2`n\"); Start-Sleep -Milliseconds 180; [Console]::WriteLine('done-ok')"
-            ],
-            workingDirectory: null,
-            timeoutMs: 0,
-            longRunning: true,
-            onOutputLine: (line, _, _) =>
-            {
-                lock (streamedLines)
+        // Use a native Windows child so the test measures the runner independently of
+        // PowerShell initialization. Loopback delays never contact a remote machine.
+        string cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        const int idleMs = 4_000;
+        var scratch = Directory.CreateTempSubdirectory("DeskCue-Command-");
+        CustomWidgetCommandOutcome activeOutcome;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(scratch.FullName, "progress.txt"), "step1\rstep2\n");
+
+            // Five updates one second apart outlast a single idle window. A watchdog
+            // that fails to reset when output arrives will terminate this command.
+            activeOutcome = await CustomWidgetCommandRunner.ExecuteAsync(
+                command: cmd,
+                rawArguments: "/d /q /c \"(for /l %i in (1,1,5) do @(type progress.txt & ping.exe -n 2 127.0.0.1 >nul)) & echo done-ok\"",
+                workingDirectory: scratch.FullName,
+                timeoutMs: 0,
+                longRunning: true,
+                onOutputLine: (line, _, _) =>
                 {
-                    streamedLines.Add(line);
-                }
-            },
-            idleStallTimeoutMs: 4000);
+                    lock (streamedLines)
+                    {
+                        streamedLines.Add(line);
+                    }
+                },
+                idleStallTimeoutMs: idleMs);
+        }
+        finally
+        {
+            File.Delete(Path.Combine(scratch.FullName, "progress.txt"));
+            scratch.Delete();
+        }
 
         Assert.True(activeOutcome.Succeeded, activeOutcome.ErrorMessage);
+        Assert.True(activeOutcome.DurationMs > idleMs);
         Assert.False(activeOutcome.TimedOut);
         Assert.False(activeOutcome.Cancelled);
         lock (streamedLines)
@@ -299,9 +312,9 @@ public sealed class CustomWidgetContractConsistencyTests
 
         // 2) Silent long-running command triggers idle-stall watchdog
         CustomWidgetCommandOutcome stalledOutcome = await CustomWidgetCommandRunner.ExecuteAsync(
-            command: "powershell",
-            argumentList: ["-NoProfile", "-Command", "Start-Sleep -Seconds 5"],
-            workingDirectory: null,
+            command: cmd,
+            rawArguments: "/d /q /c ping.exe -n 6 127.0.0.1 >nul",
+            workingDirectory: Environment.SystemDirectory,
             timeoutMs: 0,
             longRunning: true,
             idleStallTimeoutMs: 350);
@@ -316,9 +329,9 @@ public sealed class CustomWidgetContractConsistencyTests
         Assert.True(jobBus.IsRunning("encode-1"));
 
         Task<CustomWidgetCommandOutcome> runningTask = CustomWidgetCommandRunner.ExecuteAsync(
-            command: "powershell",
-            argumentList: ["-NoProfile", "-Command", "Start-Sleep -Seconds 10"],
-            workingDirectory: null,
+            command: cmd,
+            rawArguments: "/d /q /c ping.exe -n 11 127.0.0.1 >nul",
+            workingDirectory: Environment.SystemDirectory,
             timeoutMs: 0,
             ct: handle.Token,
             longRunning: true);

@@ -1294,12 +1294,19 @@ public sealed partial class FileSurfaceContent
 
     private async void StackPopoverHost_UndoRequested()
     {
-        if (_isDisposed || !_stackPopoverPopupOpen)
+        try
         {
-            return;
-        }
+            if (_isDisposed || !_stackPopoverPopupOpen)
+            {
+                return;
+            }
 
-        await ExecuteUndoLatestMoveAsync();
+            await ExecuteFolderEditAsync(ViewModel.NextFolderEdit(false), false);
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[FileSurface] StackPopoverHost_UndoRequested failed: {ex.Message}");
+        }
     }
 
     private void StackPopoverHost_EscapeRequested()
@@ -1407,7 +1414,7 @@ public sealed partial class FileSurfaceContent
         ScrollViewer.SetVerticalScrollBarVisibility(
             view,
             layout.HasVerticalOverflow
-                ? ScrollBarVisibility.Auto
+                ? ResolveStackPopoverOverflowScrollBarVisibility()
                 : ScrollBarVisibility.Disabled);
         ScrollViewer.SetHorizontalScrollBarVisibility(
             view,
@@ -2352,7 +2359,7 @@ public sealed partial class FileSurfaceContent
         ScrollViewer.SetVerticalScrollBarVisibility(
             view,
             visibleItemCount > visibleCapacity
-                ? ScrollBarVisibility.Auto
+                ? ResolveStackPopoverOverflowScrollBarVisibility()
                 : ScrollBarVisibility.Disabled);
     }
 
@@ -2835,6 +2842,7 @@ public sealed partial class FileSurfaceContent
 
         if (_stackPopoverSelectionHost is { } selectionHost)
         {
+            NotifyStackPopoverContentTreeDetaching(selectionHost);
             if (_stackPopoverSelectionPointerPressedHandler is not null)
             {
                 selectionHost.RemoveHandler(
@@ -2928,10 +2936,7 @@ public sealed partial class FileSurfaceContent
 
         if (_sourceDragSession.ReleaseRecoveryPending || _stackPopoverDragActive)
         {
-            CompleteDragItemsSession(
-                DataPackageOperation.None,
-                _stackPopoverDragActive,
-                eventItems: []);
+            CompleteDragItemsSession(DataPackageOperation.None, _stackPopoverDragActive);
         }
 
         CancelStackPopoverReveal();
@@ -3259,7 +3264,7 @@ public sealed partial class FileSurfaceContent
                 e.Handled = true;
                 if (!payload.IsDeskCueFileDrag)
                 {
-                    SuppressExternalDragOperationBadge(e);
+                    SuppressExternalDragOperationBadge(e, HasActivePopoverShellDragWindow());
                 }
 
                 FileDropIntent resolvedIntent = ResolveSurfaceDropIntent(
@@ -3438,13 +3443,9 @@ public sealed partial class FileSurfaceContent
         e.Handled = true;
         MarkStackPopoverXamlDropClaimed(e.DataView);
         _activeDragHandledAsStackMembership = true;
-        int insertionIndex = ResolveStackPopoverMemberInsertionIndex(
-            view,
-            e.GetPosition(view));
-        bool reordered = ReorderStackPopoverMembers(
-            sourceStack,
-            items,
-            insertionIndex);
+        int insertionIndex = ResolveStackPopoverMemberInsertionIndex(view, e.GetPosition(view));
+        bool reordered = CommitSameStackReorderTransaction(() =>
+            ReorderStackPopoverMembers(sourceStack, items, insertionIndex));
         e.AcceptedOperation = ResolveInternalArrangementCompletionOperation(
             e.AllowedOperations,
             DataPackageOperation.None);
@@ -3452,6 +3453,7 @@ public sealed partial class FileSurfaceContent
         PersistSurfaceReorder();
         ResetExternalDropPreview();
         ResetDragPayloadCache();
+        NotifyHostWidgetShellDropCompleted();
         if (!reordered)
         {
             QueueStackPopoverReconciliation();
@@ -3867,18 +3869,12 @@ public sealed partial class FileSurfaceContent
         {
             int left = hostBounds.Left + (int)Math.Round(position.Left * scale);
             int top = hostBounds.Top + (int)Math.Round(position.Top * scale);
-            int probeX = left + (int)Math.Round((layout.Width * scale) / 2);
-            int probeY = top + (int)Math.Round((layout.Height * scale) / 2);
-            double targetScale = Math.Max(0.5, Win32Helper.GetDpiScaleForPoint(probeX, probeY));
-            var bounds = new Windows.Graphics.RectInt32(
+            Windows.Graphics.RectInt32 bounds = ResolveClampedStackPopoverBounds(
                 left,
                 top,
-                StackPopoverPixelCalculator.ToCoveringPhysicalPixels(
-                    layout.Width,
-                    targetScale),
-                StackPopoverPixelCalculator.ToCoveringPhysicalPixels(
-                    layout.Height,
-                    targetScale));
+                layout.Width,
+                layout.Height,
+                scale);
             _stackPopoverScreenBounds = bounds;
             _stackPopoverHostWindow.UpdateBounds(bounds);
         }
@@ -4511,7 +4507,7 @@ public sealed partial class FileSurfaceContent
     }
 
     private bool ShouldUseStackPopoverNativeDropVisual() =>
-        !SuppressesNativeShellDragVisual && (!_stackPopoverDragActive || IsWin10NativeShellDragActive);
+        !SuppressesNativeShellDragVisual;
 
     private bool ShouldDefaultStackPopoverNativeDropToMove() =>
         string.Equals(
@@ -4974,16 +4970,6 @@ public sealed partial class FileSurfaceContent
 
         uint allowedEffects = args.AllowedEffects;
         bool isDeskCueOwnedSource = pendingDrop.IsDeskCueOwnedSource;
-        bool isNativeShellSelfDrag = pendingDrop.CapturedSelfDrag is { IsNativeShellDrag: true };
-        if (pendingDrop.CapturedSelfDrag is { IsNativeShellDrag: true } nativeSelf)
-        {
-            // Synchronously mark the Win10 SHDoDragDrop session claimed by this
-            // widget before SHDoDragDrop unwinds into CompleteDragItemsSession.
-            ActiveDeskCueDragRegistry.MarkClaimedByDeskCueDropTarget(
-                nativeSelf.SessionId,
-                WidgetId);
-        }
-
         int? capturedNativeMemberIndex = DispatcherQueue.HasThreadAccess
             ? TryResolveStackPopoverNativeInsertionIndex(args.ScreenX, args.ScreenY)
             : null;
@@ -5050,7 +5036,7 @@ public sealed partial class FileSurfaceContent
                         : null;
 
         if (!DispatcherQueue.TryEnqueue(
-                isDeskCueOwnedSource && !isNativeShellSelfDrag
+                isDeskCueOwnedSource
                     ? DispatcherQueuePriority.Low
                     : DispatcherQueuePriority.Normal,
                 () => _ = RunTrackedPendingNativePopoverDropAsync(() =>
@@ -5324,11 +5310,7 @@ public sealed partial class FileSurfaceContent
 
             if (isSamePopoverMemberDrag && childIconTarget is null)
             {
-                return TryCommitWin10SamePopoverReorder(
-                    stackKey,
-                    paths,
-                    pendingDrop.CapturedSelfDrag,
-                    preferredMemberIndex);
+                return false; // XAML owns same-popover reordering.
             }
 
             bool closeAfterSpringDrop = ConsumeSpringLoadedPopoverDrop();
@@ -5402,9 +5384,7 @@ public sealed partial class FileSurfaceContent
                 screenY: screenY,
                 allowedEffects: allowedEffects,
                 itemOrigins: itemOrigins,
-                preferredStackMemberIndex: ReferenceEquals(effectiveTargetItem, targetStack)
-                    ? preferredMemberIndex
-                    : null,
+                preferredStackMemberIndex: ReferenceEquals(effectiveTargetItem, targetStack) ? preferredMemberIndex : null,
                 preMaterializationSkippedCount: materializationSkippedCount,
                 capturedSelfDrag: pendingDrop.CapturedSelfDrag);
             if (closeAfterSpringDrop && _stackPopoverPopupOpen)
@@ -5417,6 +5397,7 @@ public sealed partial class FileSurfaceContent
             {
                 activeHost.ActivateInput(_stackPopoverItemsView);
             }
+            NotifyHostWidgetShellDropCompleted();
 
             return imported;
         }

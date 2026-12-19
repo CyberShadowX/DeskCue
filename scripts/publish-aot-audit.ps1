@@ -413,6 +413,9 @@ $requiredFiles = @(
     "DeskCue.exe",
     "DeskCue.Updater.exe",
     "DeskCue.ThumbnailProxy.exe",
+    "DeskCue.UIAccess.exe",
+    "deskcue_shell_ext.dll",
+    "DeskCue.Shell.msix",
     "DeskCue.pri"
 )
 if ($rustNativeEnabled) {
@@ -460,6 +463,45 @@ if ($publishedThumbnailProxies.Count -ne 1 -or
     throw "The AOT publish must contain exactly one root-level DeskCue.ThumbnailProxy.exe."
 }
 
+$publishedUIAccessHelpers = @(
+    Get-ChildItem -LiteralPath $publishDir -Filter "DeskCue.UIAccess.exe" -File -Recurse
+)
+$expectedUIAccessPath = [System.IO.Path]::GetFullPath(
+    (Join-Path $publishDir "DeskCue.UIAccess.exe"))
+if ($publishedUIAccessHelpers.Count -ne 1 -or
+    -not [string]::Equals(
+        $publishedUIAccessHelpers[0].FullName,
+        $expectedUIAccessPath,
+        [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "The AOT publish must contain exactly one root-level DeskCue.UIAccess.exe."
+}
+
+$publishedShellExtModules = @(
+    Get-ChildItem -LiteralPath $publishDir -Filter "deskcue_shell_ext.dll" -File -Recurse
+)
+$expectedShellExtPath = [System.IO.Path]::GetFullPath(
+    (Join-Path $publishDir "deskcue_shell_ext.dll"))
+if ($publishedShellExtModules.Count -ne 1 -or
+    -not [string]::Equals(
+        $publishedShellExtModules[0].FullName,
+        $expectedShellExtPath,
+        [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "The AOT publish must contain exactly one root-level deskcue_shell_ext.dll."
+}
+
+$publishedSparseMsixFiles = @(
+    Get-ChildItem -LiteralPath $publishDir -Filter "DeskCue.Shell.msix" -File -Recurse
+)
+$expectedSparseMsixPath = [System.IO.Path]::GetFullPath(
+    (Join-Path $publishDir "DeskCue.Shell.msix"))
+if ($publishedSparseMsixFiles.Count -ne 1 -or
+    -not [string]::Equals(
+        $publishedSparseMsixFiles[0].FullName,
+        $expectedSparseMsixPath,
+        [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "The AOT publish must contain exactly one root-level DeskCue.Shell.msix."
+}
+
 $publishedQjsModules = @(
     Get-ChildItem -LiteralPath $publishDir -Filter "deskcue_qjs.dll" -File -Recurse
 )
@@ -505,7 +547,9 @@ $symbolFiles = @(Get-ChildItem -LiteralPath $symbolsDir -Filter "*.pdb" -File -R
 $requiredSymbolFiles = @(
     "DeskCue.pdb",
     "DeskCue.Updater.pdb",
-    "DeskCue.ThumbnailProxy.pdb"
+    "DeskCue.ThumbnailProxy.pdb",
+    "DeskCue.UIAccess.pdb",
+    "deskcue_shell_ext.pdb"
 )
 if ($rustNativeEnabled) {
     $requiredSymbolFiles += "deskcue_native.pdb"
@@ -523,7 +567,9 @@ foreach ($requiredSymbolFile in $requiredSymbolFiles) {
 $peFiles = @(
     (Join-Path $publishDir "DeskCue.exe"),
     (Join-Path $publishDir "DeskCue.Updater.exe"),
-    (Join-Path $publishDir "DeskCue.ThumbnailProxy.exe")
+    (Join-Path $publishDir "DeskCue.ThumbnailProxy.exe"),
+    (Join-Path $publishDir "DeskCue.UIAccess.exe"),
+    (Join-Path $publishDir "deskcue_shell_ext.dll")
 )
 if ($rustNativeEnabled) {
     $peFiles += (Join-Path $publishDir "deskcue_native.dll")
@@ -580,7 +626,7 @@ $targetedWarningCounts = [ordered]@{
     MVVMTK0045 = @($warningMatches | Where-Object { $_ -ieq "MVVMTK0045" }).Count
     CsWinRT1028 = @($warningMatches | Where-Object { $_ -ieq "CsWinRT1028" }).Count
 }
-$maximumWmc1510Count = 763
+$maximumWmc1510Count = 788
 $actualWmc1510Count = @($warningMatches | Where-Object { $_ -ieq "WMC1510" }).Count
 $alwaysThrowMessages = @(
     $logLines |

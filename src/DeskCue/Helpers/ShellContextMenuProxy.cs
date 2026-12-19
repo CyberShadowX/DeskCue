@@ -18,7 +18,7 @@ namespace DeskCue.Helpers;
 /// open at a time; further right-clicks are ignored while the native modal loop
 /// runs.
 /// </summary>
-internal static class ShellContextMenuProxy
+internal static partial class ShellContextMenuProxy
 {
     internal enum MenuResult
     {
@@ -58,7 +58,9 @@ internal static class ShellContextMenuProxy
         string Path,
         int ScreenX,
         int ScreenY,
-        string? RenameLabel);
+        string? RenameLabel,
+        TaskCompletionSource<MenuResult>? Completion = null,
+        bool FolderBackground = false);
 
     internal const int InvokedExitCode = 0;
     internal const int CancelledExitCode = 2;
@@ -88,7 +90,7 @@ internal static class ShellContextMenuProxy
     private static int s_menuInFlight;
     private static long s_lastMenuCompletedTick;
     private static int s_serverGeneration;
-    private static ProxyServer? s_server;
+    private static volatile ProxyServer? s_server;
     private static readonly object s_idleTimerGate = new();
     private static Timer? s_idleTimer;
 
@@ -143,7 +145,8 @@ internal static class ShellContextMenuProxy
         string path,
         int screenX,
         int screenY,
-        string? renameLabel = null)
+        string? renameLabel = null,
+        bool folderBackground = false)
     {
         // Callers arrive on input-callback frames (RightTapped / Shift+F10);
         // the server cold start below can spawn the proxy process, which must
@@ -168,26 +171,45 @@ internal static class ShellContextMenuProxy
             // activation, so the open menu cannot notice this click through the
             // usual foreground change: close it explicitly and remember the
             // request, so the new menu opens as soon as the old one is gone.
+            // Each queued request carries its own TaskCompletionSource so its
+            // MenuResult (e.g. CustomRename) returns to the caller that clicked
+            // THAT item instead of leaking back into the earlier caller's loop.
+            var queuedCompletion = new TaskCompletionSource<MenuResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            PendingRequest? superseded;
             lock (s_pendingGate)
             {
+                superseded = s_pendingRequest;
                 s_pendingRequest = new PendingRequest(
                     normalizedPath,
                     screenX,
                     screenY,
-                    normalizedLabel);
+                    normalizedLabel,
+                    queuedCompletion, folderBackground);
             }
 
+            superseded?.Completion?.TrySetResult(MenuResult.Cancelled);
             CancelOpenMenu();
-            return MenuResult.Cancelled;
+            return await queuedCompletion.Task;
         }
 
+        MenuResult? initialResult = null;
         try
         {
             CancelIdleShutdownTimer();
-            var current = new PendingRequest(normalizedPath, screenX, screenY, normalizedLabel);
+            var current = new PendingRequest(normalizedPath, screenX, screenY, normalizedLabel, FolderBackground: folderBackground);
             while (true)
             {
                 MenuResult result = await ShowOneRequestAsync(current);
+                if (current.Completion is { } completion)
+                {
+                    completion.TrySetResult(result);
+                }
+                else
+                {
+                    initialResult = result;
+                }
+
                 PendingRequest? next;
                 lock (s_pendingGate)
                 {
@@ -197,7 +219,7 @@ internal static class ShellContextMenuProxy
 
                 if (next is null)
                 {
-                    return result;
+                    return initialResult ?? result;
                 }
 
                 current = next.Value;
@@ -205,15 +227,19 @@ internal static class ShellContextMenuProxy
         }
         finally
         {
+            PendingRequest? abandoned;
+            lock (s_pendingGate)
+            {
+                abandoned = s_pendingRequest;
+                s_pendingRequest = null;
+            }
+
+            abandoned?.Completion?.TrySetResult(MenuResult.Cancelled);
             Volatile.Write(ref s_lastMenuCompletedTick, Environment.TickCount64);
             Interlocked.Exchange(ref s_menuInFlight, 0);
             if (s_server is { HasExited: false })
             {
                 ArmIdleShutdownTimer();
-            }
-            lock (s_pendingGate)
-            {
-                s_pendingRequest = null;
             }
         }
     }
@@ -253,6 +279,13 @@ internal static class ShellContextMenuProxy
 
     private static async Task<MenuResult> ShowOneRequestAsync(PendingRequest request)
     {
+        // Never substitute a selected folder's menu for its background menu.
+        if (request.FolderBackground)
+        {
+            return (await TryShowOneShotAsync(request.Path, request.ScreenX, request.ScreenY,
+                null, folderBackground: true)).Result;
+        }
+
         RoundOutcome outcome = await TryShowWithRetryAsync(
             request.Path,
             request.ScreenX,
@@ -275,6 +308,26 @@ internal static class ShellContextMenuProxy
             request.ScreenY,
             request.RenameLabel);
         return fallback.Result;
+    }
+
+    internal static void Shutdown()
+    {
+        CancelOpenMenu();
+        if (s_serverGate.Wait(TimeSpan.FromMilliseconds(250)))
+        {
+            try
+            {
+                DisposeServer();
+            }
+            finally
+            {
+                s_serverGate.Release();
+            }
+        }
+        else
+        {
+            DisposeServer();
+        }
     }
 
     internal static void ShutdownIdleServerIfInactive()
@@ -518,7 +571,8 @@ internal static class ShellContextMenuProxy
         string normalizedPath,
         int screenX,
         int screenY,
-        string? renameLabel)
+        string? renameLabel,
+        bool folderBackground = false)
     {
         string executablePath = ResolveProxyExecutablePath();
         if (!File.Exists(executablePath))
@@ -536,7 +590,7 @@ internal static class ShellContextMenuProxy
             RedirectStandardError = true,
             CreateNoWindow = true
         };
-        startInfo.ArgumentList.Add(OneShotArgument);
+        startInfo.ArgumentList.Add(folderBackground ? "--folder-background-menu" : OneShotArgument);
         startInfo.ArgumentList.Add(normalizedPath);
         startInfo.ArgumentList.Add(screenX.ToString(CultureInfo.InvariantCulture));
         startInfo.ArgumentList.Add(screenY.ToString(CultureInfo.InvariantCulture));
@@ -621,7 +675,8 @@ internal static class ShellContextMenuProxy
 
     private static async Task<ProxyServer> EnsureServerAsync()
     {
-        if (s_server is { } alive && !alive.HasExited)
+        var environment = await DeskCue.Services.ProcessEnvironmentSyncService.GetAsync().ConfigureAwait(false);
+        if (s_server is { } alive && !alive.HasExited && alive.EnvironmentVersion == environment.Version)
         {
             return alive;
         }
@@ -651,14 +706,15 @@ internal static class ShellContextMenuProxy
         startInfo.ArgumentList.Add(MenuThemeToken());
 
         var process = new Process { StartInfo = startInfo };
-        if (!StartProxyProcess(process))
+        environment.Apply(startInfo);
+        if (!process.Start())
         {
             process.Dispose();
             throw new InvalidOperationException("Native proxy did not start");
         }
 
         int generation = Interlocked.Increment(ref s_serverGeneration);
-        var server = new ProxyServer(process, generation);
+        var server = new ProxyServer(process, generation, environment.Version);
         s_server = server;
         try
         {
@@ -746,8 +802,7 @@ internal static class ShellContextMenuProxy
 
     private static bool StartProxyProcess(Process process)
     {
-        using IDisposable? childScope =
-            DeskCue.Services.ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope();
+        DeskCue.Services.ProcessEnvironmentSyncService.Apply(process.StartInfo);
         return process.Start();
     }
 
@@ -903,8 +958,11 @@ internal static class ShellContextMenuProxy
         private string _errorTail = string.Empty;
         private bool _disposed;
 
-        internal ProxyServer(Process process, int generation)
+        internal long EnvironmentVersion { get; }
+
+        internal ProxyServer(Process process, int generation, long environmentVersion)
         {
+            EnvironmentVersion = environmentVersion;
             _process = process;
             Generation = generation;
             _errorDrain = Task.Run(async () =>
@@ -1053,11 +1111,35 @@ internal static class ShellContextMenuProxy
             {
                 if (!_process.HasExited)
                 {
-                    _process.Kill(entireProcessTree: true);
+                    // Close stdin first so a healthy server wakes its STA event
+                    // loop, flushes any safe local clipboard data, and exits
+                    // cleanly before the hard-kill fallback runs.
+                    try
+                    {
+                        _process.StandardInput.Close();
+                    }
+                    catch
+                    {
+                    }
+
+                    if (!_process.WaitForExit(200) && !_process.HasExited)
+                    {
+                        _process.Kill(entireProcessTree: true);
+                    }
                 }
             }
             catch
             {
+                try
+                {
+                    if (!_process.HasExited)
+                    {
+                        _process.Kill(entireProcessTree: true);
+                    }
+                }
+                catch
+                {
+                }
             }
 
             try

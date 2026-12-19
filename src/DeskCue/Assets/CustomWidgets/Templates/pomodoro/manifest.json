@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "deskcue.pomodoro",
   "name": "${$i18n.widgetName}",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "DeskCue",
   "origin": "official",
   "description": "${$i18n.widgetDescription}",

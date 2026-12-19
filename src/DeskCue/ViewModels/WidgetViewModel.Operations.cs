@@ -13,7 +13,10 @@ namespace DeskCue.ViewModels;
 public partial class WidgetViewModel
 {
     public OrganizationHistoryEntry? GetLatestUndoableHistory() =>
-        _organizerService.GetLatestUndoableEntry();
+        _settingsService.OrganizationHistory.Entries
+            .Where(entry => FileHistoryScope.Includes(entry, Config.Id, CurrentFolderPath) &&
+                entry.Items.All(item => item.IsRestored || item.DestinationIdentity is not null))
+            .MaxBy(entry => entry.TimestampUtc);
 
     public Task<OrganizationHistoryEntry?> RecordSubfolderMoveUndoAsync(
         IReadOnlyList<FileService.FileTransferResult> results,
@@ -36,8 +39,15 @@ public partial class WidgetViewModel
         }
 
         int previouslyRestored = entry.Items.Count(static item => item.IsRestored);
+        // OrganizerService updates DestinationPath to the actual restored path.
+        // Redo must retain the original destination even if restore chose a new name.
+        string[] destinations = entry.Items.Select(item => item.DestinationPath).ToArray();
         await _organizerService.UndoAsync(entry.Id);
         int nowRestored = entry.Items.Count(static item => item.IsRestored);
+        if (nowRestored > previouslyRestored && nowRestored == entry.Items.Count && previouslyRestored == 0)
+        {
+            await RememberRestoredMoveAsync(entry, destinations);
+        }
         return Math.Max(0, nowRestored - previouslyRestored);
     }
 
@@ -101,6 +111,8 @@ public partial class WidgetViewModel
         bool activateManualSortOnSuccess = false,
         WidgetVisibleInsertionAnchor? preferredStackAnchor = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        var requested = new FileImportTarget(Config.Id, CurrentFolderPath, Config.MappedFolderPath);
         LastImportSkippedConflictCount = 0;
         LastImportUndoHistoryId = null;
         LastImportDestinationPaths = [];
@@ -120,7 +132,10 @@ public partial class WidgetViewModel
         // invisible file no tile can show. The probe does filesystem I/O, so
         // partition off the dispatcher thread.
         (List<string> displayablePaths, int skippedUndisplayableCount) =
-            await Task.Run(() => PartitionDisplayableImportPaths(normalizedPaths));
+            await Task.Run(() => FileImportPolicy.PartitionDisplayableImportPaths(normalizedPaths, cancellationToken),
+                cancellationToken).WaitAsync(cancellationToken);
+        if (_isDisposed || !requested.Matches(Config.Id, CurrentFolderPath, Config.MappedFolderPath))
+            throw new OperationCanceledException(cancellationToken);
         LastImportSkippedUndisplayableCount = skippedUndisplayableCount;
         if (skippedUndisplayableCount > 0)
         {
@@ -144,13 +159,38 @@ public partial class WidgetViewModel
         }
         else
         {
-            await RefreshMappedRootTraversalPathAsync(cancellationToken);
+            if (await RefreshMappedRootTraversalPathAsync(cancellationToken) is null)
+                throw new OperationCanceledException(cancellationToken);
         }
 
         string destinationFolderPath = CurrentFolderPath!;
-        bool shouldMove = moveWhenMapped ?? ShouldMoveManagedItems(
-            displayablePaths,
-            destinationFolderPath);
+        string? previousMappedPath = Config.MappedFolderPath ?? MappedFolderPath;
+        if (!string.IsNullOrWhiteSpace(previousMappedPath) &&
+            ExternalRootFolderSignalHandler is { } healHandler &&
+            !await Task.Run(() => Directory.Exists(destinationFolderPath), cancellationToken).WaitAsync(cancellationToken) &&
+            !_isDisposed && destinationFolderPath == CurrentFolderPath &&
+            previousMappedPath == Config.MappedFolderPath &&
+            await healHandler(previousMappedPath, null))
+        {
+            if (!string.IsNullOrWhiteSpace(Config.MappedFolderPath) &&
+                !string.Equals(MappedFolderPath, Config.MappedFolderPath, StringComparison.Ordinal))
+            {
+                await ApplyExternalRootRebaseAsync(previousMappedPath, Config.MappedFolderPath);
+            }
+
+            destinationFolderPath = CurrentFolderPath ?? Config.MappedFolderPath ?? destinationFolderPath;
+        }
+
+        // A confirmed root rename may legitimately change the path above.
+        // A user navigation while checking the sources must never retarget a move.
+        string? expectedMapping = Config.MappedFolderPath;
+        string dropAction = _settingsService.Settings.FileWidget.ManagedDropAction;
+        bool shouldMove = moveWhenMapped ?? await Task.Run(() =>
+            FileImportPolicy.ShouldMoveManagedItems(dropAction, displayablePaths.ToArray(), destinationFolderPath),
+            cancellationToken).WaitAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_isDisposed || destinationFolderPath != CurrentFolderPath || expectedMapping != Config.MappedFolderPath)
+            throw new OperationCanceledException(cancellationToken);
         OrganizerOperationResult operation;
         try
         {
@@ -188,6 +228,12 @@ public partial class WidgetViewModel
         }
 
         LastImportSkippedConflictCount = operation.SkippedItemCount;
+        if (operation.CompletedItems.Count != 0)
+        {
+            ClearFolderRedo(destinationFolderPath);
+            if (!shouldMove && operation.NewCopies.Count != 0)
+                await RememberCopiesAsync(operation.NewCopies);
+        }
         LastImportUndoHistoryId =
             operation.History is { CanUndo: true, IsUndone: false } undoableHistory
                 ? undoableHistory.Id
@@ -239,26 +285,6 @@ public partial class WidgetViewModel
     /// difference against pre-drop items.
     /// </summary>
     internal IReadOnlyList<string> LastImportDestinationPaths { get; private set; } = [];
-
-    private static (List<string> DisplayablePaths, int SkippedUndisplayableCount)
-        PartitionDisplayableImportPaths(IReadOnlyList<string> paths)
-    {
-        var displayablePaths = new List<string>(paths.Count);
-        int skippedCount = 0;
-        foreach (string path in paths)
-        {
-            if (FileService.IsFilteredFromWidgetDisplay(path))
-            {
-                skippedCount++;
-            }
-            else
-            {
-                displayablePaths.Add(path);
-            }
-        }
-
-        return (displayablePaths, skippedCount);
-    }
 
     private async Task ApplyImportedTransferResultsAsync(
         IEnumerable<FileService.FileTransferResult> results,
@@ -542,9 +568,7 @@ public partial class WidgetViewModel
     [RelayCommand]
     public void ToggleViewMode()
     {
-        ViewMode = ViewMode == ViewMode.Icon ? ViewMode.List : ViewMode.Icon;
-        Config.ViewMode = ViewMode;
-        _settingsService.SaveDebounced();
+        ApplyFileView(ViewMode == ViewMode.Icon ? ViewMode.List : ViewMode.Icon);
     }
 
     /// <summary>
@@ -602,6 +626,7 @@ public partial class WidgetViewModel
             return 0;
         }
 
+        if (!await CanUseFilterTargetsAsync([item])) return 0;
         var operation = await _organizerService.MoveItemBackToDesktopAsync(
             Config,
             Name,
@@ -637,6 +662,7 @@ public partial class WidgetViewModel
             return 0;
         }
 
+        if (!await CanUseFilterTargetsAsync(targets)) return 0;
         OrganizerOperationResult operation;
         try
         {
@@ -694,6 +720,7 @@ public partial class WidgetViewModel
         Config.IsDisabled = false;
         EnsureFolderBackedConfig();
 
+        Name = Config.Name;
         MappedFolderPath = Config.MappedFolderPath;
         SetCurrentFolderPath(ResolveCurrentFolderForMappedRoot());
         OnPropertyChanged(nameof(FollowsDefaultStoragePath));
@@ -717,6 +744,85 @@ public partial class WidgetViewModel
     }
 
     /// <summary>
+    /// Atomically transitions a live file widget after its root directory was
+    /// renamed or moved externally, preserving subfolder navigation without
+    /// flickering the navigation header or losing cached icons unnecessarily.
+    /// </summary>
+    internal async Task ApplyExternalRootRebaseAsync(string oldRootPath, string newRootPath)
+    {
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        Name = Config.Name;
+        string normalizedOld = Path.TrimEndingDirectorySeparator(Path.GetFullPath(oldRootPath));
+        string normalizedNew = Path.TrimEndingDirectorySeparator(Path.GetFullPath(newRootPath));
+
+        string oldTraversalRoot = _mappedFolderTraversalPath ?? normalizedOld;
+        string newTraversalRoot = FileService.TryResolveExistingPathForTraversal(normalizedNew, out string resolvedNew)
+            ? resolvedNew
+            : normalizedNew;
+
+        string nextCurrentFolder = newTraversalRoot;
+        if (!string.IsNullOrWhiteSpace(_currentFolderPath) &&
+            !PathsEqual(_currentFolderPath, oldTraversalRoot) &&
+            !PathsEqual(_currentFolderPath, normalizedOld))
+        {
+            string rebasedSubfolder = WidgetPathRebaseHelper.RebasePath(
+                _currentFolderPath,
+                oldTraversalRoot,
+                newTraversalRoot);
+            if (string.Equals(rebasedSubfolder, _currentFolderPath, StringComparison.Ordinal))
+            {
+                rebasedSubfolder = WidgetPathRebaseHelper.RebasePath(
+                    _currentFolderPath,
+                    normalizedOld,
+                    normalizedNew);
+            }
+
+            if (Directory.Exists(rebasedSubfolder))
+            {
+                nextCurrentFolder = Path.GetFullPath(rebasedSubfolder);
+            }
+        }
+
+        // Update backing fields together before firing dependent notifications so
+        // IsAtMappedRoot and FolderNavigationVisibility never observe a torn state.
+        _mappedFolderPath = Config.MappedFolderPath;
+        _mappedFolderTraversalPath = newTraversalRoot;
+        _currentFolderPath = nextCurrentFolder;
+
+        // Rebase existing item paths in-place first so icons survive the reload merge.
+        foreach (WidgetItem existingItem in Items)
+        {
+            if (!string.IsNullOrWhiteSpace(existingItem.Path))
+            {
+                existingItem.Path = WidgetPathRebaseHelper.RebasePath(
+                    existingItem.Path,
+                    oldTraversalRoot,
+                    newTraversalRoot);
+            }
+        }
+
+        ApplyStackSettings();
+        OnPropertyChanged(nameof(MappedFolderPath));
+        OnPropertyChanged(nameof(FollowsDefaultStoragePath));
+        UpdateFolderNavigationPresentation();
+        UpdateDependentProperties();
+
+        await ConfigureFolderWatchersAsync(CurrentFolderPath);
+        if (!string.IsNullOrWhiteSpace(CurrentFolderPath))
+        {
+            await ReloadFolderContentsAsync(
+                CurrentFolderPath,
+                clearIconCacheBeforeHydration: false);
+        }
+
+        UpdateDependentProperties();
+    }
+
+    /// <summary>
     /// Lightweight folder refresh that only reloads the contents without
     /// restarting the folder watcher.  Use this when the watcher is already
     /// running and you just need to re-read the current disk state — e.g.
@@ -731,13 +837,22 @@ public partial class WidgetViewModel
             return;
         }
 
+        if (IsFolderReturnPending && await RefreshFolderOpenBehaviorAsync())
+        {
+            return;
+        }
+
         string? refreshPath = await RefreshMappedRootTraversalPathAsync();
         if (string.IsNullOrWhiteSpace(refreshPath))
         {
             return;
         }
 
-        await ReloadFolderContentsAsync(refreshPath);
+        bool refreshed = await ReloadFolderContentsAsync(refreshPath);
+        if (!refreshed && _folderUnavailable && CanNavigateUp)
+        {
+            await RecoverFolderLocationAsync(refreshPath);
+        }
         if (!_isDisposed)
         {
             UpdateDependentProperties();
@@ -829,6 +944,8 @@ public partial class WidgetViewModel
     {
         ArgumentNullException.ThrowIfNull(item);
 
+        if (!await CanUseFilterTargetsAsync([item]))
+            throw new IOException(_localizationService.T("FileFilter.Changed"));
         string sanitizedName = FileService.SanitizeFileSystemName(newName);
         if (string.IsNullOrWhiteSpace(sanitizedName))
         {
@@ -883,12 +1000,15 @@ public partial class WidgetViewModel
             {
                 await _folderRefreshGate.WaitAsync();
                 refreshGateHeld = true;
+                StopFolderEntryWatcher();
                 _folderWatcher?.Stop();
                 _publicFolderWatcher?.Stop();
                 restartWatchers = true;
             }
 
+            var originalIdentity = await Task.Run(() => FileService.TryCaptureSourceIdentity(sourcePath));
             await _fileService.RenameEntryAsync(sourcePath, destinationPath);
+            await RememberRenameAsync(sourcePath, destinationPath, originalIdentity);
             TransferFileAddedAt(sourcePath, destinationPath);
             var refreshedItem = await _fileService.CreateWidgetItemAsync(
                 destinationPath,
@@ -954,6 +1074,10 @@ public partial class WidgetViewModel
             return new FileDeleteBatchResult(0, []);
         }
 
+        if (!await CanUseFilterTargetsAsync(targets))
+            return new FileDeleteBatchResult(0, targets.Select(item => new FileDeleteFailure(
+                item.Path, item.Name, _localizationService.T("FileFilter.Changed"))).ToArray());
+        var verifyTag = TagDeleteGuard(targets);
         int deletedCount = 0;
         var failures = new List<FileDeleteFailure>();
         var successfulPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -969,10 +1093,15 @@ public partial class WidgetViewModel
                         targets.Select(item => item.Path),
                         recycle,
                         ownerHandle,
-                        outcome => shellOutcome = outcome);
+                        outcome => shellOutcome = outcome,
+                        requireAllSources: verifyTag is not null,
+                        verifyBeforeRecycle: verifyTag);
 
                 var failedByPath = shellOutcome?.Failures
                     .ToDictionary(f => f.Path, f => f.HResult, StringComparer.OrdinalIgnoreCase);
+                if (recycle && shellOutcome is { RecycleLocations.Count: > 0 })
+                    await RememberRecycledAsync(shellOutcome);
+                if (deletedPaths.Count > 0) ClearFolderRedo(CurrentFolderPath);
                 foreach (WidgetItem item in targets)
                 {
                     string normalizedPath = Path.GetFullPath(item.Path);
@@ -1048,6 +1177,8 @@ public partial class WidgetViewModel
 
             try
             {
+                if (verifyTag is not null && !await Task.Run(() => verifyTag(item.Path)))
+                    throw new IOException(_localizationService.T("FileFilter.Changed"));
                 bool deleted = await _fileService.DeleteEntryAsync(
                     item.Path,
                     recycle,
@@ -1094,50 +1225,29 @@ public partial class WidgetViewModel
     /// settings, exactly like the item delete pipeline. Model entries whose
     /// paths were actually deleted are removed in the same pass.
     /// </summary>
-    public async Task<FileDeleteBatchResult> DeleteDroppedPathsForBinAsync(
+    internal async Task<(FileDeleteBatchResult Result, string[] DeletedPaths)> DeleteDroppedPathsForBinAsync(
         IReadOnlyList<string> paths,
         IntPtr ownerHandle)
     {
-        string[] targets = paths
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(path =>
-            {
-                try
-                {
-                    return Path.GetFullPath(path);
-                }
-                catch
-                {
-                    return string.Empty;
-                }
-            })
-            .Where(path => path.Length > 0 &&
-                (File.Exists(path) || Directory.Exists(path)))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (targets.Length == 0)
-        {
-            return new FileDeleteBatchResult(0, []);
-        }
+        if (paths.Count == 0 || ownerHandle == IntPtr.Zero)
+            return (new FileDeleteBatchResult(0, []), []);
 
-        int deletedCount = 0;
         var failures = new List<FileDeleteFailure>();
-        if (ownerHandle == IntPtr.Zero)
-        {
-            return new FileDeleteBatchResult(0, failures);
-        }
-
         int permanentlyDeletedCount = 0;
+        string[] completed = [];
         try
         {
             FileService.ShellDeleteOutcome? shellOutcome = null;
             IReadOnlySet<string> deletedPaths =
                 await _fileService.DeleteEntriesWithShellAsync(
-                    targets,
+                    paths,
                     recycle: true,
                     ownerHandle,
-                    outcome => shellOutcome = outcome);
-            deletedCount = deletedPaths.Count;
+                    outcome => shellOutcome = outcome,
+                    requireAllSources: true);
+            completed = deletedPaths.ToArray();
+            if (shellOutcome is { RecycleLocations.Count: > 0 })
+                await RememberRecycledAsync(shellOutcome);
             permanentlyDeletedCount = shellOutcome?.PermanentlyDeletedPaths.Count ?? 0;
             if (shellOutcome is { Failures.Count: > 0 })
             {
@@ -1164,24 +1274,23 @@ public partial class WidgetViewModel
                 }
             }
 
-            if (deletedCount > permanentlyDeletedCount)
+            if (completed.Length > permanentlyDeletedCount)
             {
                 RecycleBinEmptyStateCache.Shared.MarkKnownState(isEmpty: false);
             }
 
             NormalizeSortOrder();
-            RemoveStackMemberOverridePaths(
-                targets.Where(deletedPaths.Contains));
+            RemoveStackMemberOverridePaths(completed);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not (OperationCanceledException or FileNotFoundException))
         {
             failures.Add(new FileDeleteFailure(
-                targets[0],
-                Path.GetFileName(targets[0]),
+                paths[0],
+                Path.GetFileName(paths[0]),
                 ex.Message));
         }
 
-        return new FileDeleteBatchResult(deletedCount, failures, permanentlyDeletedCount);
+        return (new FileDeleteBatchResult(completed.Length, failures, permanentlyDeletedCount), completed);
     }
 
     public void UpdateBounds(double x, double y, double width, double height, bool persist)

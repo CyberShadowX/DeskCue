@@ -75,6 +75,11 @@ internal static unsafe partial class FileTransferNativeMethods
         public uint FileAttributes;
     }
 
+    [LibraryImport("kernel32.dll", SetLastError = true, EntryPoint = "GetFileInformationByHandleEx")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetHistoryBasicInfo(
+        SafeFileHandle file, int informationClass, out FileBasicInfo info, int size);
+
     [LibraryImport("kernel32.dll", SetLastError = true, EntryPoint = "SetFileInformationByHandle")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool SetFileBasicInfoByHandle(
@@ -115,4 +120,39 @@ internal static unsafe partial class FileTransferNativeMethods
         int fileInformationClass,
         out FileAttributeTagInfo lpFileInformation,
         int dwBufferSize);
+
+    internal const int FileIdType = 0;
+    internal const int ExtendedFileIdType = 2;
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    internal struct FileIdDescriptor
+    {
+        [FieldOffset(0)]
+        public uint Size;
+
+        [FieldOffset(4)]
+        public int Type;
+
+        [FieldOffset(8)]
+        public ulong FileIdLow;
+
+        [FieldOffset(16)]
+        public ulong FileIdHigh;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    internal static partial SafeFileHandle OpenFileById(
+        SafeFileHandle hVolumeHint,
+        ref FileIdDescriptor lpFileId,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwFlagsAndAttributes);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
+    internal static unsafe partial uint GetFinalPathNameByHandle(
+        SafeFileHandle hFile,
+        char* lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
 }

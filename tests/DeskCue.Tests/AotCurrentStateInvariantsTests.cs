@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
+using DeskCue.Services;
 
 namespace DeskCue.Tests;
 
@@ -164,6 +166,9 @@ public sealed class AotCurrentStateInvariantsTests
         var leadingPathRegex = new Regex(
             @"^(?:Path=)?(?<prop>[A-Za-z_][A-Za-z0-9_]*)",
             RegexOptions.CultureInvariant);
+        var elementDataContextPropRegex = new Regex(
+            @"(?:^|,\s*|\bPath\s*=\s*)DataContext\.(?<prop>[A-Za-z_][A-Za-z0-9_]*)\b",
+            RegexOptions.CultureInvariant);
         HashSet<string> bindingKeywords = new(StringComparer.Ordinal)
         {
             "Mode",
@@ -188,9 +193,23 @@ public sealed class AotCurrentStateInvariantsTests
             foreach (Match match in bindingRegex.Matches(xaml))
             {
                 string body = match.Groups["body"].Value.Trim();
-                if (body.Contains("ElementName=", StringComparison.Ordinal) ||
-                    body.Contains("RelativeSource=", StringComparison.Ordinal))
+                if (body.Contains("RelativeSource=", StringComparison.Ordinal))
                 {
+                    continue;
+                }
+
+                if (body.Contains("ElementName=", StringComparison.Ordinal))
+                {
+                    Match dcMatch = elementDataContextPropRegex.Match(body);
+                    if (dcMatch.Success)
+                    {
+                        string dcPropName = dcMatch.Groups["prop"].Value;
+                        if (!aotBindableProperties.Contains(dcPropName))
+                        {
+                            missingBindings.Add($"{relPath}: {{Binding {body}}}");
+                        }
+                    }
+
                     continue;
                 }
 
@@ -219,6 +238,141 @@ public sealed class AotCurrentStateInvariantsTests
     }
 
     [Fact]
+    public void ExplicitAotBindablePropertyAllowlists_CoverCorrespondingXamlBindings()
+    {
+        // Map each explicit allowlist bridge file to its target type properties,
+        // so missing a property on ViewModel B cannot hide behind another type's property in a global set.
+        string srcRoot = TestPaths.FromRepository("src/DeskCue");
+        var explicitBridgeRegex = new Regex(
+            @"\[WinRT\.GeneratedBindableCustomProperty\(\[(?<body>[\s\S]*?)\]\s*,[\s\S]*?\)\]\s*(?:public|internal)\s+(?:sealed\s+)?partial\s+class\s+(?<class>\w+)",
+            RegexOptions.CultureInvariant);
+
+        var allowlistsByType = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (string bridgeFile in Directory.EnumerateFiles(srcRoot, "*.AotBindableProperties.cs", SearchOption.AllDirectories))
+        {
+            string source = File.ReadAllText(bridgeFile);
+            foreach (Match block in explicitBridgeRegex.Matches(source))
+            {
+                string className = block.Groups["class"].Value;
+                if (!allowlistsByType.TryGetValue(className, out HashSet<string>? props))
+                {
+                    props = new HashSet<string>(StringComparer.Ordinal);
+                    allowlistsByType[className] = props;
+                }
+
+                foreach (Match propMatch in Regex.Matches(
+                             block.Groups["body"].Value,
+                             @"nameof\((?:[A-Za-z_][A-Za-z0-9_]*\.)?(?<prop>[A-Za-z_][A-Za-z0-9_]*)\)"))
+                {
+                    props.Add(propMatch.Groups["prop"].Value);
+                }
+            }
+        }
+
+        (string XamlRelativePath, string[] TargetAllowlistTypes)[] explicitViewMappings =
+        [
+            ("Controls/WidgetContents/GlanceWidgetContent.xaml", ["GlanceWidgetViewModel"]),
+            ("Controls/WidgetContents/MusicWidgetContent.xaml", ["MusicWidgetViewModel"]),
+            ("Controls/WidgetContents/WeatherWidgetContent.xaml", ["WeatherWidgetViewModel", "WeatherDayViewModel", "WeatherHourViewModel"]),
+            ("Controls/WidgetContents/FileSurfaceContent.xaml", ["WidgetViewModel", "WidgetItem", "WidgetStackItem"]),
+            ("Controls/FileItemSurface.xaml", ["WidgetItem", "WidgetStackItem"]),
+        ];
+
+        var bindingRegex = new Regex(@"\{Binding\s+(?<body>[^}]+)\}", RegexOptions.CultureInvariant);
+        var leadingPathRegex = new Regex(@"^(?:Path=)?(?<prop>[A-Za-z_][A-Za-z0-9_]*)", RegexOptions.CultureInvariant);
+        HashSet<string> bindingKeywords = new(StringComparer.Ordinal)
+        {
+            "Mode", "Converter", "ConverterParameter", "FallbackValue", "TargetNullValue", "UpdateSourceTrigger",
+        };
+
+        var missing = new List<string>();
+        foreach ((string xamlRel, string[] targetTypes) in explicitViewMappings)
+        {
+            var combinedAllowed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string targetType in targetTypes)
+            {
+                Assert.True(allowlistsByType.TryGetValue(targetType, out HashSet<string>? typeProps),
+                    $"Expected explicit AOT allowlist for '{targetType}'.");
+                combinedAllowed.UnionWith(typeProps!);
+            }
+
+            string xaml = File.ReadAllText(Path.Combine(srcRoot, xamlRel.Replace('/', Path.DirectorySeparatorChar)));
+            foreach (Match match in bindingRegex.Matches(xaml))
+            {
+                string body = match.Groups["body"].Value.Trim();
+                if (body.Contains("RelativeSource=", StringComparison.Ordinal) ||
+                    body.Contains("ElementName=", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                Match pathMatch = leadingPathRegex.Match(body);
+                if (!pathMatch.Success)
+                {
+                    continue;
+                }
+
+                string propName = pathMatch.Groups["prop"].Value;
+                if (bindingKeywords.Contains(propName))
+                {
+                    continue;
+                }
+
+                if (!combinedAllowed.Contains(propName))
+                {
+                    missing.Add($"{xamlRel} ({string.Join("+", targetTypes)}): {{Binding {body}}}");
+                }
+            }
+        }
+
+        Assert.True(
+            missing.Count == 0,
+            $"Scoped explicit AOT allowlist mismatch(es): {string.Join("; ", missing)}");
+    }
+
+    [Fact]
+    public void PublicViewModelCollectionInterfaceProperties_DoNotUseCollectionExpressions()
+    {
+        string srcRoot = TestPaths.FromRepository("src/DeskCue");
+        string separator = Path.DirectorySeparatorChar.ToString();
+        var exprBodyPattern = new Regex(
+            @"public\s+(?:IReadOnlyList|IReadOnlyCollection|IEnumerable|ICollection|IList)<[^>]+>\s+(?<prop>[A-Za-z_][A-Za-z0-9_]*)\s*=>\s*\[",
+            RegexOptions.CultureInvariant);
+        var getterBodyPattern = new Regex(
+            @"public\s+(?:IReadOnlyList|IReadOnlyCollection|IEnumerable|ICollection|IList)<[^>]+>\s+(?<prop>[A-Za-z_][A-Za-z0-9_]*)\s*\{(?<body>[\s\S]*?)\n\s*\}",
+            RegexOptions.CultureInvariant);
+
+        var violations = new List<string>();
+        foreach (string csPath in Directory.EnumerateFiles(srcRoot, "*ViewModel*.cs", SearchOption.AllDirectories))
+        {
+            if (csPath.Contains($"{separator}bin{separator}", StringComparison.OrdinalIgnoreCase) ||
+                csPath.Contains($"{separator}obj{separator}", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string source = File.ReadAllText(csPath);
+            string relPath = Path.GetRelativePath(srcRoot, csPath).Replace('\\', '/');
+            foreach (Match match in exprBodyPattern.Matches(source))
+            {
+                violations.Add($"{relPath}:{match.Groups["prop"].Value}");
+            }
+
+            foreach (Match match in getterBodyPattern.Matches(source))
+            {
+                if (Regex.IsMatch(match.Groups["body"].Value, @"\breturn\s*\[", RegexOptions.CultureInvariant))
+                {
+                    violations.Add($"{relPath}:{match.Groups["prop"].Value}");
+                }
+            }
+        }
+
+        Assert.True(
+            violations.Count == 0,
+            $"Public ViewModel collection interface properties must return concrete arrays/lists rather than C# collection expressions (which synthesize <>z__ReadOnly* wrappers lacking WinRT IBindableVector vtables under Native AOT): {string.Join(", ", violations)}");
+    }
+
+    [Fact]
     public void LocalizedAttachedProperties_OnlyTargetSupportedTypedControlsWithoutReflection()
     {
         string source = Read("src/DeskCue/Services/Localized.cs");
@@ -235,7 +389,31 @@ public sealed class AotCurrentStateInvariantsTests
         Assert.NotEmpty(usages);
         foreach (string key in usages.Keys)
         {
-            Assert.Contains(key, SupportedLocalizedTags);
+            if (key == "Grid|HeaderKey")
+                AssertAppearanceSearchMarkers(usages[key]);
+            else
+                Assert.Contains(key, SupportedLocalizedTags);
+        }
+    }
+
+    private static void AssertAppearanceSearchMarkers(int total)
+    {
+        // The paired editors use Grid.HeaderKey for search positioning only.
+        // Localized must have a real TextBlock target for each visible label.
+        var doc = XDocument.Load(TestPaths.FromRepository(
+            "src/DeskCue/Views/SettingsSections/AppearanceSettingsSection.xaml"));
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace svc = "using:DeskCue.Services";
+        var rows = doc.Descendants(ui + "Grid")
+            .Where(row => row.Attribute(svc + "Localized.HeaderKey") != null).ToArray();
+        Assert.Equal(total, rows.Length);
+        foreach (var row in rows)
+        {
+            string key = row.Attribute(svc + "Localized.HeaderKey")!.Value;
+            Assert.Single(row.Elements(ui + "TextBlock"), label =>
+                (string?)label.Attribute(svc + "Localized.Key") == key);
+            Assert.Single(SettingsSearchCatalog.Entries, entry =>
+                entry.SectionTag == "Appearance" && entry.HeaderKey == key);
         }
     }
 
@@ -262,12 +440,12 @@ public sealed class AotCurrentStateInvariantsTests
     }
 
     [Fact]
-    public void RustAbiSurface_RemainsAtVersion2Capability511AndTenExports()
+    public void RustAbiSurface_RemainsAtVersion2Capability1023AndElevenExports()
     {
         string rust = Read("native/deskcue-native/src/lib.rs");
         Assert.Contains("pub const DESKCUE_NATIVE_ABI_VERSION: u32 = 2", rust, StringComparison.Ordinal);
-        Assert.Contains("assert_eq!(deskcue_native_capabilities(), 511);", rust, StringComparison.Ordinal);
-        Assert.Equal(10, Regex.Matches(rust, Regex.Escape("#[unsafe(no_mangle)]")).Count);
+        Assert.Contains("assert_eq!(deskcue_native_capabilities(), 1023);", rust, StringComparison.Ordinal);
+        Assert.Equal(11, Regex.Matches(rust, Regex.Escape("#[unsafe(no_mangle)]")).Count);
     }
 
     [Fact]
@@ -774,7 +952,21 @@ public sealed class AotCurrentStateInvariantsTests
     [Fact]
     public void DistributionWorkflow_UsesNativeX64AndArm64RunnersAndPreservesEvidenceBoundaries()
     {
+        string delivery = Read(".github/workflows/deskcue-upstream.yml");
+        foreach (string token in new[]
+                 {
+                     "runner: windows-2022", "runner: windows-11-vs2026-arm",
+                     "host: x86_64-pc-windows-msvc", "host: aarch64-pc-windows-msvc",
+                     "Expected a native architecture builder.", "Build-DeskCue.ps1",
+                     "candidate/.artifacts/deskcue-release/${{ matrix.rid }}/receipt.json",
+                     "candidate/.artifacts/deskcue-release/${{ matrix.rid }}/*.sha256",
+                     "github.ref == 'refs/heads/main'", "needs: [candidate, build]"
+                 })
+        {
+            Assert.Contains(token, delivery, StringComparison.Ordinal);
+        }
         string workflow = Read(".github/workflows/distribution-audit.yml");
+        Assert.Contains("if: ${{ false }}", workflow, StringComparison.Ordinal);
         string orchestrator = Read("scripts/build-stage-7c1-distribution.ps1");
 
         foreach (string token in new[]
@@ -783,6 +975,8 @@ public sealed class AotCurrentStateInvariantsTests
                      "windows-11-vs2026-arm",
                      "build-stage-7c1-distribution.ps1",
                      "stage7c1-${{ matrix.rid }}-distribution",
+                     ".artifacts/stage7c1-${{ matrix.rid }}/direct-installer/*.exe",
+                     "installerSha256 = $_.direct.installer.sha256",
                      "Cross-architecture evidence manifest",
                      "physicalUserDeviceExecuted",
                      "signingExecuted",
@@ -791,6 +985,16 @@ public sealed class AotCurrentStateInvariantsTests
                  })
         {
             Assert.Contains(token, workflow, StringComparison.Ordinal);
+        }
+
+        foreach (string removedToken in new[]
+                 {
+                     "verify-authenticode",
+                     "expected-signer-cn",
+                     "verify-signature:"
+                 })
+        {
+            Assert.DoesNotContain(removedToken, workflow, StringComparison.Ordinal);
         }
 
         foreach (string token in new[]

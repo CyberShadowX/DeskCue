@@ -3,7 +3,7 @@
   "id": "deskcue.ai-pulse",
   "origin": "official",
   "name": "${$i18n.widgetName}",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "DeskCue",
   "description": "${$i18n.widgetDescription}",
   "icon": "🧠",
@@ -69,6 +69,10 @@
         {
           "value": "SAR",
           "label": "${$i18n.curSAR}"
+        },
+        {
+          "value": "TRY",
+          "label": "${$i18n.curTRY}"
         },
         {
           "value": "BDT",

@@ -22,7 +22,9 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
     public const string StageThemeLight = "light";
     public const string StageThemeDark = "dark";
 
-    public static CustomWidgetStudioPreferencesStore Shared { get; } = new();
+    private static readonly Lazy<CustomWidgetStudioPreferencesStore> SharedInstance = new(() => new());
+    public static CustomWidgetStudioPreferencesStore Shared => SharedInstance.Value;
+    internal static bool IsSharedCreated => SharedInstance.IsValueCreated;
 
     private readonly object _gate = new();
     private readonly string _filePath;
@@ -43,9 +45,37 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
     private string _preferredAiProviderId = string.Empty;
     private string _preferredCodeEditor = EditorAuto;
     private string _stageWidgetTheme = StageThemeAuto;
-    private bool _sendOnEnter;
+    private bool _sendOnEnter = true;
+    private double? _stageRatio;
 
-    public event EventHandler? PreferencesChanged;
+    private EventHandler? _preferencesChanged;
+    public event EventHandler? PreferencesChanged
+    {
+        add
+        {
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _preferencesChanged += value;
+                if (_watcher is null && _preferencesChanged is not null) TryStartWatcher();
+            }
+        }
+        remove
+        {
+            lock (_gate)
+            {
+                _preferencesChanged -= value;
+                if (_preferencesChanged is null)
+                {
+                    _watcher?.Dispose();
+                    _watcher = null;
+                    _watcherDebounceCts?.Cancel();
+                    _watcherDebounceCts?.Dispose();
+                    _watcherDebounceCts = null;
+                }
+            }
+        }
+    }
 
     public CustomWidgetStudioPreferencesStore(string? customFilePath = null)
     {
@@ -53,7 +83,6 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
             ? Path.Combine(DeskCueDataPathService.Current.DataDirectory, CustomWidgetDataStore.SubdirectoryName, "studio-prefs.json")
             : customFilePath;
         _watchedFileName = Path.GetFileName(_filePath);
-        TryStartWatcher();
     }
 
     internal string FilePath => _filePath;
@@ -352,8 +381,7 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
     }
 
     /// <summary>
-    /// Controls Studio composer submit shortcut: false (default) = Ctrl+Enter sends (Enter inserts newline);
-    /// true = Enter sends (Shift+Enter inserts newline).
+    /// Enter sends by default. Ctrl+Enter also sends, while Shift+Enter inserts a new line.
     /// </summary>
     public bool SendOnEnter
     {
@@ -367,24 +395,54 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
         }
     }
 
-    public void SetSendOnEnter(bool sendOnEnter)
+    public bool SetSendOnEnter(bool sendOnEnter)
     {
-        bool changed = false;
         lock (_gate)
         {
             EnsureLoadedLocked();
-            if (_sendOnEnter != sendOnEnter)
+            if (_sendOnEnter == sendOnEnter) return true;
+            _sendOnEnter = sendOnEnter;
+            if (!SaveLocked())
             {
-                _sendOnEnter = sendOnEnter;
-                SaveLocked();
-                changed = true;
+                _sendOnEnter = !sendOnEnter;
+                return false;
             }
         }
 
-        if (changed)
+        RaisePreferencesChanged();
+        return true;
+    }
+
+    internal double? StageRatio
+    {
+        get
         {
-            RaisePreferencesChanged();
+            lock (_gate)
+            {
+                EnsureLoadedLocked();
+                return _stageRatio;
+            }
         }
+    }
+
+    internal bool SetStageRatio(double? value)
+    {
+        if (value is double ratio && (!double.IsFinite(ratio) || ratio is < 0.05 or > 0.95)) return false;
+        lock (_gate)
+        {
+            EnsureLoadedLocked();
+            if (value == _stageRatio) return true;
+            double? old = _stageRatio;
+            _stageRatio = value;
+            if (!SaveLocked())
+            {
+                _stageRatio = old;
+                return false;
+            }
+        }
+
+        RaisePreferencesChanged();
+        return true;
     }
 
     public void CheckForExternalChangesAndNotify()
@@ -465,7 +523,7 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
         CancellationTokenSource cts;
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || _watcher is null)
             {
                 return;
             }
@@ -497,7 +555,7 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
     {
         try
         {
-            PreferencesChanged?.Invoke(this, EventArgs.Empty);
+            _preferencesChanged?.Invoke(this, EventArgs.Empty);
         }
         catch
         {
@@ -591,6 +649,8 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
                             : StageThemeAuto;
                     }
 
+                    _stageRatio = root.TryGetProperty("stageRatio",out var ratio) && ratio.ValueKind==JsonValueKind.Number &&
+                        ratio.TryGetDouble(out double saved) && saved is >=0.05 and <=0.95 ? saved : null;
                     if (root.TryGetProperty("sendOnEnter", out JsonElement sendOnEnterEl) &&
                         sendOnEnterEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
                     {
@@ -608,7 +668,7 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
         }
     }
 
-    private void SaveLocked()
+    private bool SaveLocked()
     {
         try
         {
@@ -632,6 +692,7 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
                 writer.WriteString("preferredCodeEditor", _preferredCodeEditor);
                 writer.WriteString("stageWidgetTheme", _stageWidgetTheme);
                 writer.WriteBoolean("sendOnEnter", _sendOnEnter);
+                if (_stageRatio is double ratio) writer.WriteNumber("stageRatio", ratio);
                 writer.WriteEndObject();
             }
 
@@ -643,10 +704,12 @@ public sealed class CustomWidgetStudioPreferencesStore : IDisposable
             {
                 _lastObservedWriteTicks = File.GetLastWriteTimeUtc(_filePath).Ticks;
             }
+            return true;
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore non-fatal preference persistence errors.
+            App.Log($"[Studio] Failed to save preferences ({ex.GetType().Name}).");
+            return false;
         }
     }
 

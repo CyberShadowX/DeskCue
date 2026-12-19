@@ -372,6 +372,7 @@
 
             <Border
                 x:Name="TodoSearchBarHost"
+                x:Load="False"
                 Padding="8,2"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -462,6 +463,7 @@
                 DragItemsStarting="TodoListView_DragItemsStarting"
                 DragLeave="ExternalTodoDrag_DragLeave"
                 DragOver="TodoListView_DragOver"
+                Drop="TodoListView_Drop"
                 ContainerContentChanging="TodoListView_ContainerContentChanging"
                 IsItemClickEnabled="True"
                 ItemClick="TodoListView_ItemClick"
@@ -501,12 +503,6 @@
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                             Style="{StaticResource WidgetEmptyStateTitleTextStyle}"
                             Text="{Binding EmptyStateTitle}" />
-                        <TextBlock
-                            helpers:WidgetTextShadow.Cast="True"
-                            FontSize="{Binding SecondaryTextSize}"
-                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                            Style="{StaticResource WidgetEmptyStateDescriptionTextStyle}"
-                            Text="{Binding EmptyStateText}" />
                     </StackPanel>
                 </ListView.Footer>
 
@@ -933,13 +929,6 @@
                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                 Text="{Binding WideDetailEmptyTitle}"
                 TextAlignment="Center" />
-            <TextBlock
-                HorizontalAlignment="Center"
-                FontSize="{Binding ContentSecondaryTextSize}"
-                Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                Text="{Binding WideDetailEmptyText}"
-                TextAlignment="Center"
-                TextWrapping="Wrap" />
             <Button
                 HorizontalAlignment="Center"
                 Click="AddCard_Click"
@@ -1087,7 +1076,7 @@
                             Style="{StaticResource WidgetMasterDetailSplitterStyle}"
                             ToolTipService.ToolTip="{Binding ElementName=RootGrid, Path=DataContext.DetailResizeTitleEditorText}" />
                     </Grid>
-
+                    <ContentPresenter x:Name="DetailScheduleSuggestion" Visibility="Collapsed" />
                 </StackPanel>
             </Border>
 
@@ -1109,6 +1098,22 @@
                                 <RowDefinition x:Name="DetailMetadataRow0" Height="Auto" />
                                 <RowDefinition x:Name="DetailMetadataRow1" Height="Auto" />
                             </Grid.RowDefinitions>
+
+                            <ScrollViewer x:Name="DetailDueDateSchedule" Grid.Row="0" Grid.Column="0"
+                                HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                                VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled"
+                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center"
+                                Visibility="Collapsed" />
+                            <ScrollViewer x:Name="DetailReminderSchedule" Grid.Row="0" Grid.Column="1"
+                                HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                                VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled"
+                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center"
+                                Visibility="Collapsed" />
+                            <ScrollViewer x:Name="DetailRecurrenceSchedule" Grid.Row="1" Grid.Column="0"
+                                HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                                VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled"
+                                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center"
+                                Visibility="Collapsed" />
 
                             <Button x:Name="DetailDueDateMetadataButton" Grid.Column="0" AutomationProperties.Name="{Binding MetadataDueDateText}" Click="MetadataDueDate_Click" Style="{StaticResource TodoDetailToolbarButtonStyle}" ToolTipService.ToolTip="{Binding MetadataDueDateText}">
                                 <StackPanel Orientation="Horizontal" Spacing="6">

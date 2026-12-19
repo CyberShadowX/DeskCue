@@ -9,6 +9,7 @@ namespace DeskCue.Contracts;
 /// </summary>
 public static class PerformanceOptionKinds
 {
+    public const string ModeResponsive = "Responsive";
     public const string ModeBalanced = "Balanced";
     public const string ModeResourceSaver = "ResourceSaver";
     public const string ModeCustom = "Custom";
@@ -20,6 +21,9 @@ public static class PerformanceOptionKinds
     public const string HiddenCacheCleanupScopeWarm = "Warm";
     public const string HiddenCacheCleanupScopeAllRecreatable = "AllRecreatable";
 
+    /// <summary>The "Off" entry shared by the idle-cleanup and idle-trim combos.</summary>
+    public const int CleanupOff = -1;
+    public const int CleanupAfter10Seconds = 10;
     public const int CleanupAfter30Seconds = 30;
     public const int CleanupAfter1Minute = 60;
     public const int CleanupAfter2Minutes = 2 * 60;
@@ -44,9 +48,11 @@ public static class PerformanceOptionKinds
     public static string NormalizeMode(string? mode) =>
         string.Equals(mode, ModeResourceSaver, StringComparison.OrdinalIgnoreCase)
             ? ModeResourceSaver
-            : string.Equals(mode, ModeCustom, StringComparison.OrdinalIgnoreCase)
-                ? ModeCustom
-                : ModeBalanced;
+            : string.Equals(mode, ModeResponsive, StringComparison.OrdinalIgnoreCase)
+                ? ModeResponsive
+                : string.Equals(mode, ModeCustom, StringComparison.OrdinalIgnoreCase)
+                    ? ModeCustom
+                    : ModeBalanced;
 
     public static string NormalizeCacheBudget(string? cacheBudget) =>
         string.Equals(cacheBudget, CacheBudgetSmall, StringComparison.OrdinalIgnoreCase)
@@ -82,4 +88,5 @@ public sealed record PerformancePresentationSettings(
     bool IdleWorkingSetTrimEnabled,
     bool ImmediateHiddenWorkingSetTrimEnabled,
     bool QuiescenceWorkingSetTrimEnabled,
-    bool KeepCapsuleContentWarm = false);
+    bool KeepCapsuleContentWarm = false,
+    int IdleWorkingSetTrimDelaySeconds = PerformanceOptionKinds.CleanupAfter10Seconds);

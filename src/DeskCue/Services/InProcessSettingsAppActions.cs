@@ -135,18 +135,26 @@ public sealed class InProcessSettingsAppActions : ISettingsAppActions
     public Task SyncManagedStorageDesktopShortcutAsync(string oldRootPath) =>
         _app.ManagedStorageDesktopShortcutService.SyncAsync(oldRootPath);
 
-    public async Task<string> ExportDiagnosticBundleAsync(string destinationDirectory)
+    public Task<string> ExportDiagnosticBundleAsync(string destinationDirectory) =>
+        ExportDiagnosticBundleAsync(destinationDirectory, includeStudioRecentContext: true);
+
+    public async Task<string> ExportDiagnosticBundleAsync(
+        string destinationDirectory,
+        bool includeStudioRecentContext)
     {
         DeskCueDiagnosticSnapshot snapshot = await _app.CreateDiagnosticSnapshotSafeAsync(TimeSpan.FromSeconds(2));
         return await _app.DiagnosticsBundleService.ExportAsync(
             destinationDirectory,
             snapshot,
-            DeskCueDataPathService.Current.LogFilePath);
+            DeskCueDataPathService.Current.LogFilePath,
+            includeStudioRecentContext: includeStudioRecentContext);
     }
 
     public async Task<bool> UploadDiagnosticsForFeedbackAsync(long feedbackId, string tempDirectory)
     {
-        string archivePath = await ExportDiagnosticBundleAsync(tempDirectory);
+        string archivePath = await ExportDiagnosticBundleAsync(
+            tempDirectory,
+            includeStudioRecentContext: false);
         try
         {
             DeskCueFeedbackDiagnosticsStatus status = await FeedbackService.UploadDiagnosticsAsync(
@@ -202,6 +210,12 @@ public sealed class InProcessSettingsAppActions : ISettingsAppActions
 
     public Task<StartupOperationResult> SetAutoStartEnabledAsync(bool enabled) =>
         _app.SetAutoStartEnabledAsync(enabled);
+
+    public Task<StartupOperationResult> SetStartupPreferenceAsync(StartupPreference preference) =>
+        _app.SetStartupPreferenceAsync(preference);
+
+    public Task<StartupOperationResult> SwitchAutoStartInstallationAsync(string confirmedPath) =>
+        _app.SwitchAutoStartInstallationAsync(confirmedPath);
 
     public DragDropPermissionDiagnostic DiagnoseDragDropPermissions() =>
         DragDropPermissionService.Diagnose(_localizationService);

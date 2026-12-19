@@ -57,7 +57,15 @@ public sealed partial class WidgetManager
             .Select(widget => widget.Id)
             .ToHashSet(StringComparer.Ordinal);
 
-        RemoveStaleMappedWidgetShortcuts(rootPath, activeWidgetIds);
+        bool syncMappedShortcuts = _settingsService.Settings.FileWidget.SyncMappedWidgetShortcuts;
+        if (syncMappedShortcuts)
+        {
+            RemoveStaleMappedWidgetShortcuts(rootPath, activeWidgetIds);
+        }
+        else
+        {
+            RemoveAllMappedWidgetShortcuts(rootPath);
+        }
 
         var activeManagedNames = new List<string>();
         foreach (var config in _settingsService.Settings.Widgets
@@ -88,13 +96,17 @@ public sealed partial class WidgetManager
                 continue;
             }
 
-            SyncMappedWidgetShortcut(config);
+            if (syncMappedShortcuts)
+            {
+                SyncMappedWidgetShortcut(config);
+            }
         }
 
         ManagedStorageOwnershipFileOps.RegisterManagedFolders(
             rootPath,
             activeManagedNames,
             ManagedStorageMigrationService.TemporaryFolderName);
+        EnsureManagedStorageRootWatcherStarted();
 
         return true;
     }
@@ -228,6 +240,7 @@ public sealed partial class WidgetManager
             };
 
             ApplyNewWidgetPlacement(config);
+            _ = DeskCue.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(config);
             _settingsService.Settings.Widgets.Add(config);
             ManagedStorageOwnershipFileOps.RegisterManagedFolders(
                 GetManagedStorageRootPath(),
@@ -364,25 +377,125 @@ public sealed partial class WidgetManager
             ? Path.GetFileName(currentFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
             : config.ManagedFolderName;
 
-        if (!Directory.Exists(currentFolderPath))
-        {
-            throw new DirectoryNotFoundException(currentFolderPath);
-        }
-
         string desiredFolderName = FileService.SanitizeFileSystemName(newName);
         if (string.IsNullOrWhiteSpace(desiredFolderName))
         {
             desiredFolderName = _localizationService.T("Widget.ManagedFolderBaseName");
         }
 
+        string destinationFolderPath = Path.Combine(rootPath, desiredFolderName);
+
+        if (!Directory.Exists(currentFolderPath))
+        {
+            // Self-heal when the backing folder was already renamed externally
+            // before the debounced watcher caught up, or on filesystems without
+            // FileId when the user renames the widget title to match the new folder.
+            if (DeskCue.Services.Storage.WidgetFolderIdentityService.TryGetPersistedIdentity(
+                    config,
+                    out DeskCue.Services.Storage.WidgetFolderObjectIdentity expectedId))
+            {
+                DeskCue.Services.Storage.FolderIdentityResolution resolution =
+                    DeskCue.Services.Storage.WidgetFolderIdentityService.ResolveMissingFolderByIdentity(
+                        currentFolderPath,
+                        expectedId,
+                        BuildOtherWidgetsClaimedPaths(config.Id));
+                if (resolution.Kind == DeskCue.Services.Storage.FolderIdentityResolutionKind.Found &&
+                    !string.IsNullOrWhiteSpace(resolution.Path) &&
+                    Directory.Exists(resolution.Path))
+                {
+                    string recoveredPath = GetExactDiskDirectoryPath(resolution.Path);
+                    WidgetPathRebaseHelper.RebaseFolderTree(config, currentFolderPath, recoveredPath);
+                    if (_settingsService.OrganizationHistory.RebaseWidgetDirectory(
+                            config.Id,
+                            currentFolderPath,
+                            recoveredPath,
+                            refreshCopiedDestinationIdentities: false))
+                    {
+                        await _settingsService.OrganizationHistory.SaveCheckedAsync();
+                    }
+
+                    if (_organizerService?.DesktopIconPositions is not null)
+                    {
+                        await _organizerService.DesktopIconPositions.RelocateDirectoryPrefixAsync(
+                            currentFolderPath,
+                            recoveredPath);
+                    }
+
+                    currentFolderPath = recoveredPath;
+                    currentFolderName = Path.GetFileName(
+                        currentFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    config.MappedFolderPath = currentFolderPath;
+                    if (ManagedStoragePathService.IsDirectChildOfRoot(currentFolderPath, rootPath))
+                    {
+                        config.ManagedFolderName = currentFolderName;
+                    }
+                }
+            }
+
+            if (!Directory.Exists(currentFolderPath))
+            {
+                if (!IsManagedWidgetNameInUse(newName, desiredFolderName, config.Id) &&
+                    Directory.Exists(destinationFolderPath) &&
+                    !StorageMigrationNativeMethods.IsFileSystemLinkOrMountPoint(destinationFolderPath))
+                {
+                    EnsureFileWidgetPathAvailable(
+                        destinationFolderPath,
+                        excludedWidgetId: config.Id,
+                        candidateFollowsDefaultStoragePath: true);
+                    ManagedStorageOwnershipSnapshot missingAdoptOwnership =
+                        ManagedStorageOwnershipFileOps.ReadSnapshot(rootPath);
+                    if (!missingAdoptOwnership.ForeignFolders.Contains(desiredFolderName))
+                    {
+                        WidgetPathRebaseHelper.RebaseFolderTree(
+                            config,
+                            currentFolderPath,
+                            destinationFolderPath);
+                        config.ManagedFolderName = desiredFolderName;
+                        config.MappedFolderPath = destinationFolderPath;
+                        _ = DeskCue.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(config);
+                        if (_settingsService.OrganizationHistory.RebaseWidgetDirectory(
+                                config.Id,
+                                currentFolderPath,
+                                destinationFolderPath,
+                                refreshCopiedDestinationIdentities: false))
+                        {
+                            await _settingsService.OrganizationHistory.SaveCheckedAsync();
+                        }
+
+                        if (_organizerService?.DesktopIconPositions is not null)
+                        {
+                            await _organizerService.DesktopIconPositions.RelocateDirectoryPrefixAsync(
+                                currentFolderPath,
+                                destinationFolderPath);
+                        }
+
+                        ManagedStorageOwnershipFileOps.RecordManagedFolderRename(
+                            rootPath,
+                            currentFolderName,
+                            desiredFolderName,
+                            ManagedStorageMigrationService.TemporaryFolderName);
+                        await RefreshFileWidgetAsync(config.Id);
+                        return;
+                    }
+                }
+
+                throw new DirectoryNotFoundException(currentFolderPath);
+            }
+        }
+
         if (string.Equals(currentFolderName, desiredFolderName, StringComparison.OrdinalIgnoreCase))
         {
             config.ManagedFolderName = currentFolderName;
             config.MappedFolderPath = currentFolderPath;
+            _ = DeskCue.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(config);
+            ManagedStorageOwnershipFileOps.RegisterManagedFolders(
+                rootPath,
+                [currentFolderName],
+                ManagedStorageMigrationService.TemporaryFolderName);
+            await RefreshFileWidgetAsync(config.Id);
             return;
         }
 
-        string destinationFolderPath = Path.Combine(rootPath, desiredFolderName);
         if (IsManagedWidgetNameInUse(newName, desiredFolderName, config.Id))
         {
             throw new InvalidOperationException(_localizationService.T("Widget.Error.ManagedFolderNameExists"));
@@ -426,6 +539,7 @@ public sealed partial class WidgetManager
             // Release ReadDirectoryChangesW on currentFolderPath before
             // deleting the adopted-out empty directory so the live watcher
             // does not surface a spurious ERROR_ACCESS_DENIED (5) fault.
+            using IDisposable adoptEchoGuard = SuppressExternalRenameEcho(currentFolderPath, destinationFolderPath);
             await SuspendFileWidgetWatchersAsync(config.Id);
             bool adoptionRefreshed = false;
             try
@@ -447,6 +561,7 @@ public sealed partial class WidgetManager
                     destinationFolderPath);
                 config.ManagedFolderName = desiredFolderName;
                 config.MappedFolderPath = destinationFolderPath;
+                _ = DeskCue.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(config);
                 if (_settingsService.OrganizationHistory.RebaseWidgetDirectory(
                         config.Id,
                         currentFolderPath,
@@ -487,6 +602,7 @@ public sealed partial class WidgetManager
             throw new InvalidOperationException(_localizationService.T("Widget.Error.ManagedFolderNameUnavailable"));
         }
 
+        using IDisposable moveEchoGuard = SuppressExternalRenameEcho(currentFolderPath, destinationFolderPath);
         await SuspendFileWidgetWatchersAsync(config.Id);
         bool moveRefreshed = false;
         try
@@ -503,6 +619,7 @@ public sealed partial class WidgetManager
                 destinationFolderPath);
             config.ManagedFolderName = desiredFolderName;
             config.MappedFolderPath = destinationFolderPath;
+            _ = DeskCue.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(config);
             if (_settingsService.OrganizationHistory.RebaseWidgetDirectory(
                     config.Id,
                     currentFolderPath,
@@ -606,7 +723,33 @@ public sealed partial class WidgetManager
 
     private void RemoveMappedWidgetShortcut(WidgetConfig config)
     {
-        DeleteMappedWidgetShortcut(GetExistingMappedWidgetShortcutPath(config, GetManagedStorageRootPath()), config.Id);
+        DeleteMappedWidgetShortcut(GetExistingMappedWidgetShortcutPath(config.Id, GetManagedStorageRootPath()), config.Id);
+    }
+
+    private async Task RemoveWidgetArtifactsAsync(string widgetId)
+    {
+        // Even a managed widget may have a stale mapping shortcut. Scan the
+        // root and read .lnk metadata on the same STA as shortcut sync.
+        string root = GetManagedStorageRootPath();
+        InteractionBreadcrumbRecorder.Record("widget-remove", "cleanup-shortcuts");
+        try
+        {
+            var cleanup = await s_mappedShortcutRunner.RunAsync(() =>
+            {
+                DeleteMappedWidgetShortcut(GetExistingMappedWidgetShortcutPath(widgetId, root), widgetId);
+                return true;
+            }, CancellationToken.None);
+            if (!cleanup.Started)
+            {
+                App.Log("[MappedShortcut] Cleanup deferred to storage sync: worker busy.");
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[MappedShortcut] Cleanup deferred to storage sync: {ex.Message}");
+        }
+
+        await Task.Run(() => WidgetTitleIconAssetStore.Current.DeleteWidgetAssets(widgetId));
     }
 
     private void DeleteMappedWidgetShortcut(string shortcutPath, string widgetId)
@@ -666,7 +809,7 @@ public sealed partial class WidgetManager
         }
     }
 
-    private string GetExistingMappedWidgetShortcutPath(WidgetConfig config, string rootPath)
+    private string GetExistingMappedWidgetShortcutPath(string widgetId, string rootPath)
     {
         if (!Directory.Exists(rootPath))
         {
@@ -674,7 +817,7 @@ public sealed partial class WidgetManager
         }
 
         return Directory.EnumerateFiles(rootPath, "*.lnk", SearchOption.TopDirectoryOnly)
-            .FirstOrDefault(path => IsDeskCueMappedWidgetShortcut(path, config.Id)) ?? string.Empty;
+            .FirstOrDefault(path => IsDeskCueMappedWidgetShortcut(path, widgetId)) ?? string.Empty;
     }
 
     private string BuildAvailableMappedShortcutPath(
@@ -744,60 +887,6 @@ public sealed partial class WidgetManager
     private static string BuildMappedWidgetShortcutDescription(string widgetId)
     {
         return $"{ManagedShortcutDescriptionPrefix}{widgetId}";
-    }
-
-    private async Task ApplyWidgetRemovalActionAsync(
-        WidgetConfig config,
-        WidgetRemovalAction removalAction,
-        IntPtr ownerWindowHandle = default)
-    {
-        if (removalAction == WidgetRemovalAction.RemoveWidgetOnly)
-        {
-            return;
-        }
-
-        if (!config.FollowsDefaultStoragePath || !IsDefaultManagedStorageFolder(config.MappedFolderPath))
-        {
-            throw new InvalidOperationException(_localizationService.T("Widget.Error.ManagedFolderActionOnlyDefault"));
-        }
-
-        string folderPath = Path.GetFullPath(config.MappedFolderPath!);
-        if (!Directory.Exists(folderPath))
-        {
-            return;
-        }
-
-        if (DeskCue.Platform.StorageMigrationNativeMethods.IsFileSystemLinkOrMountPoint(folderPath))
-        {
-            throw new IOException("Refusing to operate on a symbolic link or mount point.");
-        }
-
-        if (removalAction == WidgetRemovalAction.MoveManagedFolderContentsToDesktop)
-        {
-            await MoveManagedFolderContentsToDesktopAsync(folderPath);
-            return;
-        }
-
-        if (removalAction == WidgetRemovalAction.DeleteManagedFolder)
-        {
-            // Local volumes recycle silently as before; on a network volume
-            // the Recycle Bin cannot catch a mistake, so route through the
-            // interactive Shell confirmation when an owner is available.
-            IntPtr ownerHandle = ShouldPassOwnerWindowForManagedDelete(folderPath)
-                ? ownerWindowHandle
-                : IntPtr.Zero;
-            if (!await _fileService.DeleteEntryAsync(
-                    folderPath,
-                    recycle: _recycleManagedFolderDeletes,
-                    ownerHandle))
-            {
-                // A silent "keep the folder, remove the widget anyway" strands
-                // the user's files in an orphaned directory with no feedback.
-                // Throwing keeps the widget intact and surfaces the failure.
-                throw new InvalidOperationException(
-                    LocalizeOrKey("Widget.Error.ManagedFolderDeleteFailed"));
-            }
-        }
     }
 
     private async Task MoveManagedFolderContentsToDesktopAsync(string folderPath)
@@ -976,18 +1065,6 @@ public sealed partial class WidgetManager
         }
     }
 
-    private string BuildManagedFolderPath(string managedFolderName)
-    {
-        string rootPath = GetManagedStorageRootPath();
-        ManagedStorageOwnershipFileOps.RegisterManagedFolders(
-            rootPath,
-            [managedFolderName],
-            ManagedStorageMigrationService.TemporaryFolderName);
-        return Path.Combine(
-            rootPath,
-            managedFolderName);
-    }
-
     private static bool IsOwnedOrphanFolderCandidate(
         string directoryPath,
         bool rootIsValid,
@@ -1014,11 +1091,11 @@ public sealed partial class WidgetManager
         return true;
     }
 
-    private async Task CreateInitialManagedWidgetWithFallbackAsync(string? name)
+    internal async Task CreateInitialManagedWidgetAsync()
     {
         try
         {
-            await CreateManagedWidgetCoreAsync(name, placeForFirstRun: true);
+            await CreateManagedWidgetAsync();
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException &&
                                    !InitialFileWidgetSetupPolicy.HasConfiguredFileWidget(_settingsService.Settings))
@@ -1034,47 +1111,13 @@ public sealed partial class WidgetManager
                 $"[WidgetManager] Initial storage root '{currentRoot}' rejected folder creation ({ex.Message}); " +
                 $"falling back to '{fallbackRoot}'.");
             _settingsService.Settings.FileWidget.DefaultManagedStorageRootPath = fallbackRoot;
-            await CreateManagedWidgetCoreAsync(name, placeForFirstRun: true);
+            await CreateManagedWidgetAsync();
         }
     }
 
     private string GetManagedStorageRootPath()
     {
         return SettingsService.NormalizeManagedStorageRootPath(_settingsService.Settings.DefaultManagedStorageRootPath);
-    }
-
-    private string CreateManagedFolderName(
-        string displayName,
-        string? widgetId = null,
-        string? reusableFolderPath = null)
-    {
-        string baseFolderName = FileService.SanitizeFileSystemName(displayName);
-        if (string.IsNullOrWhiteSpace(baseFolderName))
-        {
-            baseFolderName = _localizationService.T("Widget.ManagedFolderBaseName");
-        }
-
-        string rootPath = GetManagedStorageRootPath();
-        var usedNames = _settingsService.Settings.Widgets
-            .Where(widget => widget.WidgetKind == WidgetKind.File &&
-                             widget.FollowsDefaultStoragePath &&
-                             !string.IsNullOrWhiteSpace(widget.ManagedFolderName) &&
-                             !string.Equals(widget.Id, widgetId, StringComparison.Ordinal))
-            .Select(widget => widget.ManagedFolderName!)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        string? reusablePath = string.IsNullOrWhiteSpace(reusableFolderPath)
-            ? null
-            : Path.GetFullPath(reusableFolderPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        string candidate = baseFolderName;
-        int suffix = 2;
-        while (usedNames.Contains(candidate) ||
-               IsUnavailableManagedFolderPath(Path.Combine(rootPath, candidate), reusablePath))
-        {
-            candidate = $"{baseFolderName} ({suffix++})";
-        }
-
-        return candidate;
     }
 
     private bool IsManagedWidgetNameInUse(string displayName, string managedFolderName, string widgetId)
@@ -1086,18 +1129,6 @@ public sealed partial class WidgetManager
             !string.Equals(widget.Id, widgetId, StringComparison.Ordinal) &&
             (string.Equals(widget.Name.Trim(), displayName.Trim(), StringComparison.OrdinalIgnoreCase) ||
              string.Equals(widget.ManagedFolderName, managedFolderName, StringComparison.OrdinalIgnoreCase)));
-    }
-
-    private static bool IsUnavailableManagedFolderPath(string folderPath, string? reusableFolderPath)
-    {
-        string normalizedPath = Path.GetFullPath(folderPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (reusableFolderPath is not null &&
-            string.Equals(normalizedPath, reusableFolderPath, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        return Directory.Exists(normalizedPath) || File.Exists(normalizedPath);
     }
 
     private bool ShouldMoveManagedItems()

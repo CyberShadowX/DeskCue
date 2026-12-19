@@ -46,6 +46,7 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
     private string _dragOutAction = ManagedDropActions.Move;
     private bool _dragOutModifierTipEnabled = true;
     private bool _dragOutResultHintEnabled = true;
+    private bool _syncMappedWidgetShortcuts = true;
     private string _rootPath = string.Empty;
     private bool _canInvokeQuickAccessAction = true;
     private bool _shouldUnpinQuickAccessAction;
@@ -89,6 +90,7 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
 
             OnPropertyChanged(nameof(IsDragOutCustomized));
             OnPropertyChanged(nameof(DragBehaviorSummaryText));
+            OnPropertyChanged(nameof(DropActionDescription));
         }
     }
 
@@ -131,6 +133,7 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
 
             OnPropertyChanged(nameof(IsDragOutCustomized));
             OnPropertyChanged(nameof(DragBehaviorSummaryText));
+            OnPropertyChanged(nameof(DropActionDescription));
             if (!_isSyncingPresentation)
             {
                 _settings.SetManagedDragOutAction(value);
@@ -151,6 +154,13 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
 
     public object[] AvailableDragOutBehaviorOptionItems =>
         AvailableDragInBehaviorOptionItems;
+
+    public string DropActionDescription => _localize(DropAction switch
+    {
+        ManagedDropActions.Copy => "Settings.DropAction.CopyHint",
+        ManagedDropActions.FollowWindows => "Settings.DropAction.SystemHint",
+        _ => "Settings.DropAction.MoveHint"
+    });
 
     public string DragBehaviorSummaryText
     {
@@ -225,6 +235,32 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
         }
     }
 
+    public bool SyncMappedWidgetShortcuts
+    {
+        get => _syncMappedWidgetShortcuts;
+        set
+        {
+            if (!SetProperty(ref _syncMappedWidgetShortcuts, value))
+            {
+                return;
+            }
+
+            if (!_isSyncingPresentation)
+            {
+                _settings.SetSyncMappedWidgetShortcuts(value);
+            }
+        }
+    }
+
+    public string EffectiveCustomWidgetExportRootPath =>
+        _settings.ReadEffectiveCustomWidgetExportRootPath();
+
+    public bool IsCustomWidgetExportRootCustomized =>
+        _settings.IsCustomWidgetExportRootCustomized();
+
+    public string SetCustomWidgetExportRootPath(string? path) =>
+        _settings.SetCustomWidgetExportRootPath(path);
+
     /// <summary>
     /// Pushed by the shell: the normalized default root path display. The
     /// folder picker and the migration commit chain stay on the host.
@@ -291,6 +327,7 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
             DragOutAction = snapshot.DragOutAction;
             DragOutModifierTipEnabled = snapshot.DragOutModifierTipEnabled;
             DragOutResultHintEnabled = snapshot.DragOutResultHintEnabled;
+            SyncMappedWidgetShortcuts = _settings.ReadSyncMappedWidgetShortcuts();
             RootPath = snapshot.RootPath;
         }
         finally
@@ -300,6 +337,7 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
 
         OnPropertyChanged(nameof(IsDragOutCustomized));
         OnPropertyChanged(nameof(DragBehaviorSummaryText));
+        OnPropertyChanged(nameof(DropActionDescription));
     }
 
     /// <summary>
@@ -329,6 +367,7 @@ public sealed partial class ManagedStorageSettingsViewModel : ObservableObject
         }
 
         OnPropertyChanged(nameof(DragBehaviorSummaryText));
+        OnPropertyChanged(nameof(DropActionDescription));
     }
 
     /// <summary>

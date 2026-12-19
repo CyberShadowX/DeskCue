@@ -85,6 +85,25 @@ public sealed class AotRetailIsolationContractTests
         }
     }
 
+    [Theory]
+    [InlineData("RustNative", "rust", "rust")]
+    [InlineData("ThumbnailProxy", "thumbnailProxy", "proxy")]
+    [InlineData("UIAccess", "uiAccess", "ui")]
+    [InlineData("ShellExt", "shellExt", "shell")]
+    public void RetailPublish_KeepsRustLinkInputsUnderShortPerArchitecturePaths(
+        string component, string variable, string directory)
+    {
+        string publish = Read("scripts/publish-aot-retail.ps1");
+        string project = Read("src/DeskCue/DeskCue.csproj");
+        foreach (var (property, folder) in new[] { ("IntermediateDir", "staging"), ("CargoTargetDir", "target") })
+        {
+            string msbuild = $"DeskCue{component}{property}";
+            Assert.Contains($"<{msbuild} Condition=", project, StringComparison.Ordinal);
+            Assert.Contains($"${variable}{property} = Join-Path $runRoot \"{directory}-{folder}\"", publish, StringComparison.Ordinal);
+            Assert.Contains($"-p:{msbuild}=${variable}{property}", publish, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public void AuditStoreAndDirectDistribution_UseExplicitOppositeHarnessProfiles()
     {

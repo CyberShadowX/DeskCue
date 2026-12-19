@@ -37,6 +37,8 @@ public partial class SettingsViewModel
     // shell because it reaches the host's widget manager.
     private void OnInteractionLayerModeUserChanged()
     {
+        OnPropertyChanged(nameof(AutoStartStatusText));
+        OnPropertyChanged(nameof(AutoStartStatusVisibility));
         _widgetActions.RefreshVisibleWidgetDesktopLayers("settings-layer-mode");
     }
 
@@ -150,7 +152,8 @@ public partial class SettingsViewModel
         _appearanceSettings.UpdateHostEnvironment(
             !WindowsCompatibilityService.IsWindows11OrLater,
             WindowsCompatibilityService.SupportsWidgetCorners,
-            ResolveSupportedMaterialKinds(WindowsCompatibilityService.IsWindows11OrLater));
+            ResolveSupportedMaterialKinds(WindowsCompatibilityService.IsWindows11OrLater),
+            DeskCue.Services.Performance.CompositorPressureCoordinator.Current.VisibleIndependentWindowCount);
     }
 
     /// <summary>

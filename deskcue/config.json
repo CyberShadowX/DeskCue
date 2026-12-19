@@ -11,13 +11,13 @@
   },
   "packageIdentity": "CyberShadowX.DeskCue",
   "productName": "DeskCue",
-  "productVersion": "1.6.2.7",
+  "productVersion": "1.6.3.7",
   "productionInstanceScope": "0F10D29D",
   "repository": "CyberShadowX/DeskCue",
   "schemaVersion": 1,
-  "upstreamCommit": "e7d35931ea1071b825fd057aed0e5cae6486e6c0",
-  "upstreamRef": "v1.6.2",
-  "upstreamReleaseCommit": "e7d35931ea1071b825fd057aed0e5cae6486e6c0",
+  "upstreamCommit": "b5f95f664934e6c9c125b6a37d46ed9ed9116b40",
+  "upstreamRef": "v1.6.3",
+  "upstreamReleaseCommit": "b5f95f664934e6c9c125b6a37d46ed9ed9116b40",
   "upstreamRepository": "Tianyu199509/DeskBox",
-  "upstreamVersion": "1.6.2"
+  "upstreamVersion": "1.6.3"
 }

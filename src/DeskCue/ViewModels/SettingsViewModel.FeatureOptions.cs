@@ -30,7 +30,8 @@ public partial class SettingsViewModel
         LocalizationService.LanguageArabic,
         LocalizationService.LanguageBengali,
         LocalizationService.LanguageRussian,
-        SettingsService.LanguageKorean
+        SettingsService.LanguageKorean,
+        SettingsService.LanguageTurkish
     ];
     public string[] AvailableLanguageDisplayNames => _cachedLanguageDisplayNames ??= AvailableLanguages.Select(_localizationService.GetLanguageDisplayName).ToArray();
 
@@ -183,6 +184,17 @@ public partial class SettingsViewModel
 
     internal event Action? ClipboardSettingsRefreshRequested;
 
+    // Use one decision for the confirmation text and the operation. The
+    // full reset IPC also clears stores, removes duplicates and seeds samples.
+    internal static (string DescriptionKey, bool PreferencesOnly) GetFeatureResetPlan(WidgetKind kind) =>
+        kind switch
+        {
+            WidgetKind.QuickCapture => ("Settings.QuickCapture.ResetWidget.Description", true),
+            WidgetKind.Todo => ("Settings.Todo.ResetWidget.Description", true),
+            WidgetKind.Custom => ("Settings.FeatureWidgets.ResetCustomDialogBody", false),
+            _ => ("Settings.FeatureWidgets.ResetDialogBody", false)
+        };
+
     public async Task ResetFeatureWidgetAsync(WidgetKind kind)
     {
         if (!FeatureWidgetSettings.IsFeatureWidget(kind))
@@ -193,7 +205,10 @@ public partial class SettingsViewModel
         try
         {
             await ApplyFeatureWidgetDefaultSettingsAsync(kind);
-            await _widgetActions.ResetFeatureWidgetAsync(kind);
+            if (!GetFeatureResetPlan(kind).PreferencesOnly)
+            {
+                await _widgetActions.ResetFeatureWidgetAsync(kind);
+            }
         }
         catch (Exception ex)
         {
@@ -242,7 +257,7 @@ public partial class SettingsViewModel
                     break;
                 case WidgetKind.Clipboard:
                     _settingsService.MutateGraphUnderLock(() =>
-                        SettingsService.ApplyDefaultClipboardPreferences(_settingsService.Settings.Clipboard));
+                        ClipboardRecordingPolicy.ApplyDefaultClipboardPreferences(_settingsService.Settings));
                     break;
                 case WidgetKind.Search:
                     _settingsService.MutateGraphUnderLock(() =>

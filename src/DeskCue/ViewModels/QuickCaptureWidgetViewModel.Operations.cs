@@ -90,15 +90,31 @@ public sealed partial class QuickCaptureWidgetViewModel
             _restoredViewForInitialization = view;
         }
 
+        QuickCaptureViewMode previousView = _selectedView;
         QuickCaptureViewMode target = IsViewVisible(view)
             ? view
             : MapDefaultView(
                 SettingsService.GetFirstVisibleQuickCaptureTab(
                     _settingsService.Settings));
-        SelectedView = target;
+        if (previousView != target)
+        {
+            _selectedView = target;
+            ScheduleCurrentViewSave();
+            OnPropertyChanged(nameof(SelectedView));
+            OnPropertyChanged(nameof(IsRecordsView));
+            OnPropertyChanged(nameof(IsPinnedView));
+            OnPropertyChanged(nameof(InputAreaVisibility));
+        }
+
         _viewSwitchRefreshTimer.Stop();
         if (_cachedData is { } data)
         {
+            if (CanSkipImmediateRestoreProjection(data, target))
+            {
+                SetViewSwitchLoading(false);
+                return;
+            }
+
             _ = RefreshFromDataAsync(data);
         }
         else
@@ -351,39 +367,15 @@ public sealed partial class QuickCaptureWidgetViewModel
         return WriteItemToClipboardWithRetryAsync(item, recordText: null);
     }
 
-    private async Task WriteItemToClipboardWithRetryAsync(
+    private static async Task WriteItemToClipboardWithRetryAsync(
         QuickCaptureItemViewModel item,
         string? recordText)
     {
-        Exception? lastException = null;
-        for (int attempt = 0; attempt <= s_clipboardRetryDelaysMs.Length; attempt++)
-        {
-            try
-            {
-                await WriteItemToClipboardOnceAsync(item, recordText);
-                return;
-            }
-            catch (COMException ex) when (IsRetryableClipboardException(ex) && attempt < s_clipboardRetryDelaysMs.Length)
-            {
-                lastException = ex;
-                await Task.Delay(s_clipboardRetryDelaysMs[attempt]);
-            }
-        }
-
-        if (lastException is not null)
-        {
-            throw lastException;
-        }
-    }
-
-    private static async Task WriteItemToClipboardOnceAsync(
-        QuickCaptureItemViewModel item,
-        string? recordText)
-    {
+        var request = Platform.ClipboardAccess.BeginWrite();
         var dataPackage = new DataPackage();
+        bool image = string.IsNullOrWhiteSpace(recordText) && item.Type == QuickCaptureItemType.Image;
         if (!string.IsNullOrWhiteSpace(recordText))
         {
-            DeskCueClipboardWriteScope.MarkWrite(text: recordText);
             dataPackage.SetText(recordText);
         }
         else if (item.Type == QuickCaptureItemType.Image)
@@ -395,23 +387,17 @@ public sealed partial class QuickCaptureWidgetViewModel
                     item.ImagePath);
             }
 
-            DeskCueClipboardWriteScope.MarkWrite(hasImage: true);
             dataPackage.SetBitmap(await DeskCue.Platform.ClipboardStorageFileOps.CreateInMemoryBitmapStreamRefAsync(item.ImagePath));
         }
         else
         {
             string text = recordText ?? item.CopyText;
-            DeskCueClipboardWriteScope.MarkWrite(text: text);
             dataPackage.SetText(text);
         }
 
-        Clipboard.SetContent(dataPackage);
-        Clipboard.Flush();
-    }
-
-    private static bool IsRetryableClipboardException(COMException ex)
-    {
-        return ex.HResult == ClipboardCannotOpenHResult;
+        if (!await Platform.ClipboardAccess.TryWriteAsync(dataPackage, request: request))
+            throw new InvalidOperationException("Clipboard write failed.");
+        DeskCueClipboardWriteScope.MarkWrite(text: image ? null : recordText ?? item.CopyText, hasImage: image);
     }
 
     private static QuickCaptureViewMode MapDefaultView(string? defaultView)
@@ -548,25 +534,25 @@ public sealed partial class QuickCaptureWidgetViewModel
 
     public async Task MovePinnedItemAsync(QuickCaptureItemViewModel item, int direction)
     {
-        if (SelectedView != QuickCaptureViewMode.Pinned || HasSearchText)
+        if (SelectedView != QuickCaptureViewMode.Pinned || HasSearchText || ShowArchived)
         {
             return;
         }
 
-        await _quickCaptureService.MovePinnedItemAsync(item.Id, direction);
+        await _quickCaptureService.MovePinnedItemAsync(item.Id, direction, ActiveTagFilter);
     }
 
     public Task<bool> MovePinnedItemToIndexAsync(QuickCaptureItemViewModel item, int targetIndex)
     {
-        return SelectedView == QuickCaptureViewMode.Pinned && !HasSearchText
-            ? _quickCaptureService.MovePinnedItemToIndexAsync(item.Id, targetIndex)
+        return SelectedView == QuickCaptureViewMode.Pinned && !HasSearchText && !ShowArchived
+            ? _quickCaptureService.MovePinnedItemToIndexAsync(item.Id, targetIndex, ActiveTagFilter)
             : Task.FromResult(false);
     }
 
     public Task<bool> MoveItemAsync(QuickCaptureItemViewModel item, int targetIndex)
     {
-        return SelectedView == QuickCaptureViewMode.Records && !HasSearchText
-            ? _quickCaptureService.MoveItemAsync(item.Id, targetIndex)
+        return SelectedView == QuickCaptureViewMode.Records && !HasSearchText && !ShowArchived
+            ? _quickCaptureService.MoveItemAsync(item.Id, targetIndex, ActiveTagFilter)
             : Task.FromResult(false);
     }
 

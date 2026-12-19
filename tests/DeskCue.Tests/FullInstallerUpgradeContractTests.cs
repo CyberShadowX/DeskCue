@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace DeskCue.Tests;
 
-public sealed class FullInstallerUpgradeContractTests : IDisposable
+public sealed partial class FullInstallerUpgradeContractTests : IDisposable
 {
     private static readonly Lazy<InnoCleanupProbe?> s_innoProbe = new(CreateInnoCleanupProbe);
 
@@ -109,6 +109,86 @@ public sealed class FullInstallerUpgradeContractTests : IDisposable
             StringComparison.Ordinal);
     }
 
+    [InnoTheory]
+    [InlineData("success", "RESULT=")]
+    [InlineData("failure", "RESULT=Thumbnail proxy self-test failed (7)")]
+    [InlineData("hang", "RESULT=Thumbnail proxy self-test timed out")]
+    public async Task PostInstallProxyCheckReportsOutcomeAndReapsHungChild(string mode, string expected)
+    {
+        var harness = s_innoProbe.Value ?? throw new InvalidOperationException("The proxy check requires ISCC.");
+        Directory.CreateDirectory(_tempRoot);
+        string fixture = Path.Combine(_tempRoot, "fixture.exe");
+        string source = Path.Combine(_tempRoot, "fixture.cs");
+        await File.WriteAllTextAsync(source, """
+            using System;
+            using System.IO;
+            using System.Diagnostics;
+            using System.Threading;
+            class Fixture {
+                static int Main(string[] args) {
+                    if (args.Length != 1 || args[0] != "--self-test" || !Console.IsOutputRedirected) return 9;
+                    File.WriteAllText("pid.txt", Process.GetCurrentProcess().Id.ToString());
+                    string mode = File.ReadAllText("mode.txt");
+                    if (mode == "hang") Thread.Sleep(30000);
+                    Console.Write("BM");
+                    return mode == "failure" ? 7 : 0;
+                }
+            }
+            """);
+        var compiler = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe")) { UseShellExecute = false, CreateNoWindow = true };
+        compiler.ArgumentList.Add("/nologo");
+        compiler.ArgumentList.Add("/out:" + fixture);
+        compiler.ArgumentList.Add(source);
+        using (var build = Process.Start(compiler)!)
+        {
+            await build.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(0, build.ExitCode);
+        }
+        await File.WriteAllTextAsync(Path.Combine(_tempRoot, "mode.txt"), mode);
+        Assert.Equal(expected, await RunProbeAsync(harness.ExePath, "/PROBECHECK=" + fixture));
+        int pid = int.Parse(await File.ReadAllTextAsync(Path.Combine(_tempRoot, "pid.txt")));
+        try { using var child = Process.GetProcessById(pid); Assert.True(child.HasExited); }
+        catch (ArgumentException) { /* process already reaped */ }
+
+        // Even after the child is gone, Windows can briefly retain its image
+        // section. Bound the retry to this fixture and preserve the last error.
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                File.Delete(fixture);
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException &&
+                (ex.HResult & 0xffff) is 5 or 32 or 33 && elapsed.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(100);
+            }
+        }
+    }
+
+    [InnoFact]
+    public async Task FailedUpgradeRetainsStartupUntilVerifiedRepairInTheSameDirectory()
+    {
+        var harness = s_innoProbe.Value!;
+        string target = CreateInstallRoot("repair");
+        Assert.Equal("OK", await RunProbeAsync(harness.ExePath, "/REPAIRCHECK=" + target));
+    }
+
+    private async Task<string> RunProbeAsync(string harnessPath, string argument)
+    {
+        string status = Path.Combine(_tempRoot, "status.txt");
+        var start = new ProcessStartInfo(harnessPath) { UseShellExecute = false, CreateNoWindow = true };
+        foreach (string arg in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/STATUSFILE=" + status, argument })
+            start.ArgumentList.Add(arg);
+        using var process = Process.Start(start)!;
+        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(12)); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        return await File.ReadAllTextAsync(status);
+    }
+
     private string CreateInstallRoot(string name)
     {
         string installRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, name)).FullName;
@@ -203,17 +283,39 @@ public sealed class FullInstallerUpgradeContractTests : IDisposable
             await standardError);
     }
 
-    private static InnoCleanupProbe? CreateInnoCleanupProbe()
+    private static string? FindInnoCompiler()
     {
         string[] candidates =
         [
+            Environment.GetEnvironmentVariable("DESKCUE_ISCC") ?? string.Empty,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Inno Setup 6", "ISCC.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Inno Setup 6", "ISCC.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Inno Setup 6", "ISCC.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Inno Setup 7", "ISCC.exe")
         ];
 
-        string? isccPath = candidates.FirstOrDefault(File.Exists);
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    private sealed class InnoFactAttribute : FactAttribute
+    {
+        public InnoFactAttribute()
+        {
+            if (FindInnoCompiler() is null) Skip = "The Inno Setup compiler is required to run this fixture.";
+        }
+    }
+
+    private sealed class InnoTheoryAttribute : TheoryAttribute
+    {
+        public InnoTheoryAttribute()
+        {
+            if (FindInnoCompiler() is null) Skip = "The Inno Setup compiler is required to run this fixture.";
+        }
+    }
+
+    private static InnoCleanupProbe? CreateInnoCleanupProbe()
+    {
+        var isccPath = FindInnoCompiler();
         if (isccPath is null)
         {
             return null;
@@ -255,7 +357,16 @@ public sealed class FullInstallerUpgradeContractTests : IDisposable
             MultipleInstallationsFooter=Footer
             UpgradeDirectoryMismatch=%1 vs %2
             PerUserUpgradeScopeMismatch=%1
+            PerUserMigrateTitle=Migrate
+            PerUserUpdateFirst=Update in place first
+            PerUserMigratePrompt=%1
+            PerUserMigrateToAllUsersButton=Yes
+            PerUserKeepInPlaceButton=No
+            PerUserMigrateConfirmBody=%1
+            PerUserMigrateElevationCancelled=Cancelled
+            PerUserMigrateCleanupFailed=%1
             ArchitectureMismatchBody=%1
+            ProxyRepairHint=Repair using the same installation mode and directory.
 
             #include "{{installationScript}}"
             #include "{{migrationScript}}"
@@ -284,6 +395,58 @@ public sealed class FullInstallerUpgradeContractTests : IDisposable
               end;
             end;
 
+            // This fixture uses only its own temporary HKCU keys, never Windows startup.
+            function ProbeStartupRepair(Target: string): string;
+            var
+              RootKey, StateKey, RunKey, Value: string;
+            begin
+              RootKey := 'Software\DeskCue.Tests\Repair-{{Guid.NewGuid():N}}';
+              StateKey := RootKey + '\State';
+              RunKey := RootKey + '\Startup';
+              try
+                Result := 'startup approval detection failed';
+                if StartupApprovalDisabled(StateKey, 'Probe') then Exit;
+                if not RegWriteBinaryValue(HKEY_CURRENT_USER, StateKey, 'Probe', #3#0#0#0) or
+                   not StartupApprovalDisabled(StateKey, 'Probe') then Exit;
+                if not RegWriteBinaryValue(HKEY_CURRENT_USER, StateKey, 'Probe', #2#0#0#0) or
+                   StartupApprovalDisabled(StateKey, 'Probe') then Exit;
+                Result := 'could not seed migration intent';
+                if not RegWriteStringValue(HKEY_CURRENT_USER, StateKey, 'PendingStartupRepairDir', Target) then Exit;
+                PendingPerUserMigrationAutoStart := False;
+                InstalledProxyCheckFailed := True;
+                RestoreMigratedStartupFromState(Target, StateKey, RunKey, True);
+                Result := 'failed check restored startup';
+                if RegValueExists(HKEY_CURRENT_USER, RunKey, 'DeskCue') then Exit;
+
+                InstalledProxyCheckFailed := False;
+                PendingPerUserMigrationOptOut := True;
+                RestoreMigratedStartupFromState(Target, StateKey, RunKey, True);
+                Result := 'migration bypassed disabled startup';
+                if RegValueExists(HKEY_CURRENT_USER, RunKey, 'DeskCue') then Exit;
+                PendingPerUserMigrationOptOut := False;
+                Result := 'migration replaced another installation';
+                if not RegWriteStringValue(HKEY_CURRENT_USER, RunKey, 'DeskCue', 'other.exe') then Exit;
+                RestoreMigratedStartupFromState(Target, StateKey, RunKey, True);
+                if not RegQueryStringValue(HKEY_CURRENT_USER, RunKey, 'DeskCue', Value) or (Value <> 'other.exe') then Exit;
+                RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'DeskCue');
+                RestoreMigratedStartupFromState(Target, StateKey, RunKey, False);
+                RestoreMigratedStartupFromState(ExtractFileDir(Target), StateKey, RunKey, True);
+                Result := 'another scope or directory consumed the repair intent';
+                if not RegValueExists(HKEY_CURRENT_USER, StateKey, 'PendingStartupRepairDir') or
+                   RegValueExists(HKEY_CURRENT_USER, RunKey, 'DeskCue') then Exit;
+
+                RestoreMigratedStartupFromState(Target, StateKey, RunKey, True);
+                Result := 'verified repair did not restore the startup command';
+                if not RegQueryStringValue(HKEY_CURRENT_USER, RunKey, 'DeskCue', Value) or
+                   (Value <> '"' + AddBackslash(Target) + 'DeskCue.exe" --startup') then Exit;
+                Result := 'verified repair left a stale migration intent';
+                if RegValueExists(HKEY_CURRENT_USER, StateKey, 'PendingStartupRepairDir') then Exit;
+                Result := 'OK';
+              finally
+                RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, RootKey);
+              end;
+            end;
+
             // Override InitializeSetup via a second [Code] probe hook is not allowed when
             // DeskCue.Migration.iss already defines InitializeSetup, so we abort in
             // InitializeWizard before any install step can run and execute the cleanup
@@ -302,6 +465,16 @@ public sealed class FullInstallerUpgradeContractTests : IDisposable
                 Exit;
 
               try
+                if ReadCmdArg('/REPAIRCHECK=') <> '' then
+                begin
+                  SaveStringToFile(StatusFile, ProbeStartupRepair(ReadCmdArg('/REPAIRCHECK=')), False);
+                  Exit;
+                end;
+                if ReadCmdArg('/PROBECHECK=') <> '' then
+                begin
+                  SaveStringToFile(StatusFile, 'RESULT=' + RunDeskCueProxySelfTest(ReadCmdArg('/PROBECHECK='), 1500), False);
+                  Exit;
+                end;
                 RunDeskCueInstallCleanup(
                   ReadCmdArg('/INSTALLROOT='),
                   ReadCmdArg('/CURRENTMANIFEST='),

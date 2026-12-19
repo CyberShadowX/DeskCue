@@ -41,10 +41,10 @@
                     x:Name="OrganizeNowButton"
                     Style="{StaticResource AccentActionButtonStyle}"
                     Click="OrganizeNowButton_Click"
-                    svc:Localized.AutomationNameKey="DesktopOrganization.Action.OpenWorkbench">
+                    svc:Localized.AutomationNameKey="DesktopOrganization.Settings.StartAction">
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <FontIcon FontSize="16" Glyph="&#xE8FD;" />
-                        <TextBlock svc:Localized.Key="DesktopOrganization.Action.OpenWorkbench" />
+                        <TextBlock svc:Localized.Key="DesktopOrganization.Settings.StartAction" />
                     </StackPanel>
                 </Button>
             </toolkit:SettingsCard>
@@ -67,6 +67,25 @@
                     OnContent=""
                     Toggled="AutoOrganizationEntryToggle_Toggled"
                     svc:Localized.AutomationNameKey="DesktopOrganization.Auto.Title" />
+            </toolkit:SettingsCard>
+
+            <toolkit:SettingsCard
+                x:Name="ShortcutAutoUpdateCard"
+                HorizontalContentAlignment="Right"
+                svc:Localized.HeaderKey="DesktopOrganization.ShortcutAutoUpdate.Title"
+                svc:Localized.DescriptionKey="DesktopOrganization.ShortcutAutoUpdate.Description"
+                svc:InfoTip.TitleKey="DesktopOrganization.ShortcutAutoUpdate.InfoTip.Title"
+                svc:InfoTip.BodyKey="DesktopOrganization.ShortcutAutoUpdate.InfoTip.Description">
+                <toolkit:SettingsCard.HeaderIcon>
+                    <FontIcon Glyph="&#xE71B;" />
+                </toolkit:SettingsCard.HeaderIcon>
+                <ToggleSwitch
+                    x:Name="ShortcutAutoUpdateToggle"
+                    MinWidth="0"
+                    OffContent=""
+                    OnContent=""
+                    Toggled="ShortcutAutoUpdateToggle_Toggled"
+                    svc:Localized.AutomationNameKey="DesktopOrganization.ShortcutAutoUpdate.Title" />
             </toolkit:SettingsCard>
         </StackPanel>
 
@@ -157,10 +176,10 @@
                 <Button
                     Style="{StaticResource AccentActionButtonStyle}"
                     Click="OrganizeNowButton_Click"
-                    svc:Localized.AutomationNameKey="DesktopOrganization.Action.OpenWorkbench">
+                    svc:Localized.AutomationNameKey="DesktopOrganization.Settings.StartAction">
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <FontIcon FontSize="16" Glyph="&#xE8FD;" />
-                        <TextBlock svc:Localized.Key="DesktopOrganization.Action.OpenWorkbench" />
+                        <TextBlock svc:Localized.Key="DesktopOrganization.Settings.StartAction" />
                     </StackPanel>
                 </Button>
             </toolkit:SettingsCard>

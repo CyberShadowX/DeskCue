@@ -565,6 +565,16 @@ public sealed partial class FileSurfaceContent
         }
 
         _lastItemPointerPressTick64 = Environment.TickCount64;
+        if (!IsHostedInStackPopover(sender) &&
+            border.XamlRoot is not null &&
+            XamlRoot is not null &&
+            ReferenceEquals(border.XamlRoot, XamlRoot))
+        {
+            DeskCue.Views.WidgetWindowBase.TryActivateOwnerForKeyboardInput(
+                this,
+                "file-item-select",
+                expectTextInput: false);
+        }
         if (ReferenceEquals(item, _pendingNameExpansionItem))
         {
             // Second primary stroke on the item before the deferred expansion
@@ -587,6 +597,9 @@ public sealed partial class FileSurfaceContent
             listView.SelectedItems.OfType<WidgetItem>().ToArray(),
             Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Shift),
             Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control));
+        WidgetItem[] candidates = item is WidgetStackItem stack ? ExpandStackDragMembers(stack)
+            : _pendingPointerDragItems.Length == 0 ? [item] : _pendingPointerDragItems;
+        StartPressedDragAvailabilityCheck(candidates);
         TryArmElevatedItemPointerDrag(sender, item, e);
         // Keep pointer-down selection read-only. The native selector commits
         // its final state after ItemClick; changing SelectedItems here makes
@@ -624,6 +637,10 @@ public sealed partial class FileSurfaceContent
         // (it reads as an active drag) after an opened file's app takes the
         // foreground.
         _pendingPointerDragItems = [];
+        if (!IsHostedInStackPopover(sender))
+        {
+            SchedulePostPointerActivationFocusHealIfPending();
+        }
     }
 
     private void ItemSurface_DragOver(
@@ -688,7 +705,7 @@ public sealed partial class FileSurfaceContent
 
         if (!payload.IsDeskCueFileDrag && payload.HasSurfacePathData)
         {
-            SuppressExternalDragOperationBadge(e);
+            SuppressExternalDragOperationBadge(e, ShellDragWindowActiveFor(hostedInPopover));
         }
 
         IReadOnlyList<string> hoverPaths = GetEffectiveHoverPaths(payload);
@@ -861,7 +878,7 @@ public sealed partial class FileSurfaceContent
         e.AcceptedOperation = DataPackageOperation.None;
         ClearFolderDropTarget();
         PersistSurfaceReorder();
-        ApplyDropVisual(FileDropVisualState.None);
+        RestoreDropContentOpacity();
 
         TraceTargetDropEntered("folder", payload, e);
         if (_isImportBusy ||
@@ -883,12 +900,13 @@ public sealed partial class FileSurfaceContent
             return;
         }
 
+        var drop = CaptureSurfaceDrop(e, targetFolderPath);
         var deferral = e.GetDeferral();
         bool move = false;
         string? sourceWidgetId = null;
         string[] sourcePaths = [];
         bool containsTempFiles = false;
-        bool hadDropModifier = false;
+        bool hadDropModifier = drop.HasModifier;
         bool autoProtectedExternalCopy = false;
         FileDropIntent resolvedIntent = FileDropIntent.None;
         var preExistingMergeSnapshots =
@@ -904,18 +922,8 @@ public sealed partial class FileSurfaceContent
         try
         {
             using DroppedFileBatch batch = await GetSurfaceDropFilesAsync(e.DataView);
-            DroppedFilePath[] droppedFiles = batch.Files
-                // GetSurfaceDropFilesAsync has already normalized and validated
-                // filesystem paths (or materialized a temporary virtual file).
-                // Repeating synchronous existence checks here blocks the UI
-                // thread during a folder-target drop.
-                .Where(file => !string.IsNullOrWhiteSpace(file.Path))
-                .GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
-                .Select(group => group.First())
-                .ToArray();
-            sourcePaths = droppedFiles
-                .Select(file => file.Path)
-                .ToArray();
+            var droppedFiles = batch.Files.DistinctBy(file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+            sourcePaths = droppedFiles.Select(file => file.Path).ToArray();
             bool transferConflict = HasTransferConflict(
                 sourcePaths,
                 targetFolderPath);
@@ -956,19 +964,14 @@ public sealed partial class FileSurfaceContent
                 return;
             }
 
-            // Re-read Ctrl/Shift at Drop so releasing or pressing a modifier
-            // during the drag changes the actual transfer, not only its glyph.
             containsTempFiles = droppedFiles.Any(static file => file.ForceManagedCopy);
-            hadDropModifier = Win32Helper.IsKeyPressed(VirtualKey.Control) ||
-                Win32Helper.IsKeyPressed(VirtualKey.Shift) ||
-                Win32Helper.IsKeyPressed(VirtualKey.Menu);
             resolvedIntent = ResolveSurfaceDropIntent(
-                e.DataView,
-                e.AllowedOperations,
+                e.DataView, drop.Allowed,
                 forceCopy: containsTempFiles,
                 destinationFolderPath: targetFolderPath,
-                sourcePathsOverride: droppedFiles.Select(file => file.Path),
-                probeBudget: PathOriginClassifier.DefaultDropProbeBudget);
+                sourcePathsOverride: sourcePaths,
+                probeBudget: PathOriginClassifier.DefaultDropProbeBudget,
+                drop: drop);
             DataPackageOperation operation =
                 ToDataPackageOperation(resolvedIntent);
             if (operation == DataPackageOperation.None)
@@ -985,7 +988,7 @@ public sealed partial class FileSurfaceContent
                 sourcePaths,
                 payload.IsDeskCueFileDrag,
                 resolvedIntent,
-                targetFolderPath);
+                targetFolderPath, hadDropModifier);
             sourceWidgetId = TryGetString(
                 e.DataView.Properties,
                 DeskCueDragData.SourceWidgetIdProperty);
@@ -1073,6 +1076,7 @@ public sealed partial class FileSurfaceContent
                         .Select(result => result.SourcePath)
                         .ToArray()
                     : [];
+                if (!move && !createShortcuts) await ViewModel.RememberCopiesAsync(results);
                 string? routedUndoHistoryId = null;
                 if (move && results.Count > 0)
                 {
@@ -1104,6 +1108,11 @@ public sealed partial class FileSurfaceContent
                 }
 
                 bool routedShowedSkipWarning = ShowSkippedTransferFeedback(userSkippedCount);
+                if (batch.SkippedCount > 0)
+                {
+                    ShowMaterializationSkippedWarning(batch.SkippedCount);
+                    routedShowedSkipWarning = true;
+                }
                 if (!routedShowedSkipWarning && results.Count > 0 && createShortcuts)
                 {
                     // Shortcut wording stays in-widget (exact); move/copy
@@ -1333,6 +1342,11 @@ public sealed partial class FileSurfaceContent
         _lastImportCompletedItemCount = 0;
         _lastImportUndoHistoryId = null;
 
+        if (targetFolder is FolderNavigationDrop navigation && !await ValidatePathDropAsync(navigation))
+        {
+            return new FolderImportOutcome(false, 0, false, null);
+        }
+
         string targetFolderPath = ItemDropBehaviorPolicy.TryGetFolderDropDestinationPath(
             targetFolder,
             out string resolvedFolderPath)
@@ -1481,6 +1495,7 @@ public sealed partial class FileSurfaceContent
                 await NotifyNativeSubfolderMovedOutAsync(results, matchedSourceWidgetId);
             }
 
+            if (!move && !createShortcuts) await ViewModel.RememberCopiesAsync(results);
             bool showedSkipWarning = ShowSkippedTransferFeedback(userSkippedCount);
             if (!showedSkipWarning && results.Count > 0 && createShortcuts)
             {
@@ -1744,14 +1759,17 @@ public sealed partial class FileSurfaceContent
                 sourcePaths,
                 currentFolder))
         {
-            HashSet<string> normalizedSourcePaths = sourcePaths
+            Dictionary<string, WidgetItem> itemsByPath = ViewModel.Items
+                .GroupBy(item => Path.GetFullPath(item.Path), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+            WidgetItem[] existingItems = sourcePaths
                 .Select(Path.GetFullPath)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            WidgetItem[] existingItems = ViewModel.Items
-                .Where(item => normalizedSourcePaths.Contains(
-                    Path.GetFullPath(item.Path)))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(itemsByPath.ContainsKey)
+                .Select(path => itemsByPath[path])
                 .ToArray();
             PersistSurfaceReorder();
+            ViewModel.BeginInteractiveLayoutUndoBatch();
             string resolvedExistingStackKey = targetStackKey;
             bool addedExisting = existingItems.Length > 0 &&
                 ViewModel.AddItemsToStack(
@@ -1760,15 +1778,20 @@ public sealed partial class FileSurfaceContent
                     out resolvedExistingStackKey);
             if (addedExisting)
             {
-                if (string.Equals(_stackPopoverKey, targetStackKey, StringComparison.Ordinal))
-                {
-                    _stackPopoverKey = resolvedExistingStackKey;
-                }
-                targetStackKey = resolvedExistingStackKey;
+                targetStackKey = SynchronizeResolvedStackKeyAndInsertMembers(
+                    resolvedExistingStackKey,
+                    existingItems,
+                    preferredStackMemberIndex,
+                    fallbackStack: stack);
+                ViewModel.CommitInteractiveLayoutUndoBatch();
                 ClearSelection();
                 QueueStackPopoverReconciliation(
                     targetStackKey,
                     targetStackMemberAnchors);
+            }
+            else
+            {
+                ViewModel.RevertAndClearInteractiveLayoutUndoBatch();
             }
             return addedExisting;
         }
@@ -2043,7 +2066,7 @@ public sealed partial class FileSurfaceContent
         e.AcceptedOperation = DataPackageOperation.None;
         ClearFolderDropTarget();
         PersistSurfaceReorder();
-        ApplyDropVisual(FileDropVisualState.None);
+        RestoreDropContentOpacity();
 
         DragPayloadSnapshot payload = GetDragPayload(e.DataView);
         TraceTargetDropEntered("recycle-bin", payload, e);
@@ -2067,7 +2090,8 @@ public sealed partial class FileSurfaceContent
         var deferral = e.GetDeferral();
         try
         {
-            await DeleteDroppedFilesForBinAsync(payload.Paths, binTile.Path);
+            var deletedPaths = await DeleteDroppedFilesForBinAsync(payload.Paths, binTile.Path);
+            if (deletedPaths.Length == 0) return;
             if (payload.IsStackPopoverMemberDrag)
             {
                 QueueStackPopoverReconciliation();
@@ -2076,13 +2100,6 @@ public sealed partial class FileSurfaceContent
             if (sourceWidgetId is { Length: > 0 } &&
                 !string.Equals(sourceWidgetId, WidgetId, StringComparison.OrdinalIgnoreCase))
             {
-                string[] deletedPaths = payload.Paths
-                    .Where(path =>
-                        !string.IsNullOrWhiteSpace(path) &&
-                        !File.Exists(path) &&
-                        !Directory.Exists(path))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
                 await NotifyFolderDropMovedOutAsync(
                     deletedPaths,
                     sourceWidgetId,
@@ -2166,7 +2183,7 @@ public sealed partial class FileSurfaceContent
         }
 
         ClearExternalDropPreviewPlacement();
-        SuppressExternalDragOperationBadge(e);
+        SuppressExternalDragOperationBadge(e, ShellDragWindowActiveFor(IsHostedInStackPopover(sender)));
         // A launch is not a file transfer, so an external drag advertises a
         // link when supported. A current internal file source allows Copy;
         // the pointer being over the icon is what
@@ -2392,7 +2409,7 @@ public sealed partial class FileSurfaceContent
 
         PersistSurfaceReorder();
         ResetExternalDropPreview();
-        ApplyDropVisual(FileDropVisualState.None);
+        RestoreDropContentOpacity();
         ClearFolderDropTarget();
         // The completion does not raise the tile's DragLeave, so the launch
         // hover would otherwise stay painted on the shortcut tile.
@@ -2496,7 +2513,7 @@ public sealed partial class FileSurfaceContent
         // A consumed drop does not raise the tile's DragLeave, so the launch
         // hover must be cleared here instead of waiting for it.
         ClearLaunchDropTarget();
-        ApplyDropVisual(FileDropVisualState.None);
+        RestoreDropContentOpacity();
         // Reading StorageItems yields past the synchronous handler body; the
         // deferral keeps the drag transaction (and the DataView) alive.
         var deferral = e.GetDeferral();
@@ -2976,7 +2993,7 @@ public sealed partial class FileSurfaceContent
         }
         if (!payload.IsDeskCueFileDrag && payload.HasSurfacePathData)
         {
-            SuppressExternalDragOperationBadge(e);
+            SuppressExternalDragOperationBadge(e, ShellDragWindowActiveFor(ReferenceEquals(border, _stackPopoverSurface)));
         }
 
         if (payload.IsStackPopoverMemberDrag &&
@@ -3207,10 +3224,8 @@ public sealed partial class FileSurfaceContent
                     ResolveStackPopoverMemberInsertionIndex(
                         sameStackView,
                         capturedPopoverInsertionIndex);
-                bool reordered = ReorderStackPopoverMembers(
-                    sameStack,
-                    reorderItems,
-                    reorderTargetIndex);
+                bool reordered = CommitSameStackReorderTransaction(() =>
+                    ReorderStackPopoverMembers(sameStack, reorderItems, reorderTargetIndex));
                 e.AcceptedOperation = ResolveInternalArrangementCompletionOperation(
                     e.AllowedOperations,
                     !string.IsNullOrWhiteSpace(payload.StackReorderKey) ? e.DataView.RequestedOperation : DataPackageOperation.None);
@@ -3228,6 +3243,10 @@ public sealed partial class FileSurfaceContent
             PersistSurfaceReorder();
             ResetExternalDropPreview();
             ResetDragPayloadCache();
+            if (ReferenceEquals(sender, _stackPopoverSurface))
+            {
+                NotifyHostWidgetShellDropCompleted();
+            }
             return;
         }
 
@@ -3247,6 +3266,7 @@ public sealed partial class FileSurfaceContent
             ClearStackMemberDropTarget();
             bool closeAfterAsyncSpringDrop = ReferenceEquals(sender, _stackPopoverSurface) &&
                 ConsumeSpringLoadedPopoverDrop();
+            var drop = CaptureSurfaceDrop(e);
             var deferral = e.GetDeferral();
             HashSet<string> existingPaths = ViewModel.Items
                 .Select(item => Path.GetFullPath(item.Path))
@@ -3256,6 +3276,12 @@ public sealed partial class FileSurfaceContent
             {
                 using DroppedFileBatch batch =
                     await GetSurfaceDropFilesAsync(e.DataView);
+                if (batch.Files.Count == 0)
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                    CancelAndResetTrackedImport();
+                    return;
+                }
                 if (await AreAllSourcesAlreadyInDestinationResolvedAsync(
                         batch.Files.Select(file => file.Path),
                         ViewModel.CurrentFolderPath))
@@ -3266,21 +3292,17 @@ public sealed partial class FileSurfaceContent
                     return;
                 }
                 bool containsTempFiles = batch.Files.Any(static file => file.ForceManagedCopy);
-                bool hadDropModifier = Win32Helper.IsAsyncKeyPressed(VirtualKey.Control) ||
-                    Win32Helper.IsAsyncKeyPressed(VirtualKey.Shift) ||
-                    Win32Helper.IsAsyncKeyPressed(VirtualKey.Menu);
                 string[] stackDropSourcePaths = batch.Files
                     .Select(static file => file.Path)
                     .Where(static path => !string.IsNullOrWhiteSpace(path))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
                 FileDropIntent resolvedIntent = ResolveSurfaceDropIntent(
-                    payload.DataView,
-                    e.AllowedOperations,
+                    payload.DataView, drop.Allowed,
                     forceCopy: containsTempFiles,
-                    destinationFolderPath: ViewModel.CurrentFolderPath,
                     sourcePathsOverride: stackDropSourcePaths,
-                    probeBudget: PathOriginClassifier.DefaultDropProbeBudget);
+                    probeBudget: PathOriginClassifier.DefaultDropProbeBudget,
+                    drop: drop);
                 DataPackageOperation accepted =
                     ToDataPackageOperation(resolvedIntent);
                 if (accepted == DataPackageOperation.None)
@@ -3302,10 +3324,14 @@ public sealed partial class FileSurfaceContent
                     batch.Files.Select(static file => file.Path),
                     payload.IsDeskCueFileDrag,
                     resolvedIntent,
-                    ViewModel.CurrentFolderPath);
+                    drop.Destination, drop.HasModifier);
                 IReadOnlyList<string> completedSourcePaths;
                 WidgetItem[] importedItems;
                 bool importedIntoStack;
+                if (ViewModel.HasActiveInteractiveLayoutUndoBatch)
+                {
+                    ViewModel.RevertAndClearInteractiveLayoutUndoBatch();
+                }
                 using (ViewModel.SuppressLayoutUndoScope())
                 {
                     completedSourcePaths =
@@ -3355,7 +3381,9 @@ public sealed partial class FileSurfaceContent
                     QueueStackPopoverReconciliation(
                         targetStackKey,
                         targetStackMemberAnchors);
-                    if (_lastImportSkippedUndisplayableCount == 0 &&
+                    if (batch.SkippedCount > 0)
+                        ShowMaterializationSkippedWarning(batch.SkippedCount);
+                    else if (_lastImportSkippedUndisplayableCount == 0 &&
                         !_lastImportShowedDedicatedWarning)
                     {
                         TryShowInboundDropHudReceipt(
@@ -3367,7 +3395,7 @@ public sealed partial class FileSurfaceContent
                             autoProtectedExternalCopy,
                             destinationFolderPath: ViewModel.CurrentFolderPath ?? ViewModel.MappedFolderPath,
                             containsTemporaryFiles: containsTempFiles,
-                            hadExplicitModifierOrChoice: hadDropModifier,
+                            hadExplicitModifierOrChoice: drop.HasModifier,
                             undoHistoryId: _lastImportUndoHistoryId,
                             sourceWidgetId: sourceWidgetId);
                     }
@@ -3376,6 +3404,10 @@ public sealed partial class FileSurfaceContent
                     {
                         HideStackPopoverForReuse(restoreOwnerForeground: false);
                     }
+                }
+                if (ReferenceEquals(sender, _stackPopoverSurface))
+                {
+                    NotifyHostWidgetShellDropCompleted();
                 }
             }
             catch (OperationCanceledException)
@@ -3409,26 +3441,18 @@ public sealed partial class FileSurfaceContent
             return;
         }
 
+        bool fromPopoverSurface = ReferenceEquals(sender, _stackPopoverSurface);
         ClearStackMemberDropTarget();
-        bool closeAfterSyncSpringDrop = ReferenceEquals(sender, _stackPopoverSurface) &&
-            ConsumeSpringLoadedPopoverDrop();
+        bool closeAfterSyncSpringDrop = fromPopoverSurface && ConsumeSpringLoadedPopoverDrop();
         try
         {
             _activeDragHandledAsStackMembership = true;
-            bool added = false;
-            if (payload.IsStackPopoverMemberDrag)
-            {
-                ApplyStackProjectionChange(() =>
-                    added = ViewModel.AddItemsToStack(
-                        stack.StackKey,
-                        items));
-            }
-            else
-            {
-                added = ViewModel.AddItemsToStack(
-                    stack.StackKey,
-                    items);
-            }
+            bool added = CommitStackMembershipDropTransaction(
+                stack,
+                items,
+                payload.IsStackPopoverMemberDrag,
+                ref targetStackKey,
+                preferredStackMemberIndex);
             e.AcceptedOperation = added
                 ? ResolveInternalArrangementCompletionOperation(
                     e.AllowedOperations,
@@ -3437,17 +3461,11 @@ public sealed partial class FileSurfaceContent
             // This is a stack-membership drop, not an ordering drop. Clear the
             // complete reorder session, including the cached insertion position.
             PersistSurfaceReorder();
+            LogStackMembershipDropCompleted(targetStackKey, added, items.Length, e.AcceptedOperation, fromPopoverSurface);
             if (added)
             {
-                targetStackKey = SynchronizeResolvedStackKeyAndInsertMembers(
-                    targetStackKey,
-                    items,
-                    preferredStackMemberIndex,
-                    fallbackStack: stack);
                 ClearSelection();
-                QueueStackPopoverReconciliation(
-                    targetStackKey,
-                    targetStackMemberAnchors);
+                QueueStackPopoverReconciliation(targetStackKey, targetStackMemberAnchors);
                 if (payload.IsStackPopoverMemberDrag)
                 {
                     CloseStackPopover();
@@ -3462,6 +3480,10 @@ public sealed partial class FileSurfaceContent
         {
             ResetExternalDropPreview();
             ResetDragPayloadCache();
+            if (fromPopoverSurface)
+            {
+                NotifyHostWidgetShellDropCompleted();
+            }
         }
     }
 

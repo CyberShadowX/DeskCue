@@ -127,7 +127,8 @@ public sealed record StartupElevationAssessment(
     bool? IsExplorerElevated,
     bool IsUacDisabled,
     bool CanRelaunchUnelevated,
-    bool IsBuiltInAdminAccount = false)
+    bool IsBuiltInAdminAccount = false,
+    bool ExplorerTokenKnown = true)
 {
     /// <summary>
     /// Asymmetric-integrity verdict derived from the two token snapshots.
@@ -164,13 +165,7 @@ public static class DragDropPermissionService
     private const string AppCompatLayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
     private const string UacPolicyKey = @"Software\Microsoft\Windows\CurrentVersion\Policies\System";
     private const string AppName = "DeskCue";
-    private const uint TokenQuery = 0x0008;
     private const uint ProcessQueryLimitedInformation = 0x1000;
-    private const int SecurityMandatoryLowRid = 0x1000;
-    private const int SecurityMandatoryMediumRid = 0x2000;
-    private const int SecurityMandatoryHighRid = 0x3000;
-    private const int SecurityMandatorySystemRid = 0x4000;
-    private const int SecurityMandatoryProtectedProcessRid = 0x5000;
 
     private static readonly string[] IncompatibleAppCompatTokens =
     [
@@ -312,6 +307,22 @@ public static class DragDropPermissionService
             detail = Text(localizationService, "Settings.DragDropPermission.Detail.Ok");
         }
 
+        if (isCurrentElevated &&
+            !isUacDisabled &&
+            issue is DragDropDiagnosticIssue.PermissionMismatch
+                or DragDropDiagnosticIssue.FullyElevatedSession
+                or DragDropDiagnosticIssue.ShortcutRunAs)
+        {
+            string mouseHint = Text(localizationService, "Settings.DragDropPermission.MouseWheelUipiHint");
+            if (!string.IsNullOrWhiteSpace(mouseHint) &&
+                !string.Equals(mouseHint, "Settings.DragDropPermission.MouseWheelUipiHint", StringComparison.Ordinal))
+            {
+                detail = string.IsNullOrWhiteSpace(detail)
+                    ? mouseHint
+                    : detail + Environment.NewLine + mouseHint;
+            }
+        }
+
         return new DragDropPermissionDiagnostic(
             severity,
             issue,
@@ -408,6 +419,8 @@ public static class DragDropPermissionService
     /// Cached check for whether the current process runs elevated above the
     /// desktop shell (<see cref="ShellIntegrityMismatch.AppAboveShell"/>),
     /// where UIPI blocks standard Explorer drag-in.
+    /// A snapshot taken before the shell was running is not trusted: it is re-probed
+    /// (rate-limited) until Explorer answers, and reads as "not above the shell" meanwhile.
     /// </summary>
     public static bool IsCurrentProcessElevatedAboveShellCached()
     {
@@ -418,8 +431,47 @@ public static class DragDropPermissionService
 
         StartupElevationAssessment assessment =
             s_cachedStartupElevation ?? AssessStartupElevation();
-        return assessment.Mismatch == ShellIntegrityMismatch.AppAboveShell;
+
+        // DeskCue can be up before Explorer (logon autostart, an elevated scheduled task
+        // on a UAC-off machine). That probe finds no shell process and reads as "shell
+        // unelevated", which would misreport a same-level desktop as AppAboveShell for the
+        // rest of the process: shell-menu file commands rejected, menu items hidden.
+        long now = Environment.TickCount64;
+        if (ShouldReprobeUnknownExplorer(assessment, now, Interlocked.Read(ref s_lastUnknownExplorerProbeTicks)))
+        {
+            Interlocked.Exchange(ref s_lastUnknownExplorerProbeTicks, now);
+            assessment = AssessStartupElevation();
+        }
+
+        return DecideAppAboveShell(assessment);
     }
+
+    // Re-probe cadence for an unresolved shell snapshot; each probe is a process-name lookup.
+    internal const long UnknownExplorerReprobeIntervalMs = 5_000;
+    private static long s_lastUnknownExplorerProbeTicks;
+
+    /// <summary>
+    /// Whether the cached shell snapshot actually found Explorer. False until the first
+    /// successful probe; consumers that persist a decision derived from the snapshot use it
+    /// to know when the decision has to be refreshed.
+    /// </summary>
+    internal static bool IsShellElevationResolvedCached() =>
+        (s_cachedStartupElevation ?? AssessStartupElevation()).ExplorerTokenKnown;
+
+    /// <summary>
+    /// True only for a resolved snapshot: an unresolved one (no Explorer yet) is neither
+    /// confirmed above nor confirmed level, and consumers treat "unresolved" as level.
+    /// </summary>
+    internal static bool DecideAppAboveShell(StartupElevationAssessment assessment) =>
+        assessment.ExplorerTokenKnown &&
+        assessment.Mismatch == ShellIntegrityMismatch.AppAboveShell;
+
+    internal static bool ShouldReprobeUnknownExplorer(
+        StartupElevationAssessment assessment,
+        long nowTicks,
+        long lastProbeTicks) =>
+        !assessment.ExplorerTokenKnown &&
+        nowTicks - lastProbeTicks >= UnknownExplorerReprobeIntervalMs;
 
     public static StartupElevationAssessment AssessStartupElevation()
     {
@@ -436,7 +488,8 @@ public static class DragDropPermissionService
             isExplorerElevated,
             isUacDisabled,
             ComputeCanRelaunchUnelevated(isUacDisabled, isExplorerElevated),
-            DetectBuiltInAdminAccount());
+            DetectBuiltInAdminAccount(),
+            ExplorerTokenKnown: explorerToken.IsElevated.HasValue);
         s_cachedStartupElevation = assessment;
         return assessment;
     }
@@ -718,12 +771,10 @@ public static class DragDropPermissionService
     private const string AwaitParentExitMarkerFileName = ".await-parent-exit.pid";
     private static readonly TimeSpan AwaitParentExitMarkerTtl = TimeSpan.FromSeconds(15);
 
-    // AppsFolder activates a shell item. Neither Explorer COM nor explorer.exe
-    // guarantees app command-line delivery. Only the PID can travel separately.
+    // Explorer may discard AppsFolder arguments. Only the PID can travel separately.
     internal static bool TryActivateAppsFolder(
         string arguments,
         Func<bool> activateViaShell,
-        Func<bool> activateViaExplorer,
         string? rootPathOverride = null)
     {
         string[] tokens = arguments.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
@@ -746,7 +797,7 @@ public static class DragDropPermissionService
         bool activated = false;
         try
         {
-            activated = activateViaShell() || activateViaExplorer();
+            activated = activateViaShell();
             return activated;
         }
         finally
@@ -827,16 +878,13 @@ public static class DragDropPermissionService
     }
 
     /// <summary>
-    /// Relaunches this executable at Explorer's (standard-user) integrity via
-    /// PROC_THREAD_ATTRIBUTE_PARENT_PROCESS (see
-    /// <see cref="DeskCue.Platform.ShellUnelevatedLaunch"/>). When
-    /// <paramref name="additionalArguments"/> is given it is appended to the
-    /// new instance's command line — the launch gate passes
-    /// "--await-parent-exit &lt;pid&gt;" (plus "--startup" for unattended
-    /// launches) so the new instance waits out the elevated holder of the
-    /// single-instance mutex instead of racing it. A failed verified launch
-    /// keeps the current instance alive: plain ShellExecute cannot prove
-    /// de-elevation and must not be reported as a successful replacement.
+    /// Relaunches this executable at Explorer's (standard-user) integrity by
+    /// delegating activation through Explorer's hosted
+    /// <c>IShellDispatch2::ShellExecute</c> COM automation object (see
+    /// <see cref="DeskCue.Platform.PackagedUnelevatedRelaunch"/>). When
+    /// <paramref name="additionalArguments"/> is given it is passed on the
+    /// new instance's command line (or via the short-lived fallback marker when
+    /// <c>shell:AppsFolder\&lt;AUMID&gt;</c> is used on Store builds).
     /// </summary>
     public static bool TryRelaunchAsExplorerUser(string additionalArguments = "") =>
         TryRelaunchAsExplorerUser(AssessStartupElevation(), GetCurrentExePath(), additionalArguments,
@@ -863,19 +911,20 @@ public static class DragDropPermissionService
         if (AppDistributionService.Current.IsMicrosoftStore &&
             AppDistributionService.Current.TryGetPackagedAppUserModelId() is { Length: > 0 } aumid)
         {
-            // Prefer the MSIX AppExecutionAlias (deskcue.exe) when Explorer is
-            // unelevated: launching the alias preserves package identity AND
-            // passes command-line arguments ("--await-parent-exit <pid>") cleanly,
-            // whereas shell:AppsFolder\<AUMID> activation drops CLI arguments.
+            // Prefer the MSIX AppExecutionAlias (deskcue.exe) via Explorer COM
+            // when Explorer is unelevated: launching the alias preserves package
+            // identity AND passes command-line arguments cleanly, whereas
+            // shell:AppsFolder\<AUMID> activation drops CLI arguments.
             if (ShellUnelevatedLaunch.IsShellWindowElevated() == false)
             {
                 foreach (string aliasCandidate in GetPackagedExecutionAliasCandidates(aumid))
                 {
                     if (File.Exists(aliasCandidate) &&
-                        ShellUnelevatedLaunch.TryStartAtShellIntegrity(
+                        PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
                             aliasCandidate,
                             additionalArguments,
-                            App.Log, requireUnelevatedShell: true))
+                            Path.GetDirectoryName(aliasCandidate),
+                            App.Log))
                     {
                         return true;
                     }
@@ -890,20 +939,12 @@ public static class DragDropPermissionService
             return TryActivateAppsFolder(
                 additionalArguments,
                 () => PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
-                    appsFolderTarget, arguments: null, log: App.Log),
-                () => ShellUnelevatedLaunch.TryStartAtShellIntegrity(
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
-                    appsFolderTarget, App.Log, requireUnelevatedShell: true));
+                    appsFolderTarget, arguments: null, log: App.Log));
         }
 
         if (!File.Exists(exePath))
         {
             return false;
-        }
-
-        if (ShellUnelevatedLaunch.TryStartAtShellIntegrity(exePath, additionalArguments, App.Log, requireUnelevatedShell: true))
-        {
-            return true;
         }
 
         // The desktop automation object verifies its owning shell process.
@@ -1066,6 +1107,9 @@ public static class DragDropPermissionService
 
     private const string PerUserRootName = "HKCU";
 
+    internal static RegistryKey? OpenPerUserAppCompatLayersReadOnly() =>
+        OpenPerUserAppCompatLayersKey(writable: false);
+
     /// <summary>
     /// Opens the current user's AppCompat Layers key through HKU\<SID>
     /// instead of HKCU. Same rationale as the Run entry store: explicit user
@@ -1157,6 +1201,11 @@ public static class DragDropPermissionService
             return Text(localizationService, "Settings.AutoStart.WindowsDisabled");
         }
 
+        if (startupState == StartupRegistrationState.DisabledByTaskScheduler)
+        {
+            return Text(localizationService, "Settings.AutoStart.TaskDisabled");
+        }
+
         if (startupState == StartupRegistrationState.Pending)
         {
             return Text(localizationService, "Settings.AutoStart.Pending");
@@ -1164,6 +1213,19 @@ public static class DragDropPermissionService
 
         if (string.IsNullOrWhiteSpace(startupValue))
         {
+            if (startupState == StartupRegistrationState.Enabled)
+            {
+                return Format(
+                    localizationService,
+                    "Settings.DragDropPermission.Status.Normal",
+                    Text(localizationService, "Settings.AutoStart.Title"));
+            }
+
+            if (startupState == StartupRegistrationState.BlockedOrFailed)
+            {
+                return Text(localizationService, "Settings.AutoStart.Failed");
+            }
+
             return Text(localizationService, "Settings.DragDropPermission.Status.StartupDisabled");
         }
 
@@ -1714,8 +1776,7 @@ public static class DragDropPermissionService
 
     private static ProcessTokenSnapshot CreateProcessTokenSnapshot(int processId, string processName, bool? isAdminRole, IntPtr processHandle)
     {
-        bool? isElevated = TryGetTokenElevation(processHandle, out bool elevated) ? elevated : null;
-        string integrity = TryGetIntegrityLevel(processHandle, out string level) ? level : "unknown";
+        var (isElevated, integrity) = Win32Helper.ReadProcessTokenDiagnostics(processHandle);
         return new ProcessTokenSnapshot(processId, processName, isAdminRole, isElevated, integrity, null);
     }
 
@@ -1798,106 +1859,6 @@ public static class DragDropPermissionService
     private static string Format(LocalizationService? localizationService, string key, params object[] args)
     {
         return localizationService?.Format(key, args) ?? LocalizationService.DefaultFormat(key, args);
-    }
-
-    private static bool TryGetTokenElevation(IntPtr processHandle, out bool isElevated)
-    {
-        isElevated = false;
-        if (!DragDropPermissionNativeMethods.OpenProcessToken(processHandle, TokenQuery, out IntPtr tokenHandle))
-        {
-            return false;
-        }
-
-        try
-        {
-            int length = Marshal.SizeOf<DragDropPermissionNativeMethods.TokenElevation>();
-            IntPtr buffer = Marshal.AllocHGlobal(length);
-            try
-            {
-                if (!DragDropPermissionNativeMethods.GetTokenInformation(tokenHandle, DragDropPermissionNativeMethods.TokenInformationClass.TokenElevation, buffer, length, out _))
-                {
-                    return false;
-                }
-
-                var elevation = Marshal.PtrToStructure<DragDropPermissionNativeMethods.TokenElevation>(buffer);
-                isElevated = elevation.TokenIsElevated != 0;
-                return true;
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
-        }
-        finally
-        {
-            DragDropPermissionNativeMethods.CloseHandle(tokenHandle);
-        }
-    }
-
-    private static bool TryGetIntegrityLevel(IntPtr processHandle, out string level)
-    {
-        level = string.Empty;
-        if (!DragDropPermissionNativeMethods.OpenProcessToken(processHandle, TokenQuery, out IntPtr tokenHandle))
-        {
-            return false;
-        }
-
-        try
-        {
-            _ = DragDropPermissionNativeMethods.GetTokenInformation(tokenHandle, DragDropPermissionNativeMethods.TokenInformationClass.TokenIntegrityLevel, IntPtr.Zero, 0, out int length);
-            if (length <= 0)
-            {
-                return false;
-            }
-
-            IntPtr buffer = Marshal.AllocHGlobal(length);
-            try
-            {
-                if (!DragDropPermissionNativeMethods.GetTokenInformation(tokenHandle, DragDropPermissionNativeMethods.TokenInformationClass.TokenIntegrityLevel, buffer, length, out _))
-                {
-                    return false;
-                }
-
-                var label = Marshal.PtrToStructure<DragDropPermissionNativeMethods.TokenMandatoryLabel>(buffer);
-                IntPtr subAuthorityCount = DragDropPermissionNativeMethods.GetSidSubAuthorityCount(label.Label.Sid);
-                if (subAuthorityCount == IntPtr.Zero)
-                {
-                    return false;
-                }
-
-                byte count = Marshal.ReadByte(subAuthorityCount);
-                if (count == 0)
-                {
-                    return false;
-                }
-
-                IntPtr integrityRidPointer = DragDropPermissionNativeMethods.GetSidSubAuthority(label.Label.Sid, (uint)(count - 1));
-                int integrityRid = Marshal.ReadInt32(integrityRidPointer);
-                level = FormatIntegrityLevel(integrityRid);
-                return true;
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
-        }
-        finally
-        {
-            DragDropPermissionNativeMethods.CloseHandle(tokenHandle);
-        }
-    }
-
-    private static string FormatIntegrityLevel(int integrityRid)
-    {
-        return integrityRid switch
-        {
-            < SecurityMandatoryLowRid => $"Untrusted(0x{integrityRid:X})",
-            < SecurityMandatoryMediumRid => $"Low(0x{integrityRid:X})",
-            < SecurityMandatoryHighRid => $"Medium(0x{integrityRid:X})",
-            < SecurityMandatorySystemRid => $"High(0x{integrityRid:X})",
-            < SecurityMandatoryProtectedProcessRid => $"System(0x{integrityRid:X})",
-            _ => $"Protected(0x{integrityRid:X})"
-        };
     }
 
     private sealed record ProcessTokenSnapshot(

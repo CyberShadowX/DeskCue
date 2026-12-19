@@ -33,26 +33,19 @@ public static partial class Win32Helper
     public const int QueryUserNotificationStateRunningD3dFullScreen = 3;
     public const int QueryUserNotificationStatePresentationMode = 4;
 
+    public static bool IsFullscreenAppActive() => GetFullscreenActivity() != ShellFullscreenActivity.None;
 
-
-    /// <summary>
-    /// True while a fullscreen-exclusive app (game) or presentation mode owns
-    /// the screen. Used to park topology restores (resolution flips from
-    /// fullscreen games must not reshuffle widgets, spec S13).
-    /// </summary>
-    public static bool IsFullscreenAppActive()
+    internal static ShellFullscreenActivity GetFullscreenActivity()
     {
         try
         {
-            return SHQueryUserNotificationState(out int state) == 0 &&
-                   state is QueryUserNotificationStateBusy or
-                       QueryUserNotificationStateRunningD3dFullScreen or
-                       QueryUserNotificationStatePresentationMode;
+            return SHQueryUserNotificationState(out int state) == 0
+                ? ClassifyFullscreenActivity(state)
+                : ShellFullscreenActivity.None;
         }
-        catch (Exception ex) when (
-            ex is DllNotFoundException or EntryPointNotFoundException)
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
-            return false;
+            return ShellFullscreenActivity.None;
         }
     }
 
@@ -218,6 +211,7 @@ public static partial class Win32Helper
     public const uint SWP_NOREDRAW = 0x0008;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_SHOWWINDOW = 0x0040;
+    public const uint SWP_HIDEWINDOW = 0x0080;
     public const uint SWP_NOCOPYBITS = 0x0100;
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_NOOWNERZORDER = 0x0200;
@@ -2559,13 +2553,14 @@ public static partial class Win32Helper
     }
 
     private const uint WmEraseBkgnd = 0x0014;
-    private const uint WmDwmCompositionChanged = 0x031E;
+    internal const uint WmDwmCompositionChanged = 0x031E;
     private const int BlackBrushStockObject = 4;
     private const uint DwmBbEnable = 0x00000001;
     private const uint DwmBbBlurRegion = 0x00000002;
     private static readonly UIntPtr TransparentWindowHostSubclassId = new(0xDDB6);
     private static readonly object s_transparentHostGate = new();
     private static readonly HashSet<IntPtr> s_transparentHostWindows = [];
+    private static readonly HashSet<IntPtr> s_failedTransparentHostAlpha = [];
     private static readonly SubclassProc s_transparentWindowHostSubclassProc =
         CallbackDepth.WrapSubclassProc(TransparentWindowHostSubclassProc);
 
@@ -2638,6 +2633,7 @@ public static partial class Win32Helper
         lock (s_transparentHostGate)
         {
             wasInstalled = s_transparentHostWindows.Remove(hWnd);
+            s_failedTransparentHostAlpha.Remove(hWnd);
         }
 
         if (!IsWindow(hWnd))
@@ -2666,6 +2662,14 @@ public static partial class Win32Helper
         lock (s_transparentHostGate)
         {
             return s_transparentHostWindows.Contains(hWnd);
+        }
+    }
+
+    internal static bool IsTransparentWindowHostReady(IntPtr hWnd)
+    {
+        lock (s_transparentHostGate)
+        {
+            return s_transparentHostWindows.Contains(hWnd) && !s_failedTransparentHostAlpha.Contains(hWnd);
         }
     }
 
@@ -2705,7 +2709,24 @@ public static partial class Win32Helper
                     hRgnBlur = region,
                     fTransitionOnMaximized = 0
                 };
-                _ = MonitorAndBackdropInterop.DwmEnableBlurBehindWindow(hWnd, ref blurBehind);
+                int hr = MonitorAndBackdropInterop.DwmEnableBlurBehindWindow(hWnd, ref blurBehind);
+                bool firstFailure = false;
+                lock (s_transparentHostGate)
+                {
+                    if (hr < 0 && s_transparentHostWindows.Contains(hWnd))
+                    {
+                        firstFailure = s_failedTransparentHostAlpha.Add(hWnd);
+                    }
+                    else
+                    {
+                        s_failedTransparentHostAlpha.Remove(hWnd);
+                    }
+                }
+
+                if (firstFailure)
+                {
+                    App.Log($"[Backdrop] DWM transparent host failed hwnd=0x{hWnd:X} HR=0x{hr:X8}");
+                }
             }
             finally
             {
@@ -2769,6 +2790,7 @@ public static partial class Win32Helper
                     lock (s_transparentHostGate)
                     {
                         s_transparentHostWindows.Remove(hWnd);
+                        s_failedTransparentHostAlpha.Remove(hWnd);
                     }
 
                     _ = RemoveWindowSubclass(
@@ -3214,95 +3236,6 @@ public static partial class Win32Helper
         var snapshot = new ProcessElevationSnapshot(isElevated, integrityRid);
         Volatile.Write(ref s_cachedCurrentProcessElevation, snapshot);
         return snapshot;
-    }
-
-    private static bool TryReadProcessElevationSnapshot(
-        IntPtr processHandle,
-        out bool isElevated,
-        out int integrityRid,
-        out int win32Error)
-    {
-        isElevated = false;
-        integrityRid = 0;
-        win32Error = 0;
-
-        const uint TokenQuery = 0x0008;
-        if (!DragDropPermissionNativeMethods.OpenProcessToken(processHandle, TokenQuery, out IntPtr tokenHandle))
-        {
-            win32Error = Marshal.GetLastWin32Error();
-            return false;
-        }
-
-        try
-        {
-            int elevationSize = Marshal.SizeOf<DragDropPermissionNativeMethods.TokenElevation>();
-            IntPtr elevationBuffer = Marshal.AllocHGlobal(elevationSize);
-            try
-            {
-                if (!DragDropPermissionNativeMethods.GetTokenInformation(
-                        tokenHandle,
-                        DragDropPermissionNativeMethods.TokenInformationClass.TokenElevation,
-                        elevationBuffer,
-                        elevationSize,
-                        out _))
-                {
-                    win32Error = Marshal.GetLastWin32Error();
-                    return false;
-                }
-
-                var elevation = Marshal.PtrToStructure<DragDropPermissionNativeMethods.TokenElevation>(elevationBuffer);
-                isElevated = elevation.TokenIsElevated != 0;
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(elevationBuffer);
-            }
-
-            _ = DragDropPermissionNativeMethods.GetTokenInformation(
-                tokenHandle,
-                DragDropPermissionNativeMethods.TokenInformationClass.TokenIntegrityLevel,
-                IntPtr.Zero,
-                0,
-                out int labelLength);
-            if (labelLength > 0)
-            {
-                IntPtr labelBuffer = Marshal.AllocHGlobal(labelLength);
-                try
-                {
-                    if (DragDropPermissionNativeMethods.GetTokenInformation(
-                            tokenHandle,
-                            DragDropPermissionNativeMethods.TokenInformationClass.TokenIntegrityLevel,
-                            labelBuffer,
-                            labelLength,
-                            out _))
-                    {
-                        var label = Marshal.PtrToStructure<DragDropPermissionNativeMethods.TokenMandatoryLabel>(labelBuffer);
-                        IntPtr subCountPtr = DragDropPermissionNativeMethods.GetSidSubAuthorityCount(label.Label.Sid);
-                        if (subCountPtr != IntPtr.Zero)
-                        {
-                            byte count = Marshal.ReadByte(subCountPtr);
-                            if (count > 0)
-                            {
-                                IntPtr ridPtr = DragDropPermissionNativeMethods.GetSidSubAuthority(
-                                    label.Label.Sid,
-                                    (uint)(count - 1));
-                                integrityRid = Marshal.ReadInt32(ridPtr);
-                            }
-                        }
-                    }
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(labelBuffer);
-                }
-            }
-
-            return true;
-        }
-        finally
-        {
-            DragDropPermissionNativeMethods.CloseHandle(tokenHandle);
-        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -3844,7 +3777,6 @@ public static partial class Win32Helper
                 $"{explorerLaunchError ?? "unknown error"}. Falling back to local ShellExecuteEx.");
         }
 
-        using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
         LocalShellExecuteCompletionMarker pendingLocalLaunch =
             WatchPendingLocalShellExecute(effectivePath);
 
@@ -3866,9 +3798,8 @@ public static partial class Win32Helper
                 Directory = string.IsNullOrWhiteSpace(directory) ? null : directory,
                 Show = 1 // SW_SHOWNORMAL
             };
-            if (!ElevatedLaunchNativeMethods.ShellExecuteEx(ref executeInfo))
+            if (!IsolatedShellLaunch.Execute(ref executeInfo, out int errorCode))
             {
-                int errorCode = Marshal.GetLastWin32Error();
                 if (errorCode == 1223) // ERROR_CANCELLED (e.g. user dismissed UAC/SmartScreen)
                 {
                     pendingLocalLaunch.MarkCompleted();
@@ -3931,7 +3862,6 @@ public static partial class Win32Helper
         string workingDirectory,
         out ShellLaunchOutcome outcome)
     {
-        using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
         LocalShellExecuteCompletionMarker pendingLocalLaunch =
             WatchPendingLocalShellExecute(path);
 
@@ -3953,9 +3883,8 @@ public static partial class Win32Helper
                 Directory = effectiveWorkingDir,
                 Show = 1 // SW_SHOWNORMAL
             };
-            if (!ElevatedLaunchNativeMethods.ShellExecuteEx(ref executeInfo))
+            if (!IsolatedShellLaunch.Execute(ref executeInfo, out int errorCode))
             {
-                int errorCode = Marshal.GetLastWin32Error();
                 if (errorCode == 1223) // ERROR_CANCELLED
                 {
                     pendingLocalLaunch.MarkCompleted();
@@ -3979,22 +3908,6 @@ public static partial class Win32Helper
             outcome = ShellLaunchOutcome.Failed;
             return outcome;
         }
-    }
-
-    /// <summary>
-    /// ELECTRON_RUN_AS_NODE=1 makes any Electron-based default handler (MarkText,
-    /// VS Code, Obsidian, ...) run as a plain Node.js process and crash trying to
-    /// execute the target file as a script. Explorer doesn't carry this variable, so
-    /// double-clicking there works; a process launched from developer tooling that
-    /// sets it (e.g., an Electron-based host shell) would otherwise break opening
-    /// such files. UseShellExecute=true cannot set a custom env block, so temporarily
-    /// clear it from this process's environment and restore it on disposal, so the
-    /// child behaves like it does from Explorer. Returns null when the variable is
-    /// not set.
-    /// </summary>
-    private static IDisposable? SuppressElectronRunAsNodeForChildLaunch()
-    {
-        return DeskCue.Services.ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope();
     }
 
     private const int LocalShellExecutePendingLogSeconds = 15;
@@ -4050,6 +3963,7 @@ public static partial class Win32Helper
         // the user can pick an app instead of getting a silent no-op. A user
         // dismissal returns S_OK on current Windows, so it is reported as
         // handled: no reliable cancellation signal exists.
+        if (IsolatedShellLaunch.ChooseApp(ownerWindow, path) is bool handled) return handled;
         int hResult;
         fixed (char* filePtr = path)
         {
@@ -4103,7 +4017,6 @@ public static partial class Win32Helper
         string? verb,
         out ShellLaunchOutcome outcome)
     {
-        using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
         LocalShellExecuteCompletionMarker pendingLocalLaunch =
             WatchPendingLocalShellExecute(path);
 
@@ -4122,9 +4035,8 @@ public static partial class Win32Helper
                 Directory = effectiveWorkingDir,
                 Show = 1 // SW_SHOWNORMAL
             };
-            if (!ElevatedLaunchNativeMethods.ShellExecuteEx(ref executeInfo))
+            if (!IsolatedShellLaunch.Execute(ref executeInfo, out int errorCode))
             {
-                int errorCode = Marshal.GetLastWin32Error();
                 if (errorCode == 1223) // ERROR_CANCELLED
                 {
                     pendingLocalLaunch.MarkCompleted();
@@ -4222,7 +4134,6 @@ public static partial class Win32Helper
         string arguments = selectTarget
             ? $"/select,\"{resolvedPath}\""
             : $"\"{resolvedPath}\"";
-        using IDisposable? electronRunAsNodeScope = SuppressElectronRunAsNodeForChildLaunch();
         _ = AllowSetForegroundWindow(uint.MaxValue);
         var result = ShellExecute(
             IntPtr.Zero,

@@ -25,8 +25,7 @@ internal static class ActiveDeskCueDragRegistry
         bool fromStackPopover,
         DateTime registeredAtUtc,
         string? sourceStackKey = null,
-        string? stackReorderKey = null,
-        bool isNativeShellDrag = false)
+        string? stackReorderKey = null)
     {
         public string SessionId { get; } = sessionId;
         public string WidgetId { get; } = widgetId;
@@ -35,7 +34,6 @@ internal static class ActiveDeskCueDragRegistry
         public DateTime RegisteredAtUtc { get; } = registeredAtUtc;
         public string? SourceStackKey { get; } = sourceStackKey;
         public string? StackReorderKey { get; } = stackReorderKey;
-        public bool IsNativeShellDrag { get; } = isNativeShellDrag;
         public string? ClaimedByTargetWidgetId { get; set; }
     }
 
@@ -44,8 +42,7 @@ internal static class ActiveDeskCueDragRegistry
         string WidgetId,
         bool FromStackPopover,
         string? SourceStackKey,
-        string? StackReorderKey,
-        bool IsNativeShellDrag);
+        string? StackReorderKey);
 
     internal static void Begin(
         string sessionId,
@@ -55,8 +52,7 @@ internal static class ActiveDeskCueDragRegistry
         DateTime? utcNow = null,
         IReadOnlyCollection<string>? physicalPaths = null,
         string? sourceStackKey = null,
-        string? stackReorderKey = null,
-        bool isNativeShellDrag = false)
+        string? stackReorderKey = null)
     {
         var normalized = paths
             .Where(path => !string.IsNullOrWhiteSpace(path))
@@ -104,8 +100,7 @@ internal static class ActiveDeskCueDragRegistry
                 fromStackPopover,
                 now,
                 sourceStackKey,
-                stackReorderKey,
-                isNativeShellDrag));
+                stackReorderKey));
         }
     }
 
@@ -138,7 +133,7 @@ internal static class ActiveDeskCueDragRegistry
     /// <summary>
     /// Synchronously marks an in-flight DeskCue drag session as claimed by a
     /// DeskCue <c>IDropTarget</c> (main widget surface or stack popover) while
-    /// <c>SHDoDragDrop</c> is still on the stack, so the source completion frame
+    /// the drag is still active, so the source completion frame
     /// does not treat the drop as an external Explorer/third-party transfer.
     /// </summary>
     internal static void MarkClaimedByDeskCueDropTarget(
@@ -197,54 +192,6 @@ internal static class ActiveDeskCueDragRegistry
         }
     }
 
-    internal static bool HasActiveNativeShellDrag
-    {
-        get
-        {
-            DateTime now = DateTime.UtcNow;
-            lock (Gate)
-            {
-                Active.RemoveAll(
-                    entry => now - entry.RegisteredAtUtc > EntryLifetime);
-                for (int i = 0; i < Active.Count; i++)
-                {
-                    if (Active[i].IsNativeShellDrag)
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-        }
-    }
-
-    internal static bool IsActiveNativeShellDragFromWidget(string? widgetId)
-    {
-        if (string.IsNullOrWhiteSpace(widgetId))
-        {
-            return false;
-        }
-
-        DateTime now = DateTime.UtcNow;
-        lock (Gate)
-        {
-            Active.RemoveAll(
-                entry => now - entry.RegisteredAtUtc > EntryLifetime);
-            for (int i = 0; i < Active.Count; i++)
-            {
-                Entry entry = Active[i];
-                if (entry.IsNativeShellDrag &&
-                    string.Equals(entry.WidgetId, widgetId, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-    }
-
     /// <summary>
     /// True when every dropped path belongs to one in-flight DeskCue drag —
     /// i.e. the payload is DeskCue's own file drag and not an Explorer or
@@ -284,6 +231,25 @@ internal static class ActiveDeskCueDragRegistry
         paths is { Count: > 0 } &&
         TryMatchDetailed(paths, out MatchedDragEntry matched, utcNow) &&
         !string.IsNullOrWhiteSpace(matched.StackReorderKey);
+
+    internal static bool HasActiveDragForWidget(
+        string? widgetId,
+        DateTime? utcNow = null)
+    {
+        if (string.IsNullOrWhiteSpace(widgetId))
+        {
+            return false;
+        }
+
+        DateTime now = utcNow ?? DateTime.UtcNow;
+        lock (Gate)
+        {
+            Active.RemoveAll(
+                entry => now - entry.RegisteredAtUtc > EntryLifetime);
+            return Active.Any(entry =>
+                string.Equals(entry.WidgetId, widgetId, StringComparison.Ordinal));
+        }
+    }
 
     internal static bool TryMatchDetailed(
         IReadOnlyCollection<string> paths,
@@ -332,8 +298,7 @@ internal static class ActiveDeskCueDragRegistry
                         entry.WidgetId,
                         entry.FromStackPopover,
                         entry.SourceStackKey,
-                        entry.StackReorderKey,
-                        entry.IsNativeShellDrag);
+                        entry.StackReorderKey);
                     return true;
                 }
             }

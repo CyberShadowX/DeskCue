@@ -12,6 +12,30 @@ public sealed class DeskCueDiagnosticsBundleServiceTests : IDisposable
         Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public async Task ExportIncludesOnlyBoundedRecoveryEvidenceAndNeverDumpContentsOrNames()
+    {
+        string dir = Directory.CreateDirectory(Path.Combine(_temporaryRoot, "CrashDumps")).FullName;
+        for (int i = 100; i < 107; i++)
+            await File.WriteAllTextAsync(Path.Combine(dir, $"DeskCue.exe.{i}.dmp"), "PRIVATE-DATA");
+        await File.WriteAllTextAsync(Path.Combine(dir, "DeskCue.exe.customer-name.dmp"), "OTHER");
+        await File.WriteAllTextAsync(Path.Combine(dir, "Other.exe.123.dmp"), "OTHER");
+        await File.WriteAllTextAsync(Path.Combine(_temporaryRoot, "DeskCue.Crash.log"),
+            "pid=105 exit=0xC000027B recovery=started\nstep=Write hr=0x800401D0");
+        string logPath = Path.Combine(_temporaryRoot, "DeskCue.log");
+        await File.WriteAllTextAsync(logPath, "startup");
+        string archivePath = await new DeskCueDiagnosticsBundleService().ExportAsync(_temporaryRoot, CreateSnapshot(), logPath);
+        using var archive = ZipFile.OpenRead(archivePath);
+        Assert.DoesNotContain(archive.Entries, entry => entry.FullName.EndsWith(".dmp", StringComparison.OrdinalIgnoreCase));
+        string metadata = await ReadEntryAsync(archive, "crash-dump-metadata.txt");
+        Assert.Equal(5, metadata.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
+        Assert.DoesNotContain("PRIVATE-DATA", metadata);
+        Assert.DoesNotContain("customer-name", metadata);
+        Assert.DoesNotContain(_temporaryRoot, metadata);
+        Assert.DoesNotContain("pid=123", metadata);
+        Assert.Contains("0x800401D0", await ReadEntryAsync(archive, "DeskCue.Crash-sanitized.log"));
+    }
+
+    [Fact]
     public async Task ExportAsync_CreatesNarrowSanitizedSupportArchive()
     {
         Directory.CreateDirectory(_temporaryRoot);
@@ -286,6 +310,273 @@ public sealed class DeskCueDiagnosticsBundleServiceTests : IDisposable
         using System.Text.Json.JsonDocument parsed = System.Text.Json.JsonDocument.Parse(sanitized);
         Assert.Equal(0, parsed.RootElement.GetProperty("entries").GetArrayLength());
         Assert.DoesNotContain("sk-1234567890abcdef123456", sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExportAsync_RespectsIncludeStudioRecentContextFlag_AndUpdatesReadme()
+    {
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskCue.log");
+        string studioCacheDir = Path.Combine(_temporaryRoot, "data", "cache");
+        Directory.CreateDirectory(studioCacheDir);
+        string studioArchivePath = Path.Combine(studioCacheDir, "studio-ai-recent.json");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        await File.WriteAllTextAsync(
+            studioArchivePath,
+            """{"schemaVersion":1,"entries":[{"entryId":"e1","userPrompt":"Build a clock"}]}""");
+
+        var service = new DeskCueDiagnosticsBundleService();
+
+        string outWithDir = Path.Combine(_temporaryRoot, "out-with");
+        string outWithoutDir = Path.Combine(_temporaryRoot, "out-without");
+
+        string zipWith = await service.ExportAsync(outWithDir, CreateSnapshot(), logPath, includeStudioRecentContext: true);
+        using (ZipArchive archiveWith = ZipFile.OpenRead(zipWith))
+        {
+            Assert.Contains(archiveWith.Entries, e => e.FullName == "studio-ai-recent.json");
+            string readmeWith = await ReadEntryAsync(archiveWith, "README.txt");
+            Assert.Contains("studio-ai-recent.json", readmeWith, StringComparison.Ordinal);
+        }
+
+        string zipWithout = await service.ExportAsync(outWithoutDir, CreateSnapshot(), logPath, includeStudioRecentContext: false);
+        using (ZipArchive archiveWithout = ZipFile.OpenRead(zipWithout))
+        {
+            Assert.DoesNotContain(archiveWithout.Entries, e => e.FullName == "studio-ai-recent.json");
+            string readmeWithout = await ReadEntryAsync(archiveWithout, "README.txt");
+            Assert.Contains("excluded", readmeWithout, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task ExportAsync_IncludesUpToTwoMostRecentSanitizedInnoInstallerLogs()
+    {
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskCue.log");
+        string updatesDir = Path.Combine(_temporaryRoot, "updates");
+        Directory.CreateDirectory(updatesDir);
+        string userName = Environment.UserName;
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+
+        string oldestLog = Path.Combine(updatesDir, "installer-1.6.0.log");
+        string prevLog = Path.Combine(updatesDir, "installer-1.6.1.log");
+        string latestLog = Path.Combine(updatesDir, "installer-1.6.3.log");
+
+        await File.WriteAllTextAsync(oldestLog, "Oldest installer log should be capped out.\n");
+        File.SetLastWriteTimeUtc(oldestLog, new DateTime(2026, 11, 1, 10, 0, 0, DateTimeKind.Utc));
+
+        await File.WriteAllTextAsync(
+            prevLog,
+            $"2026-11-28 12:00:00.000   Dest filename: C:\\Users\\{userName}\\AppData\\Local\\Programs\\DeskCue\\DeskCue.exe\n");
+        File.SetLastWriteTimeUtc(prevLog, new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc));
+
+        await File.WriteAllTextAsync(
+            latestLog,
+            $"2026-12-01 15:00:00.000   Setup command line: /SL5=\"$10000\" /DIR=\"C:\\Users\\{userName}\\DeskCue\" /LOG=\"C:\\Users\\{userName}\\AppData\\Local\\DeskCue\\updates\\installer-1.6.3.log\"\n" +
+            "2026-12-01 15:00:02.000   Installation process succeeded.\n");
+        File.SetLastWriteTimeUtc(latestLog, new DateTime(2026, 12, 1, 15, 0, 0, DateTimeKind.Utc));
+
+        var service = new DeskCueDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, CreateSnapshot(), logPath);
+
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        Assert.Contains(archive.Entries, e => e.FullName == "installer-latest-sanitized.log");
+        Assert.Contains(archive.Entries, e => e.FullName == "installer-previous-sanitized.log");
+        Assert.Equal(2, archive.Entries.Count(e => e.FullName.StartsWith("installer-", StringComparison.Ordinal)));
+
+        string latestSanitized = await ReadEntryAsync(archive, "installer-latest-sanitized.log");
+        Assert.Contains("Installation process succeeded.", latestSanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain(userName, latestSanitized, StringComparison.OrdinalIgnoreCase);
+
+        string prevSanitized = await ReadEntryAsync(archive, "installer-previous-sanitized.log");
+        Assert.DoesNotContain(userName, prevSanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Oldest installer log", prevSanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SanitizeLog_RedactsInnoSetupSpacedPathsAndPreservesProtocolDeepLinkOverShellQueueWakeup()
+    {
+        string innoSample =
+            "2026-12-01 15:00:00.000   Original Setup EXE: C:\\Users\\John Smith\\Downloads\\DeskCue_Setup_1.6.3_x64.exe\r\n" +
+            "2026-12-01 15:00:01.000   Creating directory: C:\\Users\\张三\\AppData\\Local\\Programs\\DeskCue\r\n" +
+            "2026-12-01 15:00:02.000   Dest filename: D:\\Private Projects\\Client Alpha\\DeskCue\\DeskCue.exe\r\n";
+
+        string sanitized = DeskCueDiagnosticsBundleService.SanitizeLog(innoSample);
+        Assert.DoesNotContain("John Smith", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("张三", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("Client Alpha", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Original Setup EXE: <PATH>", sanitized, StringComparison.Ordinal);
+        Assert.Contains("Dest filename: <PATH>", sanitized, StringComparison.Ordinal);
+
+        Assert.True(DeskCueProtocolActivationService.TryParseProtocolUri(
+            "deskcue://shell-queue",
+            out DeskCueProtocolIntent? shellQueueIntent,
+            out _));
+        Assert.NotNull(shellQueueIntent);
+        Assert.Equal(DeskCueProtocolAction.BackgroundStartup, shellQueueIntent.Action);
+        Assert.False(StartupLaunchPolicy.IsStartupLaunch(["deskcue://shell-queue"]));
+        Assert.True(StartupLaunchPolicy.IsStartupLaunch(["deskcue://startup"]));
+    }
+
+    [Fact]
+    public async Task CodeIntegrityAndSmartAppControlDiagnostics_FormatStatesAndSerializeInBundle()
+    {
+        Assert.Equal("NotPresent", DeskCueDiagnosticsBundleService.FormatSmartAppControlPolicyState(null));
+        Assert.Equal("Off", DeskCueDiagnosticsBundleService.FormatSmartAppControlPolicyState(0));
+        Assert.Equal("Enforcement", DeskCueDiagnosticsBundleService.FormatSmartAppControlPolicyState(1));
+        Assert.Equal("Evaluation", DeskCueDiagnosticsBundleService.FormatSmartAppControlPolicyState(2));
+        Assert.Equal("Enforcement", DeskCueDiagnosticsBundleService.FormatSmartAppControlPolicyState("1"));
+        Assert.Equal("Unknown(9)", DeskCueDiagnosticsBundleService.FormatSmartAppControlPolicyState(9));
+
+        Directory.CreateDirectory(_temporaryRoot);
+        string unsignedDummy = Path.Combine(_temporaryRoot, "DummyUnsigned.exe");
+        await File.WriteAllBytesAsync(unsignedDummy, "MZ-unsigned"u8.ToArray());
+
+        DeskCueCodeIntegrityDiagnostic unsignedDiag =
+            DeskCueDiagnosticsBundleService.CaptureCodeIntegrityDiagnosticSafe(unsignedDummy);
+        Assert.Equal("Unsigned", unsignedDiag.ExecutableSignatureStatus);
+        Assert.False(unsignedDiag.IsTrustedOfficialRelease);
+
+        string uacReport = DeskCue.App.GetUacPolicyReport();
+        Assert.Contains("SmartAppControl=", uacReport, StringComparison.Ordinal);
+        Assert.Contains("ExecutableSignature=", uacReport, StringComparison.Ordinal);
+
+        string logPath = Path.Combine(_temporaryRoot, "DeskCue.log");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        var snapshotWithCodeIntegrity = CreateSnapshot() with
+        {
+            CodeIntegrity = new DeskCueCodeIntegrityDiagnostic(
+                ExecutableSignatureStatus: "Valid",
+                IsTrustedOfficialRelease: true,
+                SignerCommonName: "CyberShadowX",
+                SmartAppControlState: "Enforcement")
+        };
+
+        var service = new DeskCueDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, snapshotWithCodeIntegrity, logPath);
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        string diagnosticsJson = await ReadEntryAsync(archive, "diagnostics.json");
+        Assert.Contains("\"codeIntegrity\":", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"executableSignatureStatus\": \"Valid\"", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"signerCommonName\": \"CyberShadowX\"", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"smartAppControlState\": \"Enforcement\"", diagnosticsJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HotkeyDiagnostics_CarryUIAccessRelayFields()
+    {
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskCue.log");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        var snapshot = CreateSnapshot() with
+        {
+            SchemaVersion = DeskCueDiagnosticsBundleService.CurrentSchemaVersion,
+            Hotkeys = CreateSnapshot().Hotkeys with
+            {
+                UsesUIAccessRelay = true,
+                IsUIAccessActive = true,
+                LastRelayFailureReason = "helper-exit:11"
+            }
+        };
+
+        var service = new DeskCueDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, snapshot, logPath);
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        string diagnosticsJson = await ReadEntryAsync(archive, "diagnostics.json");
+        Assert.Contains("\"usesUIAccessRelay\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"isUIAccessActive\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"lastRelayFailureReason\": \"helper-exit:11\"", diagnosticsJson, StringComparison.Ordinal);
+
+        // Positional constructions written before the fields existed keep compiling and
+        // read as "no relay information".
+        var legacy = new DeskCueHotkeyDiagnostic(false, false, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, false, false, false, 0, 0);
+        Assert.False(legacy.UsesUIAccessRelay);
+        Assert.False(legacy.IsUIAccessActive);
+        Assert.Null(legacy.LastRelayFailureReason);
+    }
+
+    [Fact]
+    public async Task WidgetHostDiagnostics_CarryNativeLayerFactsInSchema13()
+    {
+        Assert.Equal(16, DeskCueDiagnosticsBundleService.CurrentSchemaVersion);
+
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskCue.log");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        DeskCueWidgetManagerDiagnostic manager = DeskCueWidgetManagerDiagnostic.Empty with
+        {
+            DesktopHostTopMost = true,
+            Hosts =
+            [
+                new DeskCueWidgetHostDiagnostic(
+                    1,
+                    WidgetKind.Weather,
+                    "weather",
+                    true,
+                    true,
+                    false,
+                    true,
+                    false,
+                    null,
+                    new DeskCueDiagnosticRect(1825, 38, 719, 65),
+                    new DeskCueDiagnosticRect(1825, 38, 719, 65))
+                with
+                {
+                    NativeVisible = false,
+                    DesktopOwned = true,
+                    TopMost = true
+                }
+            ]
+        };
+        var snapshot = CreateSnapshot() with
+        {
+            SchemaVersion = DeskCueDiagnosticsBundleService.CurrentSchemaVersion,
+            MusicPlayback = new MusicPlaybackDiagnostic(0, 0, 0, 0,
+                [new(DateTimeOffset.UnixEpoch, "full", 37, MusicPlaybackState.Playing, 0, 0, null, 9, 0, false)]),
+            Settings = CreateSnapshot().Settings with { VerboseLogEnabled = true },
+            WidgetManager = manager
+        };
+
+        var service = new DeskCueDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, snapshot, logPath);
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        string diagnosticsJson = await ReadEntryAsync(archive, "diagnostics.json");
+        Assert.Contains($"\"schemaVersion\": {DeskCueDiagnosticsBundleService.CurrentSchemaVersion}", diagnosticsJson, StringComparison.Ordinal);
+        using var document = System.Text.Json.JsonDocument.Parse(diagnosticsJson);
+        var music = document.RootElement.GetProperty("musicPlayback");
+        Assert.Equal(0, music.GetProperty("openCaptureStreams").GetInt32());
+        Assert.Equal(0, music.GetProperty("captureWorkers").GetInt32());
+        Assert.Equal(0, music.GetProperty("spectrumSubscriptions").GetInt32());
+        Assert.Equal(0, music.GetProperty("spectrumFrameTimers").GetInt32());
+        var sample = Assert.Single(music.GetProperty("recentSamples").EnumerateArray());
+        Assert.Equal(9, sample.GetProperty("previousDisplaySeconds").GetDouble());
+        Assert.Equal(0, sample.GetProperty("displaySeconds").GetDouble());
+        Assert.False(sample.GetProperty("hasPlayableMedia").GetBoolean());
+        Assert.Contains("\"nativeVisible\": false", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"desktopOwned\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"topMost\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"desktopHostTopMost\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"verboseLogEnabled\": true", diagnosticsJson, StringComparison.Ordinal);
+
+        // Positional constructions written before the fields existed keep
+        // compiling and read as "no native layer information".
+        var legacyHost = new DeskCueWidgetHostDiagnostic(
+            2,
+            WidgetKind.Weather,
+            "weather",
+            false,
+            true,
+            false,
+            false,
+            false,
+            null,
+            new DeskCueDiagnosticRect(0, 0, 1, 1),
+            new DeskCueDiagnosticRect(0, 0, 1, 1));
+        Assert.True(legacyHost.NativeVisible);
+        Assert.False(legacyHost.DesktopOwned);
+        Assert.False(legacyHost.TopMost);
+        Assert.False(legacyHost.Cloaked);
+        Assert.False(DeskCueWidgetManagerDiagnostic.Empty.DesktopHostTopMost);
+        Assert.False(CreateSnapshot().Settings.VerboseLogEnabled);
     }
 
     private static DeskCueDiagnosticSnapshot CreateSnapshot()

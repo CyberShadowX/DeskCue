@@ -259,9 +259,9 @@ public sealed class WidgetTitleIconCustomizationTests : IDisposable
     public void TheWidgetMenu_ExposesTheIconCustomizer()
     {
         Assert.Contains(
-            "Widget.CustomIcon.MenuLabel",
+            "QuickSettings.TitleIcon",
             File.ReadAllText(TestPaths.FromRepository(
-                "src/DeskCue/Views/ContentWidgetWindow.Commands.cs")),
+                "src/DeskCue/Views/ContentWidgetWindow.AppearancePanel.cs")),
             StringComparison.Ordinal);
     }
 

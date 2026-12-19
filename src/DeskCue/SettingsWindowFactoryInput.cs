@@ -61,7 +61,8 @@ internal sealed record SettingsWindowFactoryInput(
                 FeatureWidgetsSettings,
                 T,
                 Format,
-                ex => ReportError("[WeatherSettings] Update failed:", ex)),
+                ex => ReportError("[WeatherSettings] Update failed:", ex),
+                () => new WeatherPlaceBook(SettingsService).DefaultName(LocalizationService.CurrentCultureName)),
             new SearchSettingsViewModel(
                 SearchSettings,
                 TryEnqueueOnUi,
@@ -84,12 +85,16 @@ internal sealed record SettingsWindowFactoryInput(
             BackupCommands,
             new DeskCue.Features.Appearance.AppearanceSettingsViewModel(AppearanceSettings, T),
             new DeskCue.Features.Capsule.CapsuleSettingsViewModel(CapsuleSettings, T, Format),
-            new DeskCue.Features.Interaction.InteractionSettingsViewModel(InteractionSettings, T),
+            new DeskCue.Features.Interaction.InteractionSettingsViewModel(
+                InteractionSettings, T, AppDistributionService.Current.CanOfferExplorerMenu),
             new DeskCue.Features.FileDisplay.FileDisplaySettingsViewModel(FileDisplaySettings),
             new DeskCue.Features.FileStack.FileStackSettingsViewModel(FileStackSettings, T, Format),
             new DeskCue.Features.GroupNavigation.GroupNavigationSettingsViewModel(GroupNavigationSettings, T),
             new DeskCue.Features.FeatureWidgets.FeatureWidgetsSettingsViewModel(FeatureWidgetsSettings, T),
-            new DeskCue.Features.Music.MusicSettingsViewModel(FeatureWidgetsSettings, T),
+            new DeskCue.Features.Music.MusicSettingsViewModel(
+                FeatureWidgetsSettings,
+                T,
+                static () => Services.Lyrics.LocalLyricsCacheAutoDetector.DetectInstalledPlayerCaches()),
             new DeskCue.Features.ManagedStorage.ManagedStorageSettingsViewModel(ManagedStorageSettings, T),
             new DeskCue.Features.Maintenance.MaintenanceSettingsViewModel(MaintenanceSettings),
             new DeskCue.Features.Performance.PerformanceSettingsViewModel(

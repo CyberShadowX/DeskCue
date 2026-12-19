@@ -178,9 +178,20 @@ public sealed partial class WidgetShell : UserControl
 
         switcher.MemberInvoked += (_, e) => GroupMemberInvoked?.Invoke(this, e);
         switcher.RemoveMemberRequested += (_, e) => GroupMemberRemoveRequested?.Invoke(this, e);
-        switcher.DetachMemberRequested += (_, e) => GroupMemberDetachRequested?.Invoke(this, e);
+        switcher.DetachMemberRequested += (_, e) =>
+        {
+            if (GroupMemberDetachRequested is { } handler)
+            {
+                handler(this, e);
+            }
+            else
+            {
+                e.Complete(false);
+            }
+        };
         switcher.DetachDragStarted += (_, e) => GroupMemberDetachDragStarted?.Invoke(this, e);
         switcher.DetachDragCompleted += (_, e) => GroupMemberDetachDragCompleted?.Invoke(this, e);
+        switcher.DetachPreviewUpdated += (_, e) => GroupMemberDetachPreviewUpdated?.Invoke(this, e);
         switcher.ReorderRequested += (_, e) =>
         {
             if (GroupMemberReorderRequested is { } handler)
@@ -529,6 +540,7 @@ public sealed partial class WidgetShell : UserControl
     public event EventHandler<WidgetGroupMemberEventArgs>? GroupMemberDetachRequested;
     public event EventHandler<WidgetGroupMemberEventArgs>? GroupMemberDetachDragStarted;
     public event EventHandler<WidgetGroupMemberEventArgs>? GroupMemberDetachDragCompleted;
+    public event EventHandler<WidgetGroupDetachPreviewEventArgs>? GroupMemberDetachPreviewUpdated;
     public event EventHandler<WidgetGroupReorderEventArgs>? GroupMemberReorderRequested;
     public event EventHandler? GroupDissolveRequested;
     public event EventHandler? GroupPickerOpened;
@@ -573,8 +585,11 @@ public sealed partial class WidgetShell : UserControl
             _rightButtonsTransform = RightActionButtons.RenderTransform as TranslateTransform;
             GroupTitleSwitcher?.InvalidateTabStripChrome();
         };
+        TitleIcon.SizeChanged += (_, _) => ArrangeTitleIdentity();
+        DefaultTitleBarContentHost.SizeChanged += (_, _) => ArrangeTitleIdentity();
         RightActionButtonsHost.SizeChanged += (_, _) =>
         {
+            ArrangeTitleIdentity();
             GroupTitleSwitcher?.InvalidateTabStripChrome();
         };
         TitleBarGrid.SizeChanged += (_, _) =>
@@ -583,6 +598,7 @@ public sealed partial class WidgetShell : UserControl
         };
         Loaded += (_, _) =>
         {
+            AttachShellCompositorPressureTracking();
             ApplyChromeMode();
             ApplyCompactAdaptiveLayout();
             ApplyFullBleedOverlayTheme();
@@ -605,6 +621,7 @@ public sealed partial class WidgetShell : UserControl
             UpdateCompactGroupPositionRail(_groupPresentation);
         Unloaded += (_, _) =>
         {
+            DetachShellCompositorPressureTracking();
             StopTitleBarClickCollapse();
             StopCompactMarquee();
             ReleaseCompactMarqueeDelayTimer();
@@ -627,6 +644,7 @@ public sealed partial class WidgetShell : UserControl
         }
 
         _isHostVisualActivityEnabled = true;
+        ReconcileShellCompositorPressureState(resyncIfUnparked: false);
         if (!IsLoaded)
         {
             return;
@@ -644,6 +662,7 @@ public sealed partial class WidgetShell : UserControl
         }
 
         _isHostVisualActivityEnabled = false;
+        ReconcileShellCompositorPressureState(resyncIfUnparked: false);
         StopCompactMarquee();
         StopCompactVisualTimers();
         StopCompactVinylRotation();
@@ -834,6 +853,8 @@ public sealed partial class WidgetShell : UserControl
             if (CompactTitleMarqueeClone is null)
             {
                 _ = FindName(nameof(CompactTitleMarqueeClone));
+                StyleCompactCaption(CompactTitleMarqueeClone);
+                ApplyCompactExplicitForegroundIfActive();
             }
 
             return CompactTitleMarqueeClone!;
@@ -842,6 +863,7 @@ public sealed partial class WidgetShell : UserControl
         if (CompactSummaryMarqueeClone is null)
         {
             _ = FindName(nameof(CompactSummaryMarqueeClone));
+            ApplyCompactExplicitForegroundIfActive();
         }
 
         return CompactSummaryMarqueeClone!;
@@ -937,6 +959,8 @@ public sealed partial class WidgetShell : UserControl
         {
             CompactNextButton.CornerRadius = cornerRadius;
         }
+
+        ApplyCompactExplicitForegroundIfActive();
     }
 
     private void EnsureOverlayChromeLayer()
@@ -1280,7 +1304,9 @@ public sealed partial class WidgetShell : UserControl
         _groupTitlePrimaryColor = primary;
         _groupTitleSecondaryColor = secondary;
         _groupTitleDisabledColor = disabled;
+        bool changed = _groupTitleHighContrast != highContrast;
         _groupTitleHighContrast = highContrast;
+        if (changed) RefreshCaptionContrast();
         GroupTitleSwitcher?.SetTabForegroundColors(primary, secondary, disabled, highContrast);
         ApplyLeftDragAffordanceTheme();
     }
@@ -1375,8 +1401,9 @@ public sealed partial class WidgetShell : UserControl
         // The compact pager dots are a selected-position indicator, so they
         // draw the neutral interaction tone; the theme-flip subscription
         // re-resolves it because the color is copied at paint time.
-        var railBrush = SharedBrushCache.GetOrCreate(
-            NeutralInteractionBrush.Line(this));
+        var railBrush = _hasCompactExplicitForeground && _compactExplicitPrimaryBrush is not null
+            ? SharedBrushCache.GetOrCreate(_compactExplicitPrimaryBrush.Color)
+            : SharedBrushCache.GetOrCreate(NeutralInteractionBrush.Line(this));
         foreach (WidgetGroupPositionRailSlot slot in slots)
         {
             bool active = slot.IsActive;
@@ -1604,6 +1631,8 @@ public sealed partial class WidgetShell : UserControl
                 HasMaterializedView: false
             };
         ShellContent = deferCollapsedViewAttachment ? null : content.View;
+        SyncContentCornerClip();
+        SyncMaterialBackdropCornerRadius();
         if (!_isCompactDeferredContentPresentationActive)
         {
             content.OnCompactStateChanged(_isCollapsed);
@@ -1685,6 +1714,7 @@ public sealed partial class WidgetShell : UserControl
             Stretch = Stretch.Fill,
             IsHitTestVisible = false
         };
+        SyncContentCornerClip();
         Grid.SetRow(OutgoingContentPresenter, Grid.GetRow(ShellContentPresenter));
         Grid.SetRowSpan(
             OutgoingContentPresenter,
@@ -1694,6 +1724,7 @@ public sealed partial class WidgetShell : UserControl
             Canvas.GetZIndex(ShellContentPresenter) + 1);
         OutgoingContentPresenter.Margin = ShellContentPresenter.Margin;
         OutgoingContentPresenter.Opacity = 1;
+        OutgoingContentPresenter.IsHitTestVisible = false;
         OutgoingContentPresenter.Visibility = ShellContentPresenter.Visibility;
         _isContentSnapshotTransitionActive = true;
         return true;
@@ -1709,6 +1740,7 @@ public sealed partial class WidgetShell : UserControl
         _isContentSnapshotTransitionActive = false;
         OutgoingContentPresenter.Content = null;
         OutgoingContentPresenter.Visibility = Visibility.Collapsed;
+        SyncContentCornerClip();
     }
 
     public void BeginContentTransition(
@@ -1746,6 +1778,7 @@ public sealed partial class WidgetShell : UserControl
             Canvas.GetZIndex(ShellContentPresenter) + 1);
         OutgoingContentPresenter.Margin = ShellContentPresenter.Margin;
         OutgoingContentPresenter.Opacity = 1;
+        OutgoingContentPresenter.IsHitTestVisible = false;
         OutgoingContentPresenter.Visibility = ShellContentPresenter.Visibility;
         // Stage the initialized incoming member in the live presenter without
         // exposing it. The manager may wait for a presented frame and persist
@@ -1764,6 +1797,7 @@ public sealed partial class WidgetShell : UserControl
             _isContentSnapshotTransitionActive = false;
             OutgoingContentPresenter.Content = null;
             OutgoingContentPresenter.Visibility = Visibility.Collapsed;
+            SyncContentCornerClip();
         }
         finally
         {
@@ -1860,6 +1894,7 @@ public sealed partial class WidgetShell : UserControl
                 Stretch = Stretch.Fill,
                 IsHitTestVisible = false
             };
+            SyncContentCornerClip();
             Grid.SetRow(
                 OutgoingContentPresenter,
                 Grid.GetRow(ShellContentPresenter));
@@ -1912,6 +1947,7 @@ public sealed partial class WidgetShell : UserControl
         OutgoingContentPresenter.Opacity = 1;
         OutgoingContentPresenter.Content = null;
         OutgoingContentPresenter.Visibility = Visibility.Collapsed;
+        SyncContentCornerClip();
     }
 
     public Task AnimateContentTransitionAsync(
@@ -2007,55 +2043,12 @@ public sealed partial class WidgetShell : UserControl
             incomingDurationMs,
             incomingBeginTimeMs);
 
-        var completion = new TaskCompletionSource(
-            TaskCreationOptions.RunContinuationsAsynchronously);
         TimeSpan completionFallbackDelay = TimeSpan.FromMilliseconds(
             Math.Max(250, profile.DurationMilliseconds + 250));
-        EventHandler<object>? storyboardCompleted = null;
-        bool settled = false;
-        void Settle(bool cancelled)
-        {
-            if (settled)
-            {
-                return;
-            }
-
-            settled = true;
-            if (storyboardCompleted is not null)
-            {
-                storyboard.Completed -= storyboardCompleted;
-            }
-            storyboard.Stop();
-            storyboard.Children.Clear();
-            SetContentTransitionVisuals(incomingVisible: !cancelled);
-            if (cancelled)
-            {
-                completion.TrySetCanceled(cancellationToken);
-            }
-            else
-            {
-                completion.TrySetResult();
-            }
-        }
-
-        async Task RunCompletionFallbackAsync()
-        {
-            await Task.Delay(completionFallbackDelay).ConfigureAwait(false);
-            DispatcherQueue.TryEnqueue(() => Settle(cancelled: false));
-        }
-
-        storyboardCompleted = (_, _) => Settle(cancelled: false);
-        storyboard.Completed += storyboardCompleted;
-        CancellationTokenRegistration registration = cancellationToken.Register(
-            () => DispatcherQueue.TryEnqueue(() => Settle(cancelled: true)));
-        _ = completion.Task.ContinueWith(
-            _ => registration.Dispose(),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-        storyboard.Begin();
-        _ = RunCompletionFallbackAsync();
-        return completion.Task;
+        return RunContentTransitionStoryboardAsync(
+            storyboard,
+            completionFallbackDelay,
+            cancellationToken);
     }
 
     private static void AddTransitionAnimation(
@@ -2235,6 +2228,8 @@ public sealed partial class WidgetShell : UserControl
         ShellContent = null;
         EndShellDragSession(notifyCompact: true);
         CompleteContentTransition();
+        SyncContentCornerClip();
+        SyncMaterialBackdropCornerRadius();
         if (hadContent)
         {
             HostedContentChanged?.Invoke(this, EventArgs.Empty);
@@ -2248,6 +2243,11 @@ public sealed partial class WidgetShell : UserControl
             fileSurface.ImportBusyChanged += HostedFileSurface_ImportBusyChanged;
             TitleBarGrid.IsHitTestVisible = !fileSurface.IsImportBusy;
         }
+
+        if (TryGetCornerSurfaceContent() is { } cornerContent)
+        {
+            cornerContent.OuterCornerFillOpacityChanged += OnHostedCornerFillOpacityChanged;
+        }
     }
 
     private void DetachHostedContentEvents()
@@ -2255,6 +2255,11 @@ public sealed partial class WidgetShell : UserControl
         if (_hostedContent is FileWidgetContentAdapter fileSurface)
         {
             fileSurface.ImportBusyChanged -= HostedFileSurface_ImportBusyChanged;
+        }
+
+        if (TryGetCornerSurfaceContent() is { } cornerContent)
+        {
+            cornerContent.OuterCornerFillOpacityChanged -= OnHostedCornerFillOpacityChanged;
         }
 
         TitleBarGrid.IsHitTestVisible = true;
@@ -2347,6 +2352,7 @@ public sealed partial class WidgetShell : UserControl
         WidgetCompactExpansionAnchor expansionAnchor,
         double stableWindowWidth = double.NaN)
     {
+        bool isRtl = FlowDirection == FlowDirection.RightToLeft;
         if (!_isCompactDeferredContentPresentationActive &&
             contentWidth > 0 &&
             contentHeight > 0)
@@ -2359,7 +2365,7 @@ public sealed partial class WidgetShell : UserControl
                 WidgetCompactExpansionAnchor.RightBottom;
             ShellContentPresenter.Width = contentWidth;
             ShellContentPresenter.Height = contentHeight;
-            ShellContentPresenter.HorizontalAlignment = anchorsRight
+            ShellContentPresenter.HorizontalAlignment = (isRtl ? !anchorsRight : anchorsRight)
                 ? HorizontalAlignment.Right
                 : HorizontalAlignment.Left;
             ShellContentPresenter.VerticalAlignment = anchorsBottom
@@ -2384,11 +2390,13 @@ public sealed partial class WidgetShell : UserControl
         if (titleFreeze.ShouldFreeze)
         {
             TitleBarGrid.Width = titleFreeze.Width;
-            TitleBarGrid.HorizontalAlignment = titleFreeze.AlignRight
+            TitleBarGrid.HorizontalAlignment = (isRtl ? !titleFreeze.AlignRight : titleFreeze.AlignRight)
                 ? HorizontalAlignment.Right
                 : HorizontalAlignment.Left;
             _isTransitionTitleBarLayoutFrozen = true;
         }
+
+        FreezeCollapsedChromeForTransition(expansionAnchor, stableWindowWidth);
     }
 
     private void RestoreTransitionContentLayout()
@@ -2408,6 +2416,8 @@ public sealed partial class WidgetShell : UserControl
             TitleBarGrid.HorizontalAlignment = HorizontalAlignment.Stretch;
             _isTransitionTitleBarLayoutFrozen = false;
         }
+
+        RestoreCollapsedChromeAfterTransition();
     }
 
     public void SetCollapsed(bool collapsed, string contentMode)
@@ -3476,12 +3486,13 @@ public sealed partial class WidgetShell : UserControl
         CompactTitleIcon.LabelText = presentation.Title;
 
         bool useFullBleed = presentation.UseFullBleedBackground && presentation.Thumbnail is not null;
-        CompactFullBleedBackground.Source = useFullBleed ? presentation.Thumbnail : null;
+        CompactFullBleedBrush.ImageSource = useFullBleed ? presentation.Thumbnail : null;
         CompactFullBleedClip.Opacity = useFullBleed
             ? ResolveFullBleedBackgroundOpacity()
             : 1.0;
         ApplyFullBleedOverlayTheme();
         ApplyFullBleedVisibility(useFullBleed);
+        SyncMaterialBackdropCornerRadius();
 
         // Paused dim overlay: show when full-bleed but not playing
         bool showPausedDim = useFullBleed &&
@@ -3533,34 +3544,9 @@ public sealed partial class WidgetShell : UserControl
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        // When an icon image (e.g. weather) is shown, the default widget glyph must be
-        // hidden. We cannot just set CompactTitleIcon.Visibility = Collapsed, because
-        // WidgetTitleIcon re-applies Visibility = Visible on its own Loaded /
-        // ActualThemeChanged and whenever an appearance property changes. So the hide
-        // has to go through the control's own Mode = Hidden, which makes it keep
-        // itself Collapsed and survive its internal re-show logic.
-        //
-        // The Mode is driven DIRECTLY here (not via the former x:Bind to the
-        // WidgetShell.TitleIconMode DP): the content-widget appearance path
-        // (ContentWidgetWindow) resets that DP to the global setting on every
-        // theme/appearance refresh, which would re-show the glyph on top of the
-        // icon image. Setting the target property directly is immune to that reset.
-        // When the icon should be visible we honor the user's global icon-mode
-        // preference so the compact glyph still respects their setting.
-        bool showTitleIcon = !hasIconImage && !useFullBleed && presentation.Thumbnail is null && !showVinyl;
-        CompactTitleIcon.Visibility = showTitleIcon ? Visibility.Visible : Visibility.Collapsed;
-        // When the icon is visible we honor the user's global icon-mode
-        // preference so the compact glyph still respects their setting; fall back
-        // to Color if the service isn't ready yet.
-        string visibleIconMode = WidgetTitleIconModeNames.Color;
-        if (App.Current?.SettingsService?.Settings is { } settings &&
-            !string.IsNullOrWhiteSpace(settings.WidgetTitleIconMode))
-        {
-            visibleIconMode = settings.WidgetTitleIconMode;
-        }
-        CompactTitleIcon.Mode = showTitleIcon
-            ? visibleIconMode
-            : WidgetTitleIconModeNames.Hidden;
+        // A custom image, album cover or weather symbol owns the same slot.
+        _hasCompactGlyph = !hasIconImage && !useFullBleed && presentation.Thumbnail is null && !showVinyl;
+        ApplyCompactGlyphMode();
 
         // Per-widget icon color override (e.g. file type color)
         if (presentation.IconColor is not null)
@@ -3635,13 +3621,17 @@ public sealed partial class WidgetShell : UserControl
     internal void ClearCompactBitmaps()
     {
         if (_compactPresentation is { } current &&
-            (current.Thumbnail is not null || current.IconImage is not null))
+            (current.Thumbnail is not null ||
+             current.IconImage is not null ||
+             current.UseFullBleedBackground ||
+             current.UseLightForeground is not null))
         {
             _compactPresentation = current with
             {
                 Thumbnail = null,
                 IconImage = null,
-                UseFullBleedBackground = false
+                UseFullBleedBackground = false,
+                UseLightForeground = null
             };
         }
 
@@ -3650,8 +3640,20 @@ public sealed partial class WidgetShell : UserControl
             return;
         }
 
-        CompactFullBleedBackground.Source = null;
+        if (_compactPresentation is not null)
+        {
+            ApplyCompactForegroundTheme(_compactPresentation);
+        }
+        else
+        {
+            CollapsedChromeLayer.RequestedTheme = ElementTheme.Default;
+            ApplyCompactExplicitForeground(null);
+            ApplyFullBleedOverlayTheme();
+        }
+
+        CompactFullBleedBrush.ImageSource = null;
         ApplyFullBleedVisibility(false);
+        SyncMaterialBackdropCornerRadius();
         CompactThumbnail.Source = null;
         CompactThumbnailHost.Visibility = Visibility.Collapsed;
         CompactThumbnailHost.ClearValue(Border.BorderBrushProperty);
@@ -3678,8 +3680,18 @@ public sealed partial class WidgetShell : UserControl
         _showCompactSummary = !_isMinimalCompactStyle &&
             _compactWidthTier != WidgetCompactWidthTier.Narrow &&
             !string.IsNullOrWhiteSpace(_compactPresentation.Summary);
-        _usesStackedCompactText = _showCompactSummary &&
-            _compactPresentation.UseStackedText;
+        StyleCompactCaption(CompactTitleText);
+        StyleCompactCaption(CompactTitleMarqueeClone);
+        double textScale = WindowsCompatibilityService.ResolveSystemTextScaleFactor();
+        double captionHeight = Math.Ceiling(CompactTitleText.FontSize * 1.4 * textScale);
+        double summaryHeight = Math.Max(17, Math.Ceiling(CompactSummaryText.FontSize * 1.4 * textScale));
+        CompactTitleViewport.Height = captionHeight;
+        CompactSummaryViewport.Height = summaryHeight;
+        double height = _userCompactHeight > 0 ? _userCompactHeight :
+            (_compactPresentation.UseStackedText ? WidgetCompactBoundsCalculator.SmartDetailHeight :
+                WidgetCompactBoundsCalculator.Height);
+        _usesStackedCompactText = _showCompactSummary && _compactPresentation.UseStackedText &&
+            height >= captionHeight + summaryHeight + 6;
 
         CompactTextHost.Orientation = _usesStackedCompactText
             ? Orientation.Vertical
@@ -3714,6 +3726,11 @@ public sealed partial class WidgetShell : UserControl
                 _ => 28
             };
             identityHitSize = _compactWidthTier == WidgetCompactWidthTier.Narrow ? 34 : 40;
+        }
+        if (_userCompactHeight > 0)
+        {
+            identityVisualSize = Math.Min(identityVisualSize, height - 6);
+            identityHitSize = Math.Min(identityHitSize, height);
         }
         double identityBaseSize = Math.Max(identityVisualSize, identityHitSize);
         double groupRailWidth = _groupPresentation is not null
@@ -3908,7 +3925,19 @@ public sealed partial class WidgetShell : UserControl
             summaryWidth = Math.Max(20, contentWidth - titleWidth);
         }
 
-        SetCompactTextViewportWidth(CompactTitleViewport, CompactTitleText, titleWidth);
+        // The move handle, badge and buttons reserve asymmetric space. Keep
+        // their hit targets intact and use only spare text space to center.
+        double offset = 0;
+        if (_titleStyle.Alignment == WidgetLayoutOptions.Center &&
+            (!_showCompactSummary || _usesStackedCompactText))
+        {
+            double leading = CollapsedChromeLayer.Padding.Left +
+                CollapsedChromeLayer.ColumnDefinitions[0].ActualWidth + CompactTextContainer.Margin.Left;
+            double spare = Math.Max(0, titleWidth - Math.Ceiling(MeasureCompactTextWidth(CompactTitleText)));
+            offset = Math.Clamp(CollapsedChromeLayer.ActualWidth - 2 * leading - titleWidth, -spare, spare);
+        }
+        CompactTitleViewport.Margin = new Thickness(Math.Max(0, offset), 0, Math.Max(0, -offset), 0);
+        SetCompactTextViewportWidth(CompactTitleViewport, CompactTitleText, titleWidth - Math.Abs(offset));
         if (_showCompactSummary)
         {
             SetCompactTextViewportWidth(CompactSummaryViewport, CompactSummaryText, summaryWidth);
@@ -4010,7 +4039,7 @@ public sealed partial class WidgetShell : UserControl
 
         // Full-bleed layers follow outer radius
         var outerCR = new CornerRadius(_compactOuterCornerRadius);
-        CompactFullBleedClip.CornerRadius = outerCR;
+        CompactFullBleedBackground.CornerRadius = outerCR;
         CompactPausedDim.CornerRadius = outerCR;
         CompactEdgeGlow.CornerRadius = outerCR;
         CompactColorField.CornerRadius = outerCR;
@@ -4052,9 +4081,11 @@ public sealed partial class WidgetShell : UserControl
         if (ShellRoot.CornerRadius != default) ShellRoot.CornerRadius = default;
 
         var outerCornerRadius = new CornerRadius(clamped);
+        var panoramaClipRadius = CustomBackgroundPanoramaHost?.Visibility == Visibility.Visible ? outerCornerRadius : default;
         if (BackgroundPlate.CornerRadius != outerCornerRadius) BackgroundPlate.CornerRadius = outerCornerRadius;
-        if (CustomBackgroundClipHost.CornerRadius != outerCornerRadius) CustomBackgroundClipHost.CornerRadius = outerCornerRadius;
+        if (CustomBackgroundClipHost.CornerRadius != panoramaClipRadius) CustomBackgroundClipHost.CornerRadius = panoramaClipRadius;
         if (CustomBackgroundColorLayer.CornerRadius != outerCornerRadius) CustomBackgroundColorLayer.CornerRadius = outerCornerRadius;
+        if (CustomBackgroundImageSurface.CornerRadius != outerCornerRadius) CustomBackgroundImageSurface.CornerRadius = outerCornerRadius;
         if (CustomBackgroundScrim.CornerRadius != outerCornerRadius) CustomBackgroundScrim.CornerRadius = outerCornerRadius;
         if (ShellOutlineBorder.CornerRadius != outerCornerRadius) ShellOutlineBorder.CornerRadius = outerCornerRadius;
         if (GroupDropPreview is { IsShowing: true }) GroupDropPreview.SetCornerRadius(outerCornerRadius);
@@ -4071,14 +4102,16 @@ public sealed partial class WidgetShell : UserControl
 
     private void SyncContentCornerClip()
     {
-        double clamped = Math.Max(0, _currentOuterSurfaceCornerRadius);
-        bool usesOverlay = ChromeMode is WidgetChromeMode.Overlay or WidgetChromeMode.Hidden;
-        var contentClipRadius = usesOverlay
-            ? new CornerRadius(clamped)
-            : new CornerRadius(0, 0, clamped, clamped);
-        if (ContentCornerClipHost.CornerRadius != contentClipRadius)
+        CornerRadius contentClipRadius = ResolveEffectiveContentCornerRadius();
+        if (TryGetCornerSurfaceContent() is { OwnsAntiAliasedCornerSurfaces: true } cornerContent)
         {
-            ContentCornerClipHost.CornerRadius = contentClipRadius;
+            cornerContent.ApplyHostContentCornerRadius(contentClipRadius);
+        }
+
+        CornerRadius hostClipRadius = ShouldClipContentHostGeometry() ? contentClipRadius : default;
+        if (ContentCornerClipHost.CornerRadius != hostClipRadius)
+        {
+            ContentCornerClipHost.CornerRadius = hostClipRadius;
         }
     }
 
@@ -4089,14 +4122,7 @@ public sealed partial class WidgetShell : UserControl
             MaterialBackdropSurface.CornerRadius = default;
         }
 
-        bool opaqueEdge = _currentOuterSurfaceCornerRadius > 0 &&
-            ((CustomBackgroundColorLayer.Visibility == Visibility.Visible &&
-              CustomBackgroundColorLayer.Background is SolidColorBrush fillBrush &&
-              fillBrush.Color.A >= 245) ||
-             (ShellOutlineBorder.BorderThickness.Left >= 1.0 &&
-              ShellOutlineBorder.BorderBrush is SolidColorBrush strokeBrush &&
-              strokeBrush.Color.A >= 245));
-        double concentricInset = opaqueEdge ? 1.0 : 0.0;
+        double concentricInset = HasOpaqueOuterCornerSurface() ? 1.0 : 0.0;
         var desiredMargin = new Thickness(concentricInset);
         if (MaterialBackdropSurface.Margin != desiredMargin)
         {
@@ -4488,7 +4514,7 @@ public sealed partial class WidgetShell : UserControl
             return;
         }
 
-        bool isDark = NeutralInteractionBrush.IsDarkTheme(this);
+        bool isDark = UsesLightCompactForeground();
 
         byte channel = isDark ? (byte)0x00 : (byte)0xFF;
         bool useUniformOverlay = _compactPresentation?.UseUniformFullBleedOverlay == true;
@@ -4581,22 +4607,6 @@ public sealed partial class WidgetShell : UserControl
         {
             CompactColorField.Opacity = 0;
         }
-    }
-
-    private void ApplyCompactForegroundTheme(WidgetCompactPresentation presentation)
-    {
-        if (CollapsedChromeLayer is null)
-        {
-            return;
-        }
-
-        CollapsedChromeLayer.RequestedTheme = presentation.UseLightForeground switch
-        {
-            true => ElementTheme.Dark,
-            false => ElementTheme.Light,
-            null => ElementTheme.Default
-        };
-        ApplyLeftDragAffordanceTheme();
     }
 
     private void ApplyEdgeGlow(WidgetCompactPresentation p)
@@ -5217,8 +5227,12 @@ public sealed partial class WidgetShell : UserControl
         // every action before laying out the header.
         _titleBarRowHeight = metrics.RowHeight;
         _titleBarPadding = WidgetTitleBarMetricsCalculator.CreateOuterPadding(chromeMode);
+        // Make the existing vertical padding available to the path's touch
+        // targets without growing the header or covering the action column.
+        TitleNavigationHost.Margin = new Thickness(0, -_titleBarPadding.Top, 0, -_titleBarPadding.Bottom);
         TitleIcon.IconSize = metrics.TitleIconSize;
         TitleText.FontSize = metrics.TitleTextSize;
+        ArrangeTitleIdentity();
         _lastGroupTitleIconSize = metrics.TitleIconSize;
         if (GroupTitleSwitcher is not null)
         {
@@ -5298,6 +5312,7 @@ public sealed partial class WidgetShell : UserControl
         }
         bool usesOverlay = ChromeMode is WidgetChromeMode.Overlay or WidgetChromeMode.Hidden;
         SyncContentCornerClip();
+        SyncMaterialBackdropCornerRadius();
 
         if (usesOverlay)
         {
@@ -5369,6 +5384,7 @@ public sealed partial class WidgetShell : UserControl
         }
         bool usesOverlay = ChromeMode is WidgetChromeMode.Overlay or WidgetChromeMode.Hidden;
         SyncContentCornerClip();
+        SyncMaterialBackdropCornerRadius();
 
         if (usesOverlay)
         {
@@ -5446,6 +5462,18 @@ public sealed partial class WidgetShell : UserControl
         }
     }
 
+    private ImageSource? _micaPanorama;
+    private double _micaPanoramaOpacity;
+
+    // Borrow the panorama viewport without marking the widget as customized:
+    // its image scrim, Glance content and independent overrides stay separate.
+    internal void SetMicaPanorama(ImageSource? source, double opacity)
+    {
+        _micaPanorama = source;
+        _micaPanoramaOpacity = opacity;
+        UpdateCustomBackgroundVisual();
+    }
+
     private void UpdateCustomBackgroundVisual()
     {
         bool imageActive = CustomBackgroundSource is not null ||
@@ -5471,12 +5499,14 @@ public sealed partial class WidgetShell : UserControl
         // Panorama rendering positions an oversized image and clips it to
         // the plate; the plain Image path covers per-widget and unified
         // backgrounds.
-        if (CustomBackgroundPanoramaSource is not null)
+        bool showMica = !imageActive && solidColor is null && _micaPanorama is not null;
+        if (CustomBackgroundPanoramaSource is not null || showMica)
         {
             EnsureCustomBackgroundPanoramaHost();
             if (CustomBackgroundPanoramaImage is not null && CustomBackgroundPanoramaHost is not null)
             {
-                CustomBackgroundPanoramaImage.Source = CustomBackgroundPanoramaSource;
+                CustomBackgroundPanoramaImage.Source = showMica ? _micaPanorama : CustomBackgroundPanoramaSource;
+                CustomBackgroundPanoramaImage.Opacity = showMica ? _micaPanoramaOpacity : 1;
                 CustomBackgroundPanoramaHost.Visibility = Visibility.Visible;
                 UpdateCustomPanoramaClip();
             }
@@ -5490,18 +5520,17 @@ public sealed partial class WidgetShell : UserControl
 
             CustomBackgroundPanoramaHost.Visibility = Visibility.Collapsed;
         }
-        CustomBackgroundImage.Source = CustomBackgroundPanoramaSource is null
-            ? CustomBackgroundSource
-            : null;
-        CustomBackgroundImage.Stretch =
-            Services.WidgetBackgroundCustomization.NormalizeFit(CustomBackgroundFit) ==
-                Services.WidgetBackgroundCustomization.FitContain
-                ? Stretch.Uniform
-                : Stretch.UniformToFill;
-        CustomBackgroundImage.Visibility =
-            CustomBackgroundSource is not null && CustomBackgroundPanoramaSource is null
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+        bool isContainFit = Services.WidgetBackgroundCustomization.NormalizeFit(CustomBackgroundFit) ==
+            Services.WidgetBackgroundCustomization.FitContain;
+        bool showStaticImage = CustomBackgroundSource is not null && CustomBackgroundPanoramaSource is null;
+        CustomBackgroundImageBrush.ImageSource = showStaticImage && !isContainFit ? CustomBackgroundSource : null;
+        CustomBackgroundImageSurface.Visibility = showStaticImage && !isContainFit ? Visibility.Visible : Visibility.Collapsed;
+        CustomBackgroundImage.Source = showStaticImage && isContainFit ? CustomBackgroundSource : null;
+        CustomBackgroundImage.Visibility = showStaticImage && isContainFit ? Visibility.Visible : Visibility.Collapsed;
+        var panoramaClipRadius = CustomBackgroundPanoramaHost?.Visibility == Visibility.Visible
+            ? new CornerRadius(Math.Max(0, _currentOuterSurfaceCornerRadius))
+            : default;
+        if (CustomBackgroundClipHost.CornerRadius != panoramaClipRadius) CustomBackgroundClipHost.CornerRadius = panoramaClipRadius;
 
         // Theme-aware scrim: dark theme dims with black, light theme with
         // white, so foreground text keeps its contrast in both themes. High
@@ -5564,29 +5593,6 @@ public sealed partial class WidgetShell : UserControl
         }
     }
 
-    private void UpdateTitleBarContentVisibility()
-    {
-        bool hasGroupNavigation = _groupPresentation is not null;
-        bool isEditingTitle = TitleEditorContent is not null;
-        bool hasCustomTitleBar = TitleBarContent is not null && !hasGroupNavigation;
-        CustomTitleBarContentPresenter.Visibility = hasCustomTitleBar ? Visibility.Visible : Visibility.Collapsed;
-        DefaultTitleBarContentHost.Visibility = hasCustomTitleBar ? Visibility.Collapsed : Visibility.Visible;
-        TitleIdentityHost.Visibility = hasGroupNavigation && !isEditingTitle
-            ? Visibility.Collapsed
-            : Visibility.Visible;
-        if (hasGroupNavigation)
-        {
-            EnsureGroupTitleSwitcher();
-        }
-
-        if (GroupTitleSwitcher is not null)
-        {
-            GroupTitleSwitcher.Visibility = hasGroupNavigation && !isEditingTitle
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-        }
-    }
-
     private void ApplyChromeMode()
     {
         if (ShellRoot.RowDefinitions.Count < 2)
@@ -5607,6 +5613,7 @@ public sealed partial class WidgetShell : UserControl
                 OverlayChromeLayer.Visibility = Visibility.Collapsed;
             }
             EnsureCollapsedChromeLayer().Visibility = Visibility.Visible;
+            SyncMaterialBackdropCornerRadius();
             return;
         }
 
@@ -5620,6 +5627,7 @@ public sealed partial class WidgetShell : UserControl
         ShellRoot.RowDefinitions[1].Height = new GridLength(1, GridUnitType.Star);
         bool usesOverlay = ChromeMode is WidgetChromeMode.Overlay or WidgetChromeMode.Hidden;
         SyncContentCornerClip();
+        SyncMaterialBackdropCornerRadius();
         bool isEditingTitle = TitleEditorContent is not null;
 
         bool usesGroupTabs = !usesOverlay && !isEditingTitle &&
@@ -5696,6 +5704,7 @@ public sealed partial class WidgetShell : UserControl
         RightActionButtonsHost.Margin = usesGroupTabs ? new Thickness(6, 0, 0, 0) : new Thickness(0);
         RightActionButtonsHost.VerticalAlignment = usesOverlay ? VerticalAlignment.Top : VerticalAlignment.Center;
         RightActionButtons.VerticalAlignment = usesOverlay ? VerticalAlignment.Top : VerticalAlignment.Center;
+        NavigationSpaceChanged?.Invoke();
         TitleBarGrid.Visibility = usesOverlay && !isEditingTitle ? Visibility.Collapsed : Visibility.Visible;
 
         HeaderDivider.Margin = new Thickness(12, 0, 12, _titleBarPadding.Bottom);
@@ -5723,6 +5732,7 @@ public sealed partial class WidgetShell : UserControl
         if (usesOverlay)
         {
             EnsureOverlayChromeLayer();
+            ApplyOverlayTextStyle();
         }
 
         if (OverlayChromeLayer is not null)
@@ -5794,11 +5804,13 @@ public sealed partial class WidgetShell : UserControl
         bool isEditingTitle = TitleEditorContent is not null;
         bool usesOverlay = ChromeMode is WidgetChromeMode.Overlay or WidgetChromeMode.Hidden;
         SyncContentCornerClip();
+        SyncMaterialBackdropCornerRadius();
         bool showHandle = usesOverlay && !isEditingTitle && (isVisible || _isDragHandlePressed);
 
         if (usesOverlay)
         {
             EnsureOverlayChromeLayer();
+            ApplyOverlayTextStyle();
         }
 
         if (OverlayChromeLayer is not null)
@@ -6093,29 +6105,11 @@ public sealed partial class WidgetShell : UserControl
         return WindowsCompatibilityService.ShouldAnimate;
     }
 
-    private static bool TextMarqueeAnimationsEnabled()
-    {
-        return Application.Current is not App app ||
-            app.SettingsService is null ||
-            PerformanceSettingsPolicy.Resolve(app.SettingsService.Settings)
-                .AllowTextMarqueeAnimations;
-    }
+    private bool TextMarqueeAnimationsEnabled() => CanRunShellTextMarqueeAnimations();
 
-    private static bool VinylRotationAnimationsEnabled()
-    {
-        return Application.Current is not App app ||
-            app.SettingsService is null ||
-            PerformanceSettingsPolicy.Resolve(app.SettingsService.Settings)
-                .AllowVinylRotationAnimations;
-    }
+    private bool VinylRotationAnimationsEnabled() => CanRunShellVinylRotationAnimations();
 
-    private static bool CompactAmbientAnimationsEnabled()
-    {
-        return Application.Current is not App app ||
-            app.SettingsService is null ||
-            PerformanceSettingsPolicy.Resolve(app.SettingsService.Settings)
-                .AllowCompactAmbientAnimations;
-    }
+    private bool CompactAmbientAnimationsEnabled() => CanRunShellCompactAmbientAnimations();
 
     private void CollapseButton_Click(object sender, RoutedEventArgs e) => CollapseRequested?.Invoke(this, e);
 
@@ -6205,7 +6199,8 @@ public sealed partial class WidgetShell : UserControl
 
     private void CompactTextRollViewport_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (sender is FrameworkElement viewport)
+        if (sender is FrameworkElement viewport &&
+            !ShouldSkipCompactViewportClipDuringTransition(viewport, e))
         {
             UpdateElementRectangleClip(viewport, e.NewSize);
         }
@@ -6213,7 +6208,8 @@ public sealed partial class WidgetShell : UserControl
 
     private void CompactIdentityDimLayer_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (sender is FrameworkElement viewport)
+        if (sender is FrameworkElement viewport &&
+            !ShouldSkipCompactViewportClipDuringTransition(viewport, e))
         {
             UpdateElementRectangleClip(viewport, e.NewSize);
         }
@@ -6296,6 +6292,9 @@ public sealed partial class WidgetShell : UserControl
 
         StopCompactMarquee();
         _capturedCompactTitle = CompactTitleText.Text ?? string.Empty;
+        _outgoingCaptionFontSize = CompactTitleText.FontSize;
+        _outgoingCaptionOpacity = CompactTitleText.Opacity;
+        _outgoingCaptionAlignment = CompactTitleText.TextAlignment;
         _capturedCompactSummary = CompactSummaryText.Text ?? string.Empty;
         _capturedCompactShowTitle =
             CompactTitleViewport.Visibility == Visibility.Visible &&
@@ -6305,9 +6304,9 @@ public sealed partial class WidgetShell : UserControl
         _capturedCompactShowSummary =
             CompactSummaryViewport.Visibility == Visibility.Visible &&
             !string.IsNullOrEmpty(_capturedCompactSummary);
-        _capturedCompactTitleForeground = CompactTitleText.Foreground;
-        _capturedCompactSummaryForeground = CompactSummaryText.Foreground;
-        _capturedCompactSeparatorBrush = CompactTextSeparator.Background;
+        _capturedCompactTitleForeground = CreateImmutableCompactBrushSnapshot(CompactTitleText.Foreground);
+        _capturedCompactSummaryForeground = CreateImmutableCompactBrushSnapshot(CompactSummaryText.Foreground);
+        _capturedCompactSeparatorBrush = CreateImmutableCompactBrushSnapshot(CompactTextSeparator.Background);
         _capturedCompactTitleMaxWidth =
             CompactTitleViewport.MaxWidth > 0 && !double.IsInfinity(CompactTitleViewport.MaxWidth)
                 ? CompactTitleViewport.MaxWidth
@@ -6397,6 +6396,9 @@ public sealed partial class WidgetShell : UserControl
                 ? Visibility.Visible
                 : Visibility.Collapsed;
             CompactOutgoingTitleText.MaxWidth = _capturedCompactTitleMaxWidth;
+            CompactOutgoingTitleText.FontSize = _outgoingCaptionFontSize;
+            CompactOutgoingTitleText.Opacity = _groupTitleHighContrast ? 1 : _outgoingCaptionOpacity;
+            CompactOutgoingTitleText.TextAlignment = _outgoingCaptionAlignment;
             if (_capturedCompactTitleForeground is not null)
             {
                 CompactOutgoingTitleText.Foreground = _capturedCompactTitleForeground;
@@ -6849,6 +6851,17 @@ public sealed partial class WidgetShell : UserControl
         CompactDropCompleted?.Invoke(this, EventArgs.Empty);
     }
 
+    internal void NotifyHostedSurfaceDropCompleted()
+    {
+        if (!_isShellDragActive)
+        {
+            return;
+        }
+
+        EndShellDragSession(notifyCompact: false);
+        CompactDropCompleted?.Invoke(this, EventArgs.Empty);
+    }
+
     private bool IsPointerInsideShell(DragEventArgs e)
     {
         if (ShellRoot.ActualWidth <= 0 || ShellRoot.ActualHeight <= 0)
@@ -6946,6 +6959,7 @@ public sealed partial class WidgetShell : UserControl
 
     private void UpdateTitleEditorVisibility()
     {
+        ArrangeTitleIdentity();
         bool isEditingTitle = TitleEditorContent is not null;
         TitleEditorPresenter.Visibility = isEditingTitle ? Visibility.Visible : Visibility.Collapsed;
         TitleText.Visibility = isEditingTitle ? Visibility.Collapsed : Visibility.Visible;
@@ -7054,16 +7068,6 @@ public sealed partial class WidgetShell : UserControl
     private void CloseButton_Click(object sender, RoutedEventArgs e)
     {
         CloseRequested?.Invoke(this, e);
-    }
-
-    private void TitleText_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
-    {
-        TitleDoubleTapped?.Invoke(this, e);
-    }
-
-    private void TitleBarGrid_RightTapped(object sender, RightTappedRoutedEventArgs e)
-    {
-        TitleRightTapped?.Invoke(this, e);
     }
 
     private void TitleBarGrid_PointerWheelChanged(

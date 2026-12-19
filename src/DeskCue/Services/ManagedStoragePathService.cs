@@ -376,16 +376,24 @@ internal static class ManagedStoragePathService
 
         if (!string.IsNullOrWhiteSpace(userProfilePath))
         {
-            string storeAppData = Path.Combine(
+            string storeRoot = Path.Combine(
+                userProfilePath,
+                DeskCueDataPathService.StoreDurableRootDirectoryName);
+            string storeRecoveryRoot = Path.Combine(
+                userProfilePath,
+                DeskCueDataPathService.StoreDurableRecoveryDirectoryName);
+            string legacyStoreAppData = Path.Combine(
                 userProfilePath,
                 "DeskCue",
-                DeskCueDataPathService.StoreDurableSubdirectoryName);
-            string storeRecovery = Path.Combine(
+                DeskCueDataPathService.LegacyStoreDurableSubdirectoryName);
+            string legacyStoreRecovery = Path.Combine(
                 userProfilePath,
                 "DeskCue",
-                DeskCueDataPathService.StoreDurableRecoverySubdirectoryName);
-            if (IsSameOrAncestorOf(storeAppData, trimmed) ||
-                IsSameOrAncestorOf(storeRecovery, trimmed))
+                DeskCueDataPathService.LegacyStoreDurableRecoverySubdirectoryName);
+            if (IsSameOrAncestorOf(storeRoot, trimmed) ||
+                IsSameOrAncestorOf(storeRecoveryRoot, trimmed) ||
+                IsSameOrAncestorOf(legacyStoreAppData, trimmed) ||
+                IsSameOrAncestorOf(legacyStoreRecovery, trimmed))
             {
                 return new ManagedStorageRootValidationResult(
                     ManagedStorageRootValidationProblem.SystemOrProfileRoot,
@@ -770,7 +778,7 @@ internal static class ManagedStoragePathService
         }
     }
 
-    private static bool SameDriveRoot(string left, string right)
+    internal static bool SameDriveRoot(string left, string right)
     {
         string? leftRoot = TryGetPathRoot(left);
         string? rightRoot = TryGetPathRoot(right);

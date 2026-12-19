@@ -5,6 +5,8 @@ namespace DeskCue.Models;
 /// </summary>
 public sealed class FileWidgetSettingsSlice
 {
+    public Contracts.FileIconProfile? FileIconProfile { get; set; }
+
     /// <summary>Whether to double click to open files.</summary>
     public bool DoubleClickToOpen { get; set; } = true;
 
@@ -19,6 +21,10 @@ public sealed class FileWidgetSettingsSlice
     /// native Windows context menu instead of the built-in DeskCue menu.
     /// </summary>
     public bool FileItemSystemContextMenuEnabled { get; set; }
+
+    public string FileMenuToolbarLayout { get; set; } = FileMenuPreferences.Labels;
+    public List<FileMenuEntrySetting> FileMenuEntries { get; set; } = [];
+    public string FileMenuArchiveTool { get; set; } = ArchiveToolIds.Auto;
 
     /// <summary>
     /// Whether shortcut icons should hide the arrow overlay inside DeskCue.
@@ -40,6 +46,13 @@ public sealed class FileWidgetSettingsSlice
     /// Whether file widgets show full path tooltips when hovering items.
     /// </summary>
     public bool ShowFileItemPathTooltips { get; set; } = true;
+
+    /// <summary>
+    /// Whether file widgets temporarily show the vertical scrollbar on scroll
+    /// or pointer activity and auto-hide it when idle; when <c>false</c>, the
+    /// scrollbar stays hidden while wheel/touchpad/auto-scroll remain active.
+    /// </summary>
+    public bool ShowFileWidgetScrollBar { get; set; } = true;
 
     /// <summary>Whether file widgets automatically group related items into stacks.</summary>
     public bool FileStacksEnabled { get; set; } = true;
@@ -154,4 +167,18 @@ public sealed class FileWidgetSettingsSlice
     /// Whether .lnk shortcuts should keep their extension hidden even when file extensions are shown.
     /// </summary>
     public bool HideShortcutExtensionWhenShowingFileExtensions { get; set; } = true;
+
+    /// <summary>
+    /// Whether DeskCue mirrors external mapped-folder file widgets as <c>.lnk</c>
+    /// shortcuts inside the default managed storage root. Defaults to true for
+    /// backward compatibility; turning it off deletes DeskCue-created mapped
+    /// shortcuts so the storage folder stays strictly limited to real folders.
+    /// </summary>
+    public bool SyncMappedWidgetShortcuts { get; set; } = true;
+
+    /// <summary>
+    /// Custom root folder where Custom Widgets write relative-path user exports
+    /// (<c>file.writeText</c> etc.). Empty uses <c>%USERPROFILE%\Documents\DeskCue</c>.
+    /// </summary>
+    public string CustomWidgetExportRootPath { get; set; } = string.Empty;
 }

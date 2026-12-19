@@ -383,10 +383,11 @@ public sealed class SearchSettingsSlice
             return true;
         }
 
-        if (linked.Value == WidgetKind.Clipboard &&
-            settings.Clipboard.ClipboardHotkeyEnabled)
+        // The quick-paste hotkey alone does not count: without the widget or
+        // recording there is no clipboard history to search.
+        if (linked.Value == WidgetKind.Clipboard)
         {
-            return true;
+            return settings.Clipboard.ClipboardRecordingEnabled;
         }
 
         string key = linked.Value.ToString();
@@ -403,8 +404,7 @@ public sealed class SearchSettingsSlice
     public static bool MatchesCategory(SearchResultItem item, string categoryId) => categoryId switch
     {
         CategoryAll => true,
-        CategoryApp => item.Kind == SearchResultKind.File &&
-                       FileCategoryHelper.Categorize(item.Title) == FileCategory.App,
+        CategoryApp => item.IsApplication,
         CategoryFile => item.Kind is SearchResultKind.File or SearchResultKind.Folder,
         CategoryFolder => item.Kind == SearchResultKind.Folder,
         CategoryImage => item.Kind == SearchResultKind.File &&
@@ -459,9 +459,36 @@ public sealed class SearchSettingsSlice
 
     /// <summary>
     /// Whether the user has explicitly allowed DeskCue to query the locally running
-    /// Everything instance through its read-only IPC API.
+    /// Everything / compatible IPC file index instance through its read-only IPC API.
     /// </summary>
     public bool SearchEverythingEnabled { get; set; }
+
+    /// <summary>Automatic local file index provider selection ("auto").</summary>
+    public const string FileIndexProviderAuto = "auto";
+
+    /// <summary>Explicitly target voidtools Everything ("everything").</summary>
+    public const string FileIndexProviderEverything = "everything";
+
+    /// <summary>Explicitly target Lertaro's Everything-compatible IPC service ("lertaro").</summary>
+    public const string FileIndexProviderLertaro = "lertaro";
+
+    /// <summary>Default local file index provider mode.</summary>
+    public const string DefaultFileIndexProvider = FileIndexProviderAuto;
+
+    /// <summary>Normalizes the configured file index provider mode to "auto", "everything", or "lertaro".</summary>
+    public static string NormalizeFileIndexProvider(string? provider) =>
+        provider?.Trim().ToLowerInvariant() switch
+        {
+            FileIndexProviderEverything => FileIndexProviderEverything,
+            FileIndexProviderLertaro => FileIndexProviderLertaro,
+            _ => FileIndexProviderAuto
+        };
+
+    /// <summary>
+    /// Preferred local file index provider over the Everything IPC protocol:
+    /// "auto" (detect active IPC provider / Everything / Lertaro), "everything", or "lertaro".
+    /// </summary>
+    public string SearchFileIndexProvider { get; set; } = DefaultFileIndexProvider;
 
     /// <summary>
     /// An optional, user-selected Everything.exe path. An empty value keeps automatic
@@ -477,6 +504,9 @@ public sealed class SearchSettingsSlice
 
     /// <summary>Whether to show recommendations when the search popup opens.</summary>
     public bool SearchShowRecommendations { get; set; } = true;
+
+    /// <summary>Offer a temporary resume bubble and Tab shortcut on an empty search opening.</summary>
+    public bool SearchShowResumeBubble { get; set; } = true;
 
     /// <summary>
     /// Whether the search popup records and shows search history (recent queries
@@ -566,22 +596,21 @@ public sealed class SearchSettingsSlice
     /// </summary>
     public string SearchCategoryLayout { get; set; } = DefaultCategoryLayout;
 
-    /// <summary>Desktop search widget submit handoff mode: "enter" (default) or "instant".</summary>
+    public const string DesktopHandoffInline = "inline";
     public const string DesktopHandoffEnter = "enter";
-
-    /// <summary>Desktop search widget instant handoff mode (syncs on pause/typing to launch SearchPopupWindow).</summary>
     public const string DesktopHandoffInstant = "instant";
+    public const string DefaultDesktopHandoffMode = DesktopHandoffInline;
 
-    /// <summary>Default desktop search widget handoff mode.</summary>
-    public const string DefaultDesktopHandoffMode = DesktopHandoffEnter;
-
-    /// <summary>Normalizes the desktop search widget handoff mode to "enter" or "instant".</summary>
+    // Honor both saved popup behaviors. Missing settings use inline results.
     public static string NormalizeDesktopHandoffMode(string? mode) =>
-        string.Equals(mode?.Trim(), DesktopHandoffInstant, StringComparison.OrdinalIgnoreCase)
-            ? DesktopHandoffInstant
-            : DesktopHandoffEnter;
+        mode?.Trim().ToLowerInvariant() switch
+        {
+            DesktopHandoffEnter => DesktopHandoffEnter,
+            DesktopHandoffInstant => DesktopHandoffInstant,
+            _ => DesktopHandoffInline
+        };
 
-    /// <summary>When the desktop search widget hands off to the global search popup: "enter" or "instant".</summary>
+    /// <summary>Display results in the widget, on Enter in a popup, or automatically in a popup.</summary>
     public string SearchDesktopHandoffMode { get; set; } = DefaultDesktopHandoffMode;
 
     /// <summary>Whether the desktop search widget displays pinned and recent search queries.</summary>
@@ -592,4 +621,92 @@ public sealed class SearchSettingsSlice
 
     /// <summary>Whether the desktop search widget masks queries and history items until the pointer hovers over the widget.</summary>
     public bool SearchDesktopPrivacyMask { get; set; }
+
+    public bool Normalize(int defaultMaxResults = 100)
+    {
+        bool changed = false;
+
+        string everythingPath = SearchEverythingExecutablePath?.Trim() ?? string.Empty;
+        if (!string.Equals(SearchEverythingExecutablePath, everythingPath, StringComparison.Ordinal))
+        {
+            SearchEverythingExecutablePath = everythingPath;
+            changed = true;
+        }
+
+        string fileIndexProvider = NormalizeFileIndexProvider(SearchFileIndexProvider);
+        if (!string.Equals(SearchFileIndexProvider, fileIndexProvider, StringComparison.Ordinal))
+        {
+            SearchFileIndexProvider = fileIndexProvider;
+            changed = true;
+        }
+
+        string normalizedLayout = NormalizeCategoryLayout(SearchCategoryLayout);
+        if (!string.Equals(SearchCategoryLayout, normalizedLayout, StringComparison.Ordinal))
+        {
+            SearchCategoryLayout = normalizedLayout;
+            changed = true;
+        }
+
+        string normalized = NormalizeDefaultTabId(SearchDefaultTab);
+        if (!string.Equals(SearchDefaultTab, normalized, StringComparison.Ordinal))
+        {
+            SearchDefaultTab = normalized;
+            changed = true;
+        }
+
+        if (SearchMaxResults is not (50 or 100 or 200))
+        {
+            SearchMaxResults = defaultMaxResults;
+            changed = true;
+        }
+
+        string categoryMode = SearchCategoryBarMode?.Trim().ToLowerInvariant() ?? "auto";
+        if (categoryMode is not ("auto" or "always" or "hidden"))
+        {
+            categoryMode = "auto";
+        }
+        if (!string.Equals(SearchCategoryBarMode, categoryMode, StringComparison.Ordinal))
+        {
+            SearchCategoryBarMode = categoryMode;
+            changed = true;
+        }
+
+        string defaultSort = SearchDefaultSortColumn?.Trim().ToLowerInvariant() ?? "relevance";
+        if (defaultSort is not ("relevance" or "date" or "name" or "size"))
+        {
+            defaultSort = "relevance";
+        }
+        if (!string.Equals(SearchDefaultSortColumn, defaultSort, StringComparison.Ordinal))
+        {
+            SearchDefaultSortColumn = defaultSort;
+            changed = true;
+        }
+
+        string defaultWebEngine = SearchDefaultWebEngine?.Trim().ToLowerInvariant() ?? "bing";
+        if (defaultWebEngine is not ("bing" or "google" or "duckduckgo" or "baidu" or "custom"))
+        {
+            defaultWebEngine = "bing";
+        }
+        if (!string.Equals(SearchDefaultWebEngine, defaultWebEngine, StringComparison.Ordinal))
+        {
+            SearchDefaultWebEngine = defaultWebEngine;
+            changed = true;
+        }
+
+        string customWebUrl = SearchCustomWebUrl?.Trim() ?? string.Empty;
+        if (!string.Equals(SearchCustomWebUrl, customWebUrl, StringComparison.Ordinal))
+        {
+            SearchCustomWebUrl = customWebUrl;
+            changed = true;
+        }
+
+        string handoffMode = NormalizeDesktopHandoffMode(SearchDesktopHandoffMode);
+        if (!string.Equals(SearchDesktopHandoffMode, handoffMode, StringComparison.Ordinal))
+        {
+            SearchDesktopHandoffMode = handoffMode;
+            changed = true;
+        }
+
+        return changed;
+    }
 }

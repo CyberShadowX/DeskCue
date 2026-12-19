@@ -336,20 +336,54 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
   DependencyError: string;
+  MigrationError: string;
   Index: Integer;
   UnregisteredPath: string;
   StoppedAnyProcess: Boolean;
 begin
   Result := '';
+  // Check the final Inno directory before stopping any process. This also
+  // catches an overridden directory or a concurrent update after discovery.
+  if AutomaticUpdate and (not SameInstallPath(WizardDirValue, ExistingInstallPath)) then
+  begin
+    Result := FmtMessage(ExpandConstant('{cm:UpgradeDirectoryMismatch}'), [ExistingInstallPath, WizardDirValue]);
+    Exit;
+  end;
+  if AutomaticUpdate and (not CanUpgradeDeskCueInPlace(WizardDirValue)) then
+  begin
+    Log('DeskCue installation changed during automatic update.');
+    Result := SetupMessage(msgSetupAborted);
+    Exit;
+  end;
+
+  if (PendingPerUserMigrationSourcePath <> '') and
+     IsAdminInstallMode and
+     IsPerUserProfileInstallPath(WizardDirValue) then
+  begin
+    Result := FmtMessage(ExpandConstant('{cm:PerUserUpgradeScopeMismatch}'), [WizardDirValue]);
+    Exit;
+  end;
+
   PreExistingInstallDirDetected :=
     FileExists(AddBackslash(WizardDirValue) + 'DeskCue.InstallManifest.txt') or
     FileExists(AddBackslash(WizardDirValue) + DeskCueLegacyExeName);
-  StoppedAnyProcess := DirectInstallUpgrade or PreExistingInstallDirDetected;
+  StoppedAnyProcess :=
+    DirectInstallUpgrade or
+    PreExistingInstallDirDetected or
+    (PendingPerUserMigrationSourcePath <> '');
 
-  // Close the DeskCue process belonging to the target install directory as well as
-  // any unregistered portable/unpacked DeskCue.exe holding the single-instance mutex.
+  // Close the DeskCue process belonging to the target install directory, any
+  // per-user source install being migrated to Program Files, and any unregistered
+  // DeskCue.exe holding the single-instance mutex.
   if not StopDeskCueProcessesAtPath(WizardDirValue) then
     Log('DeskCue path-scoped process shutdown failed; Setup will continue with Restart Manager handling file locks.');
+
+  if (PendingPerUserMigrationSourcePath <> '') and
+     (not SameInstallPath(PendingPerUserMigrationSourcePath, WizardDirValue)) then
+  begin
+    if not StopDeskCueProcessesAtPath(PendingPerUserMigrationSourcePath) then
+      Log('DeskCue migration-source process shutdown failed for: ' + PendingPerUserMigrationSourcePath);
+  end;
 
   for Index := 0 to GetArrayLength(RunningUnregisteredProcessPaths) - 1 do
   begin
@@ -362,10 +396,34 @@ begin
     end;
   end;
 
-  // Give the process time to fully exit before Restart Manager / post-install launch runs.
+  // Give the process time to fully exit before Restart Manager / migration uninstall runs.
   if StoppedAnyProcess then
     Sleep(2000);
   Log('DeskCue process termination completed.');
+
+  if PendingPerUserMigrationSourcePath <> '' then
+  begin
+    PendingPerUserMigrationAutoStart := DetectPerUserAutoStartForPath(PendingPerUserMigrationSourcePath);
+    if PendingPerUserMigrationAutoStart then
+      Log('DeskCue detected active autostart on the per-user install and will restore it after migration.');
+    if not MigrateOutOldPerUserInstallation(PendingPerUserMigrationSourcePath, MigrationError) then
+    begin
+      Result := MigrationError;
+      Exit;
+    end;
+    // The old uninstaller may remove StartupApproved along with Run. Carry
+    // the opt-out across that gap without modifying Windows approval bytes.
+    if PendingPerUserMigrationOptOut then
+    begin
+      RegDeleteValue(HKEY_CURRENT_USER, DeskCueInstallStateKey, 'PendingStartupRepairDir');
+      if not RegWriteStringValue(HKEY_CURRENT_USER, DeskCueInstallStateKey, 'StartupOptOutDir', NormalizeDirPath(WizardDirValue)) then
+        Log('Unable to persist the previous startup opt-out.');
+    end;
+    if PendingPerUserMigrationAutoStart and not IsOtherUserProfileInstallPath(PendingPerUserMigrationSourcePath) then
+      if not RegWriteStringValue(HKEY_CURRENT_USER, DeskCueInstallStateKey, 'PendingStartupRepairDir', NormalizeDirPath(WizardDirValue)) then
+        Log('Unable to persist migrated startup preference for a repair install.');
+    CleanupInstallAppCompatFlags(PendingPerUserMigrationSourcePath);
+  end;
 
   // DeskCue must continue to run at normal user integrity so Explorer drag and
   // drop remains available after an upgrade from older Program Files builds.

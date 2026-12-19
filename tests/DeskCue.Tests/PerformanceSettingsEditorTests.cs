@@ -38,11 +38,48 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         Action<SettingsService>? arrange = null)
     {
         var settings = new SettingsService(root);
+        // Runtime SettingsService always runs LoadAsync before the editor binds,
+        // stamping SchemaVersion to CurrentSchemaVersion; keep the helper aligned
+        // so round-trip Save/Load tests don't trigger legacy v7->v8 migration.
+        settings.Settings.SchemaVersion = SettingsMigrationPipeline.CurrentSchemaVersion;
         arrange?.Invoke(settings);
         var coordinator = new PerformanceSettingsCoordinator(settings);
         var interaction = new InteractionSettingsCoordinator(settings);
         return (settings, coordinator, interaction,
             new PerformanceSettingsViewModel(coordinator, interaction, PassthroughLocalize, () => false));
+    }
+
+    [Fact]
+    public async Task ResponsivePreset_PreservesCustomValuesUntilChosenAndCanUndo()
+    {
+        var (service, _, _, editor) = CreateEditor(_root, settings =>
+        {
+            var p = settings.Settings.Performance;
+            p.PerformanceMode = PerformanceOptionKinds.ModeCustom;
+            p.HiddenCacheCleanupDelaySeconds = 60;
+            p.HiddenCacheCleanupScope = PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable;
+            p.PerformanceCacheBudget = PerformanceOptionKinds.CacheBudgetSmall;
+            p.KeepCapsuleContentWarm = false;
+        });
+        var prefs = service.Settings.Performance;
+        Assert.False(editor.CanUndoMode);
+        Assert.Equal(60, prefs.HiddenCacheCleanupDelaySeconds);
+        editor.SelectedPerformanceMode = PerformanceOptionKinds.ModeResponsive;
+        Assert.True(editor.CanUndoMode);
+        Assert.Equal(PerformanceOptionKinds.CacheBudgetLarge, prefs.PerformanceCacheBudget);
+        Assert.Equal(300, prefs.HiddenCacheCleanupDelaySeconds);
+        Assert.True(prefs.KeepCapsuleContentWarm);
+        Assert.True(await service.SaveCheckedAsync());
+        var reopened = new SettingsService(_root);
+        await reopened.LoadAsync();
+        Assert.Equal(PerformanceOptionKinds.ModeResponsive, reopened.Settings.Performance.PerformanceMode);
+        editor.UndoMode();
+        Assert.False(editor.CanUndoMode);
+        Assert.Equal(PerformanceOptionKinds.ModeCustom, prefs.PerformanceMode);
+        Assert.Equal(60, prefs.HiddenCacheCleanupDelaySeconds);
+        Assert.Equal(PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable, prefs.HiddenCacheCleanupScope);
+        Assert.Equal(PerformanceOptionKinds.CacheBudgetSmall, prefs.PerformanceCacheBudget);
+        Assert.False(prefs.KeepCapsuleContentWarm);
     }
 
     [Fact]
@@ -65,20 +102,21 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
             PerformanceOptionKinds.CleanupAfter30Seconds,
             editor.SelectedHiddenCacheCleanupDelaySeconds);
         Assert.Equal(
-            PerformanceOptionKinds.CleanupAfter5Minutes,
+            PerformanceOptionKinds.CleanupAfter15Minutes,
             editor.SelectedVisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(PerformanceOptionKinds.CacheBudgetSmall, editor.SelectedPerformanceCacheBudget);
         Assert.Equal(
             PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable,
             editor.SelectedHiddenCacheCleanupScope);
-        Assert.False(editor.KeepCapsuleContentWarm);
+        Assert.True(editor.KeepCapsuleContentWarm);
         // The custom mode is only offered while selected.
         SettingsOption[] modes = [.. editor.AvailablePerformanceModeOptions];
-        Assert.Equal(2, modes.Length);
+        Assert.Equal(3, modes.Length);
+        Assert.Contains(modes, option => Equals(option.Value, PerformanceOptionKinds.ModeResponsive));
     }
 
     [Fact]
-    public void PresetSelection_AppliesThePresetFieldsAndPersists()
+    public async Task PresetSelection_AppliesThePresetFieldsAndPersists()
     {
         (SettingsService settings, _, _, PerformanceSettingsViewModel editor) = CreateEditor(
             _root,
@@ -98,9 +136,9 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
             editor.SelectedVisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(PerformanceOptionKinds.CacheBudgetBalanced, editor.SelectedPerformanceCacheBudget);
         Assert.Equal(1, notified);
-        settings.SaveAsync().GetAwaiter().GetResult();
+        await settings.SaveAsync();
         var reloaded = new SettingsService(_root);
-        reloaded.LoadAsync().GetAwaiter().GetResult();
+        await reloaded.LoadAsync();
         Assert.Equal(
             PerformanceOptionKinds.ModeBalanced,
             reloaded.Settings.Performance.PerformanceMode);
@@ -118,7 +156,7 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
 
         Assert.Equal(PerformanceOptionKinds.ModeCustom, editor.SelectedPerformanceMode);
         SettingsOption[] modes = [.. editor.AvailablePerformanceModeOptions];
-        Assert.Equal(3, modes.Length);
+        Assert.Equal(4, modes.Length);
         Assert.Equal(
             PerformanceOptionKinds.CleanupAfter5Minutes,
             settings.Settings.Performance.HiddenCacheCleanupDelaySeconds);
@@ -153,6 +191,61 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         Assert.Equal(
             PerformanceOptionKinds.CleanupAfter15Minutes,
             settings.Settings.Performance.VisibleIdleCacheCleanupDelaySeconds);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(10)]
+    [InlineData(30)]
+    public async Task VisibleIdleDelay_PersistsCustomSelection(int seconds)
+    {
+        (SettingsService settings, _, _, PerformanceSettingsViewModel editor) = CreateEditor(
+            _root, service => service.Settings.PerformanceMode = PerformanceOptionKinds.ModeBalanced);
+
+        editor.SelectedVisibleIdleCacheCleanupDelaySeconds = seconds;
+        await settings.SaveAsync();
+        var reloaded = new SettingsService(_root);
+        await reloaded.LoadAsync();
+        Assert.Equal(PerformanceOptionKinds.ModeCustom, reloaded.Settings.PerformanceMode);
+        Assert.Equal(seconds, reloaded.Settings.VisibleIdleCacheCleanupDelaySeconds);
+    }
+
+    [Fact]
+    public async Task IdleTrimDelay_OffMapsToTheTrimSwitchAndKeepsThePresetMode()
+    {
+        (SettingsService settings, _, _, PerformanceSettingsViewModel editor) = CreateEditor(
+            _root, service => service.Settings.PerformanceMode = PerformanceOptionKinds.ModeBalanced);
+
+        Assert.True(editor.IdleWorkingSetTrimEnabled);
+        Assert.Equal(PerformanceOptionKinds.CleanupAfter10Seconds, editor.SelectedIdleWorkingSetTrimDelaySeconds);
+
+        editor.SelectedIdleWorkingSetTrimDelaySeconds = PerformanceOptionKinds.CleanupOff;
+        Assert.False(settings.Settings.Performance.IdleWorkingSetTrimEnabled);
+        Assert.Equal(PerformanceOptionKinds.CleanupOff, editor.SelectedIdleWorkingSetTrimDelaySeconds);
+
+        editor.SelectedIdleWorkingSetTrimDelaySeconds = PerformanceOptionKinds.CleanupAfter5Minutes;
+        Assert.True(settings.Settings.Performance.IdleWorkingSetTrimEnabled);
+        Assert.Equal(
+            PerformanceOptionKinds.CleanupAfter5Minutes,
+            settings.Settings.Performance.IdleWorkingSetTrimDelaySeconds);
+        // The trim delay is not a preset field, so the mode stays Balanced.
+        Assert.Equal(PerformanceOptionKinds.ModeBalanced, editor.SelectedPerformanceMode);
+
+        await settings.SaveAsync();
+        var reloaded = new SettingsService(_root);
+        await reloaded.LoadAsync();
+        Assert.True(reloaded.Settings.IdleWorkingSetTrimEnabled);
+        Assert.Equal(PerformanceOptionKinds.CleanupAfter5Minutes, reloaded.Settings.IdleWorkingSetTrimDelaySeconds);
+    }
+
+    [Theory]
+    [InlineData(10, 10)]
+    [InlineData(900, 900)]
+    [InlineData(-1, 10)]
+    [InlineData(17, 10)]
+    public void IdleTrimDelay_NormalizesToTheSharedFiniteChoices(int stored, int expected)
+    {
+        Assert.Equal(expected, PerformanceSettingsPolicy.NormalizeIdleWorkingSetTrimDelaySeconds(stored));
     }
 
     [Fact]
@@ -239,19 +332,20 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
             PerformanceOptionKinds.ModeBalanced,
             performance.PerformanceMode);
 
-        // ResourceSaver disables capsule warm retention; toggling KeepCapsuleContentWarm
-        // explicitly switches the performance mode to Custom.
+        // ResourceSaver keeps capsule content warm; toggling KeepCapsuleContentWarm
+        // off explicitly switches the performance mode to Custom.
         editor.SelectedPerformanceMode = PerformanceOptionKinds.ModeResourceSaver;
-        Assert.False(performance.KeepCapsuleContentWarm);
-        Assert.False(editor.KeepCapsuleContentWarm);
-        editor.KeepCapsuleContentWarm = true;
         Assert.True(performance.KeepCapsuleContentWarm);
         Assert.True(editor.KeepCapsuleContentWarm);
+        editor.KeepCapsuleContentWarm = false;
+        Assert.False(performance.KeepCapsuleContentWarm);
+        Assert.False(editor.KeepCapsuleContentWarm);
         Assert.Equal(PerformanceOptionKinds.ModeCustom, editor.SelectedPerformanceMode);
         editor.SelectedPerformanceMode = PerformanceOptionKinds.ModeBalanced;
         Assert.Equal(
             PerformanceOptionKinds.ModeBalanced,
             performance.PerformanceMode);
+        Assert.True(performance.KeepCapsuleContentWarm);
     }
 
     [Fact]
@@ -289,8 +383,12 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
 
         SettingsOption[] visibleDelays =
             [.. editor.AvailableVisibleIdleCacheCleanupDelayOptions];
-        Assert.Equal(5, visibleDelays.Length);
-        Assert.Equal(PerformanceOptionKinds.CleanupAfter15Minutes, visibleDelays[4].Value);
+        Assert.Equal(new object[] { -1, 10, 30, 60, 300, 600, 900 }, visibleDelays.Select(option => option.Value));
+        Assert.Equal("Settings.Performance.IdleDelay.Off", visibleDelays[0].DisplayName);
+        Assert.Equal("Settings.Performance.VisibleIdleCleanup.10Seconds", visibleDelays[1].DisplayName);
+
+        SettingsOption[] trimDelays = [.. editor.AvailableIdleWorkingSetTrimDelayOptions];
+        Assert.Equal(visibleDelays.Select(option => option.Value), trimDelays.Select(option => option.Value));
 
         SettingsOption[] budgets = [.. editor.AvailablePerformanceCacheBudgetOptions];
         Assert.Equal(3, budgets.Length);

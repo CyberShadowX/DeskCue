@@ -7,6 +7,17 @@ namespace DeskCue.Tests;
 
 public sealed class ManagedStoragePathServiceTests
 {
+    [Theory]
+    [InlineData(@"D:\BOX", @"d:\", true)]
+    [InlineData(@"C:\Users\Simon\Documents\Custom", @"C:\Users\Simon\DeskCue", true)]
+    [InlineData(@"D:\BOX", @"E:\DeskCue", false)]
+    [InlineData(@"\\server\share\DeskCue", @"D:\", false)]
+    public void SameDriveRoot_IdentifiesTheVolumeRegardlessOfStorageFolder(
+        string currentPath, string candidate, bool expected)
+    {
+        Assert.Equal(expected, ManagedStoragePathService.SameDriveRoot(currentPath, candidate));
+    }
+
     [Fact]
     public void SelectRecommendedPath_PrefersConciseDDeskCueWhenDDriveIsSuitable()
     {

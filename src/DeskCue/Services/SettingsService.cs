@@ -66,7 +66,7 @@ public enum SettingsChangeKind
 /// </summary>
 public sealed class SettingsService
 {
-    public const double DefaultWidgetOpacity = 0.80;
+    public const double DefaultWidgetOpacity = Contracts.WidgetMaterialKinds.DefaultOpacity;
     public const double MinWidgetOpacity = 0.0;
     public const double MaxWidgetOpacity = 1.0;
     public const double DefaultWidgetMaterialIntensity = 0.65;
@@ -140,6 +140,8 @@ public sealed class SettingsService
     public const string WidgetLayerModeDesktopPinned = Contracts.WidgetLayerModes.DesktopPinned;
     public const string WidgetLayerModeQuickReveal = Contracts.WidgetLayerModes.QuickReveal;
     public const string DynamicClickRaiseScopeSingle = Contracts.DynamicClickRaiseScopes.Single;
+    public const string DynamicClickRaiseScopeCurrentDisplay = Contracts.DynamicClickRaiseScopes.CurrentDisplay;
+    public const string DynamicClickRaiseScopeAllDisplays = Contracts.DynamicClickRaiseScopes.AllDisplays;
     public const string DynamicClickRaiseScopeGroup = Contracts.DynamicClickRaiseScopes.Group;
     public const string WidgetChromeModeStandard = WidgetChromeModeNames.Standard;
     public const string WidgetChromeModeCompact = WidgetChromeModeNames.Compact;
@@ -288,6 +290,7 @@ public sealed class SettingsService
     public const string LanguageBengali = "bn-BD";
     public const string LanguageRussian = "ru-RU";
     public const string LanguageKorean = "ko-KR";
+    public const string LanguageTurkish = "tr-TR";
     public const double DefaultWidgetWidth = 280;
     public const double DefaultWidgetHeight = 400;
     public const bool DefaultGlobalHotkeyEnabled = true;
@@ -304,7 +307,7 @@ public sealed class SettingsService
     public const double MinWidgetHeight = 25;
     public const double DefaultIconSize = 30;
     public const double MinIconSize = 24;
-    public const double MaxIconSize = 56;
+    public const double MaxIconSize = 96;
     public const double DefaultTextSize = 11.5;
     public const double MinTextSize = QuickCaptureOptionKinds.MinTextSize;
     public const double MaxTextSize = QuickCaptureOptionKinds.MaxTextSize;
@@ -397,6 +400,7 @@ public const int DefaultSearchMaxResults = 100;
                 [nameof(AppSettings.Language)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.AutoStart)] = DefaultPreferencePreservationReason.SystemIntegration,
                 [nameof(AppSettings.AutoStartDefaultApplied)] = DefaultPreferencePreservationReason.SystemIntegration,
+                [nameof(AppSettings.AutoStartPreference)] = DefaultPreferencePreservationReason.SystemIntegration,
                 [nameof(AppSettings.AutoStartMode)] = DefaultPreferencePreservationReason.SystemIntegration,
                 [nameof(AppSettings.FeatureWidgetEnabledStates)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.QuickCaptureEnabled)] = DefaultPreferencePreservationReason.UserChoice,
@@ -419,6 +423,8 @@ public const int DefaultSearchMaxResults = 100;
                 [nameof(AppSettings.DesktopAutoOrganizationEnabled)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.DesktopAutoOrganizationDelaySeconds)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.DesktopAutoOrganizationBaselineUtc)] = DefaultPreferencePreservationReason.RuntimeState,
+                [nameof(AppSettings.DesktopShortcutAutoUpdateEnabled)] = DefaultPreferencePreservationReason.UserChoice,
+                [nameof(AppSettings.DesktopShortcutAutoUpdateBaselineUtc)] = DefaultPreferencePreservationReason.RuntimeState,
                 [nameof(AppSettings.ClipboardExcludedApps)] = DefaultPreferencePreservationReason.UserData,
                 [nameof(AppSettings.DefaultManagedStorageRootPath)] = DefaultPreferencePreservationReason.Storage,
                 [nameof(AppSettings.AutomaticBackupDirectory)] = DefaultPreferencePreservationReason.Storage,
@@ -437,6 +443,8 @@ public const int DefaultSearchMaxResults = 100;
                 [nameof(AppSettings.CloudBackupLastUnverifiedUtcTicks)] = DefaultPreferencePreservationReason.RuntimeState,
                 [nameof(AppSettings.ManagedStorageDesktopShortcutEnabled)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.ManagedStorageDesktopShortcutPath)] = DefaultPreferencePreservationReason.SystemIntegration,
+                [nameof(AppSettings.SyncMappedWidgetShortcuts)] = DefaultPreferencePreservationReason.UserChoice,
+                [nameof(AppSettings.CustomWidgetExportRootPath)] = DefaultPreferencePreservationReason.Storage,
                 [nameof(AppSettings.HasCompletedOnboarding)] = DefaultPreferencePreservationReason.RuntimeState,
                 [nameof(AppSettings.OnboardingStepIndex)] = DefaultPreferencePreservationReason.RuntimeState,
                 [nameof(AppSettings.CompletedOnboardingVersion)] = DefaultPreferencePreservationReason.RuntimeState,
@@ -447,6 +455,7 @@ public const int DefaultSearchMaxResults = 100;
                 [nameof(AppSettings.ShowReleaseNotesAfterUpdate)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.LastRunVersion)] = DefaultPreferencePreservationReason.RuntimeState,
                 [nameof(AppSettings.AutoDownloadUpdates)] = DefaultPreferencePreservationReason.UserChoice,
+                [nameof(AppSettings.AutoSwitchUpdateRoute)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.ShowUpdateToastNotification)] = DefaultPreferencePreservationReason.UserChoice,
                 [nameof(AppSettings.SchemaVersion)] = DefaultPreferencePreservationReason.RuntimeState
             };
@@ -495,6 +504,7 @@ public const int DefaultSearchMaxResults = 100;
     public event Action? SettingsChanged;
     public event Action? AppearancePreviewChanged;
     public event Action<SettingsPersistenceFailure>? PersistenceFailed;
+    public event Action? PersistenceSucceeded;
 
     /// <summary>
     /// Raised after a locally-committed save (batch 3a): carries the commit
@@ -555,6 +565,7 @@ public const int DefaultSearchMaxResults = 100;
         settings.VisibleIdleCacheCleanupDelaySeconds = PerformanceSettingsPolicy.DefaultVisibleIdleCacheCleanupDelaySeconds;
         settings.TransientWindowReleaseDelaySeconds = PerformanceSettingsPolicy.DefaultTransientWindowReleaseDelaySeconds;
         settings.IdleWorkingSetTrimEnabled = PerformanceSettingsPolicy.DefaultIdleWorkingSetTrimEnabled;
+        settings.Performance.IdleWorkingSetTrimDelaySeconds = PerformanceSettingsPolicy.DefaultIdleWorkingSetTrimDelaySeconds;
         settings.ImmediateHiddenWorkingSetTrimEnabled = PerformanceSettingsPolicy.DefaultImmediateHiddenWorkingSetTrimEnabled;
         settings.Performance.QuiescenceWorkingSetTrimEnabled = PerformanceSettingsPolicy.DefaultQuiescenceWorkingSetTrimEnabled;
         settings.PerformanceCacheBudget = PerformanceSettingsPolicy.DefaultCacheBudget;
@@ -576,6 +587,7 @@ public const int DefaultSearchMaxResults = 100;
         // Schema-v10 background fields reset through the slice so the
         // facade-access ratchet stays untouched.
         WidgetShellSettingsSlice backgroundShell = settings.WidgetShell;
+        backgroundShell.WidgetMicaSource = null;
         backgroundShell.WidgetBackgroundMode = null;
         backgroundShell.WidgetBackgroundUnifiedImage = null;
         backgroundShell.WidgetBackgroundPanoramaImage = null;
@@ -588,7 +600,7 @@ public const int DefaultSearchMaxResults = 100;
         backgroundShell.WidgetAnimationEasingIntensity = WidgetAnimationEasingStandard;
         backgroundShell.WidgetAnimationStaggerEnabled = false;
         settings.WidgetLayerMode = WidgetLayerModeDynamic;
-        settings.WidgetShell.DynamicClickRaiseScope = DynamicClickRaiseScopeGroup;
+        settings.WidgetShell.DynamicClickRaiseScope = DynamicClickRaiseScopeCurrentDisplay;
         settings.KeepWidgetsVisibleOnShowDesktop = true;
         settings.DisplayWidgetChromeMode = WidgetChromeModeOverlay;
         settings.InteractiveWidgetChromeMode = WidgetChromeModeStandard;
@@ -620,6 +632,13 @@ public const int DefaultSearchMaxResults = 100;
         settings.WidgetCompactCollapseDelayMs = SensitiveWidgetCompactCollapseDelayMs;
         settings.WidgetCompactMediaCornerMode = WidgetCompactMediaCornerFollowWidget;
         settings.WidgetTitleIconMode = WidgetTitleIconModeColor;
+        settings.WidgetShell.WidgetTitleAlignment = "Left";
+        settings.WidgetShell.WidgetTitleFontSize = 0;
+        settings.WidgetShell.WidgetTitleOpacity = 1;
+        settings.WidgetShell.WidgetCompactHeight = 0;
+        settings.WidgetShell.WidgetCompactHeightIsCustom = false;
+        settings.WidgetShell.WidgetCompactCustomHeight = 0;
+        settings.WidgetShell.FileGridSnapEnabled = false;
         settings.WidgetOpacity = DefaultWidgetOpacity;
         settings.IconSize = DefaultIconSize;
         settings.TextSize = DefaultTextSize;
@@ -627,6 +646,7 @@ public const int DefaultSearchMaxResults = 100;
         settings.LayoutDensity = LayoutDensityStandard;
         settings.HorizontalSpacingScale = DefaultHorizontalSpacingScale;
         settings.VerticalSpacingScale = DefaultVerticalSpacingScale;
+        settings.FileWidget.FileIconProfile = null;
         settings.FileNameWidthScale = DefaultFileNameWidthScale;
         settings.FileNameLineCount = DefaultFileNameLineCount;
         settings.ShowFileExtensions = false;
@@ -676,6 +696,12 @@ public const int DefaultSearchMaxResults = 100;
         settings.TodoDefaultReminderOffsetMinutes = DefaultTodoReminderOffsetMinutes;
         settings.Todo.TodoAllDayReminderEnabled = true;
         settings.Todo.TodoAllDayReminderTimeMinutes = DefaultTodoAllDayReminderTimeMinutes;
+        settings.Todo.TodoRecognizeTime = true;
+        settings.Todo.TodoMorningMinutes = 540;
+        settings.Todo.TodoNoonMinutes = 720;
+        settings.Todo.TodoAfternoonMinutes = 900;
+        settings.Todo.TodoEveningMinutes = 1200;
+        settings.Todo.TodoBedtimeMinutes = 1320;
         settings.TodoUseWideDetailPane = true;
         settings.TodoLayoutMode = TodoLayoutModeAuto;
         settings.TodoAutoSelectFirstInWideLayout = true;
@@ -686,6 +712,9 @@ public const int DefaultSearchMaxResults = 100;
         settings.Music.MusicShowLyrics = true;
         settings.Music.MusicShowCapsuleLyrics = true;
         settings.Music.MusicSpectrumStyle = MusicSpectrumStyleAuto;
+        settings.Music.MusicSpectrumLiveAudioCapture = false;
+settings.Weather.WeatherPlaces = [];
+settings.Weather.WeatherDefaultPlaceId = string.Empty;
 settings.WeatherAutoLocation = true;
 settings.WeatherCityName = string.Empty;
 settings.WeatherLatitude = 0;
@@ -694,7 +723,7 @@ settings.WeatherTemperatureUnit = WeatherTemperatureUnitCelsius;
 settings.WeatherWindSpeedUnit = WeatherWindSpeedUnitKmh;
 settings.WeatherDefaultView = WeatherDefaultViewToday;
 settings.WeatherSkin = WeatherSkinStandard;
-settings.WeatherIconStyle = WeatherIconStyleFluent;
+settings.WeatherIconStyle = WeatherOptionKinds.DefaultIconStyle;
 settings.WeatherDataSource = WeatherDataSourceMsn;
 settings.WeatherShowForecast = true;
 settings.WeatherShowSunrise = true;
@@ -711,8 +740,10 @@ settings.WeatherRefreshIntervalMinutes = 60;
         settings.SearchDisplayMode = "Spotlight";
         settings.SearchIncludeDeskCueContent = true;
         settings.SearchEverythingEnabled = false;
+        settings.Search.SearchFileIndexProvider = SearchSettingsSlice.DefaultFileIndexProvider;
         settings.SearchEverythingAdvancedSyntaxEnabled = false;
         settings.SearchShowRecommendations = true;
+        settings.Search.SearchShowResumeBubble = true;
         settings.SearchMaxResults = DefaultSearchMaxResults;
         settings.SearchDefaultTab = "all";
         settings.SearchSaveHistory = true;
@@ -767,17 +798,27 @@ settings.WeatherRefreshIntervalMinutes = 60;
         settings.GlobalHotkeyModifiers = DefaultGlobalHotkeyModifiers;
         settings.GlobalHotkeyKey = DefaultGlobalHotkeyKey;
         settings.DesktopDoubleClickEnabled = false;
+        settings.Core.EnableShellContextMenu = !AppDistributionService.Current.IsMicrosoftStore;
         settings.DoubleClickToOpen = true;
         settings.FileWidgetFolderOpenBehavior = FileWidgetFolderOpenBehaviorNames.Explorer;
         settings.FileItemSystemContextMenuEnabled = false;
+        settings.FileWidget.FileMenuToolbarLayout = FileMenuPreferences.Labels;
+        settings.FileWidget.FileMenuEntries = [];
+        settings.FileWidget.FileMenuArchiveTool = ArchiveToolIds.Auto;
         settings.HideShortcutArrowOverlay = true;
         settings.ResizeSnapEnabled = true;
         settings.WidgetSnapSpacing = DefaultWidgetSnapSpacing;
 settings.ShowListItemDetails = false;
 settings.ShowFileItemPathTooltips = true;
+settings.FileWidget.ShowFileWidgetScrollBar = true;
 settings.CustomAccentColor = "#0078D4";
 settings.FocusClickedWidgetOnRaise = false;
         ApplyDefaultClipboardPreferences(settings.Clipboard, preserveExcludedApps: true);
+        // An enabled Clipboard widget keeps recording across a restore; see
+        // ClipboardRecordingPolicy.
+        ClipboardRecordingPolicy.ApplyClipboardWidgetEnabledState(
+            settings.Clipboard,
+            FeatureWidgetSettings.IsEnabled(settings, WidgetKind.Clipboard));
     }
 
     public SettingsService(ISettingsPersistenceSink? persistenceSink = null)
@@ -788,6 +829,8 @@ settings.FocusClickedWidgetOnRaise = false;
         Layout = new WidgetLayoutStore(
             Path.Combine(Path.GetDirectoryName(_settingsPath)!, "widget-layout.json"));
         _persistenceSink = persistenceSink ?? new LocalPersistenceSink();
+        CustomWidgetLocalFileEngine.ConfiguredExportRootProvider =
+            () => Settings.FileWidget.CustomWidgetExportRootPath;
     }
 
     internal SettingsService(string dataDir, ISettingsPersistenceSink? persistenceSink = null)
@@ -1129,7 +1172,11 @@ settings.FocusClickedWidgetOnRaise = false;
         try
         {
             var json = await File.ReadAllTextAsync(legacyPath);
-            await File.WriteAllTextAsync(_settingsPath, json);
+            // Same commit protocol as every later save (unique temp file,
+            // then move into place): a write interrupted here must leave no
+            // primary file at all, so the next launch retries the migration
+            // instead of loading - and then quarantining - a torn copy.
+            await ResilientJsonStore.SaveAsync(_settingsPath, json);
         }
         catch (Exception ex)
         {
@@ -1246,6 +1293,7 @@ settings.FocusClickedWidgetOnRaise = false;
 
             try
             {
+                PersistenceSucceeded?.Invoke();
                 if (_lastCommitWroteSettingsFile || _forceNextLocalPersistNotice)
                 {
                     LocalPersistCompleted?.Invoke(commitId);
@@ -1492,6 +1540,8 @@ settings.FocusClickedWidgetOnRaise = false;
         parsed.DesktopOrganization.DesktopOrganizationRules is null ||
         parsed.WidgetShell.WidgetCapsuleBarOrder is null ||
         parsed.WidgetShell.WidgetCapsuleFreePlacements is null ||
+        parsed.Weather.WeatherPlaces is null ||
+        parsed.Weather.WeatherPlaces.Any(place => place is null) ||
         parsed.Clipboard.ClipboardExcludedApps is null;
 
     public static void ApplyDefaultClipboardPreferences(
@@ -1519,6 +1569,10 @@ settings.FocusClickedWidgetOnRaise = false;
         }
         clipboard.ClipboardMaxItems = 500;
         clipboard.ClipboardRetentionDays = 30;
+        // New profiles do not record until the Clipboard widget (or its
+        // onboarding card) or the recording switch is turned on.
+        clipboard.ClipboardRecordingEnabled = false;
+        clipboard.ClipboardRecordingPinnedByUser = false;
         clipboard.ClipboardHotkeyEnabled = true;
         clipboard.ClipboardHotkeyActivationKind = HotkeyActivationKind.Chord;
         clipboard.ClipboardHotkeyModifiers = (int)HotkeyModifierKeys.Alt;
@@ -1575,6 +1629,7 @@ settings.FocusClickedWidgetOnRaise = false;
             return false;
         }
 
+        WeatherPlaceBook.Normalize(parsed.Weather);
         AppSettings before;
         bool appearanceOrAnimationOnly;
         lock (_lock)
@@ -2109,7 +2164,7 @@ settings.FocusClickedWidgetOnRaise = false;
                 await Task.Delay(1000, token);
                 if (!token.IsCancellationRequested)
                 {
-                    saved = await SaveToFileOnlyAsync();
+                    saved = await SaveToFileOnlyAsync(allowUnchangedSettingsSkip: true);
                     if (!saved && !token.IsCancellationRequested)
                     {
                         // One bounded retry: a refused or timed-out commit is
@@ -2120,7 +2175,7 @@ settings.FocusClickedWidgetOnRaise = false;
                         await Task.Delay(5000, token);
                         if (!token.IsCancellationRequested)
                         {
-                            saved = await SaveToFileOnlyAsync();
+                            saved = await SaveToFileOnlyAsync(allowUnchangedSettingsSkip: true);
                         }
                     }
                 }
@@ -2365,6 +2420,7 @@ settings.FocusClickedWidgetOnRaise = false;
         parsed.HasResolvedInitialFileWidgetSetup = before.HasResolvedInitialFileWidgetSetup;
         parsed.Core.AutoStart = before.Core.AutoStart;
         parsed.Core.AutoStartMode = before.Core.AutoStartMode;
+        parsed.Core.AutoStartPreference = before.Core.AutoStartPreference;
         parsed.Core.AutoStartDefaultApplied = before.Core.AutoStartDefaultApplied;
         parsed.FullyElevatedNoticeAcknowledgedUtcTicks = before.FullyElevatedNoticeAcknowledgedUtcTicks;
         parsed.HasCompletedOnboarding = before.HasCompletedOnboarding;
@@ -2376,6 +2432,8 @@ settings.FocusClickedWidgetOnRaise = false;
         parsed.FileWidget.DefaultManagedStorageRootPath = before.FileWidget.DefaultManagedStorageRootPath;
         parsed.FileWidget.ManagedStorageDesktopShortcutEnabled = before.FileWidget.ManagedStorageDesktopShortcutEnabled;
         parsed.FileWidget.ManagedStorageDesktopShortcutPath = before.FileWidget.ManagedStorageDesktopShortcutPath;
+        parsed.FileWidget.SyncMappedWidgetShortcuts = before.FileWidget.SyncMappedWidgetShortcuts;
+        parsed.FileWidget.CustomWidgetExportRootPath = before.FileWidget.CustomWidgetExportRootPath;
         parsed.Search.SearchEverythingExecutablePath = before.Search.SearchEverythingExecutablePath;
         parsed.Search.SearchPopupCustomX = before.Search.SearchPopupCustomX;
         parsed.Search.SearchPopupCustomY = before.Search.SearchPopupCustomY;
@@ -2678,6 +2736,12 @@ settings.FocusClickedWidgetOnRaise = false;
         }
 
         changed |= WidgetForegroundSettings.NormalizeGlobal(settings);
+        var widgetShell = settings.WidgetShell;
+        if (MicaSourceKinds.Stored(widgetShell.WidgetMicaSource) != widgetShell.WidgetMicaSource)
+        {
+            widgetShell.WidgetMicaSource = null;
+            changed = true;
+        }
         changed |= WidgetBackgroundCustomization.NormalizeGlobal(settings);
 
         if (settings.WidgetBorderColorMode is not (
@@ -2991,6 +3055,7 @@ settings.FocusClickedWidgetOnRaise = false;
             changed = true;
         }
 
+        changed |= WidgetTitleStyle.Normalize(settings.WidgetShell);
         string normalizedTitleIconMode = NormalizeWidgetTitleIconModeSetting(settings.WidgetTitleIconMode);
         if (!string.Equals(settings.WidgetTitleIconMode, normalizedTitleIconMode, StringComparison.Ordinal))
         {
@@ -3086,6 +3151,7 @@ settings.FocusClickedWidgetOnRaise = false;
             changed = true;
         }
 
+        changed |= FileIconProfileMigration.Normalize(settings);
         string resolvedLayoutDensity = settings.LayoutDensity == LayoutDensityCustom
             ? LayoutDensityCustom
             : ResolveLayoutDensityPreset(settings);
@@ -3143,19 +3209,11 @@ settings.FocusClickedWidgetOnRaise = false;
             : defaultValue;
     }
 
-    public static double NormalizeIconSize(double value)
-    {
-        return double.IsFinite(value)
-            ? Math.Clamp(value, MinIconSize, MaxIconSize)
-            : DefaultIconSize;
-    }
+    public static double NormalizeIconSize(double value) =>
+        NormalizeScale(value, DefaultIconSize, MinIconSize, MaxIconSize);
 
-    public static double NormalizeTextSize(double value)
-    {
-        return double.IsFinite(value)
-            ? Math.Clamp(value, MinTextSize, MaxTextSize)
-            : DefaultTextSize;
-    }
+    public static double NormalizeTextSize(double value) =>
+        NormalizeScale(value, DefaultTextSize, MinTextSize, MaxTextSize);
 
     private static bool NormalizeOptionalTextSize(double value, Action<double> assign)
     {
@@ -3214,6 +3272,11 @@ settings.FocusClickedWidgetOnRaise = false;
             return;
         }
 
+        if (Contracts.LayoutDensityKinds.IsDesktop(preset))
+        {
+            settings.FileWidget.FileIconProfile = Contracts.FileIconProfile.FromPreset(preset);
+            return;
+        }
         settings.IconSize = values.IconSize;
         settings.TextSize = values.TextSize;
         settings.LayoutDensityScale = values.DensityScale;
@@ -3232,7 +3295,8 @@ settings.FocusClickedWidgetOnRaise = false;
             settings.LayoutDensityScale,
             settings.HorizontalSpacingScale,
             settings.VerticalSpacingScale,
-            settings.FileNameWidthScale);
+            settings.FileNameWidthScale,
+            settings.FileNameLineCount);
     }
 
     private static bool NearlyEqual(double left, double right) =>
@@ -3447,7 +3511,8 @@ settings.FocusClickedWidgetOnRaise = false;
         return value switch
         {
             DynamicClickRaiseScopeSingle => DynamicClickRaiseScopeSingle,
-            _ => DynamicClickRaiseScopeGroup
+            DynamicClickRaiseScopeAllDisplays or DynamicClickRaiseScopeGroup => DynamicClickRaiseScopeAllDisplays,
+            _ => DynamicClickRaiseScopeCurrentDisplay
         };
     }
 
@@ -3462,7 +3527,7 @@ settings.FocusClickedWidgetOnRaise = false;
         }
 
         if (settings.Language is not (LanguageSystem or LanguageChinese or LanguageChineseTraditional or LanguageEnglish or LanguageJapanese or LanguageGerman or LanguagePortuguese
-            or LanguageHindi or LanguageSpanish or LanguageFrench or LanguageArabic or LanguageBengali or LanguageRussian or LanguageKorean))
+            or LanguageHindi or LanguageSpanish or LanguageFrench or LanguageArabic or LanguageBengali or LanguageRussian or LanguageKorean or LanguageTurkish))
         {
             settings.Language = LanguageSystem;
             changed = true;
@@ -3522,6 +3587,7 @@ settings.FocusClickedWidgetOnRaise = false;
             widget.Metadata ??= [];
             changed |= PruneWidgetFileAddedAtEntries(widget);
 
+            changed |= WidgetTitleStyle.Normalize(widget);
             if (widget.IconSizeOverride is { } iconSizeOverride)
             {
                 double normalizedIconSize = NormalizeIconSize(iconSizeOverride);
@@ -3534,8 +3600,11 @@ settings.FocusClickedWidgetOnRaise = false;
 
             if (widget.CompactWidth is { } compactWidth)
             {
-                double normalizedCompactWidth = WidgetCompactBoundsCalculator.ClampLogicalWidth(compactWidth);
-                if (Math.Abs(compactWidth - normalizedCompactWidth) > 0.0001)
+                double? normalizedCompactWidth = double.IsFinite(compactWidth)
+                    ? WidgetCompactBoundsCalculator.ClampLogicalWidth(compactWidth)
+                    : null;
+                if (normalizedCompactWidth != compactWidth &&
+                    (!normalizedCompactWidth.HasValue || Math.Abs(compactWidth - normalizedCompactWidth.Value) > 0.0001))
                 {
                     widget.CompactWidth = normalizedCompactWidth;
                     changed = true;
@@ -3583,6 +3652,21 @@ settings.FocusClickedWidgetOnRaise = false;
                         widget.Metadata[WidgetCollapseBehaviorNames.MetadataKey] = normalizedValue;
                         changed = true;
                     }
+                }
+            }
+
+            if (widget.Metadata.TryGetValue(WidgetCompactExpansionDirectionPolicy.OverrideMetadataKey, out string? expansionDirectionValue))
+            {
+                string? normalizedDirection = WidgetCompactExpansionDirectionPolicy.NormalizeOverride(expansionDirectionValue);
+                if (normalizedDirection is null)
+                {
+                    widget.Metadata.Remove(WidgetCompactExpansionDirectionPolicy.OverrideMetadataKey);
+                    changed = true;
+                }
+                else if (!string.Equals(expansionDirectionValue, normalizedDirection, StringComparison.Ordinal))
+                {
+                    widget.Metadata[WidgetCompactExpansionDirectionPolicy.OverrideMetadataKey] = normalizedDirection;
+                    changed = true;
                 }
             }
 
@@ -3682,6 +3766,7 @@ settings.FocusClickedWidgetOnRaise = false;
                 if (survivor is not null)
                 {
                     ApplyDissolvedGroupLayoutToMember(group, survivor);
+                    WidgetGroupCompactStatePolicy.ClearStaleCompactPlacementOnUngroup(group, survivor, settings.WidgetShell.WidgetCollapseBehavior);
                     MigrateDissolvedGroupTopologySurface(settings, group.SurfaceId, survivor.Id);
                 }
             }
@@ -3863,6 +3948,12 @@ settings.FocusClickedWidgetOnRaise = false;
             return GetDefaultManagedStorageRootPath();
         }
     }
+
+    public static string GetDefaultCustomWidgetExportRootPath() =>
+        CustomWidgetLocalFileEngine.GetDefaultExportRootPath();
+
+    public static string NormalizeCustomWidgetExportRootPath(string? path) =>
+        CustomWidgetLocalFileEngine.ResolveEffectiveExportRootPath(path);
 
     private static bool NormalizeOrganizerSettings(AppSettings settings)
     {
@@ -4297,90 +4388,8 @@ settings.FocusClickedWidgetOnRaise = false;
         return changed;
     }
 
-    private static bool NormalizeSearchSettings(AppSettings settings)
-    {
-        bool changed = false;
-
-        string everythingPath = settings.SearchEverythingExecutablePath?.Trim() ?? string.Empty;
-        if (!string.Equals(
-                settings.SearchEverythingExecutablePath,
-                everythingPath,
-                StringComparison.Ordinal))
-        {
-            settings.SearchEverythingExecutablePath = everythingPath;
-            changed = true;
-        }
-
-        string normalizedLayout = SearchSettingsSlice.NormalizeCategoryLayout(
-            settings.Search.SearchCategoryLayout);
-        if (!string.Equals(settings.Search.SearchCategoryLayout, normalizedLayout, StringComparison.Ordinal))
-        {
-            settings.Search.SearchCategoryLayout = normalizedLayout;
-            changed = true;
-        }
-
-        string normalized = SearchSettingsSlice.NormalizeDefaultTabId(settings.SearchDefaultTab);
-        if (!string.Equals(settings.SearchDefaultTab, normalized, StringComparison.Ordinal))
-        {
-            settings.SearchDefaultTab = normalized;
-            changed = true;
-        }
-
-        if (settings.SearchMaxResults is not (50 or 100 or 200))
-        {
-            settings.SearchMaxResults = DefaultSearchMaxResults;
-            changed = true;
-        }
-
-        string categoryMode = settings.Search.SearchCategoryBarMode?.Trim().ToLowerInvariant() ?? "auto";
-        if (categoryMode is not ("auto" or "always" or "hidden"))
-        {
-            categoryMode = "auto";
-        }
-        if (!string.Equals(settings.Search.SearchCategoryBarMode, categoryMode, StringComparison.Ordinal))
-        {
-            settings.Search.SearchCategoryBarMode = categoryMode;
-            changed = true;
-        }
-
-        string defaultSort = settings.Search.SearchDefaultSortColumn?.Trim().ToLowerInvariant() ?? "relevance";
-        if (defaultSort is not ("relevance" or "date" or "name" or "size"))
-        {
-            defaultSort = "relevance";
-        }
-        if (!string.Equals(settings.Search.SearchDefaultSortColumn, defaultSort, StringComparison.Ordinal))
-        {
-            settings.Search.SearchDefaultSortColumn = defaultSort;
-            changed = true;
-        }
-
-        string defaultWebEngine = settings.Search.SearchDefaultWebEngine?.Trim().ToLowerInvariant() ?? "bing";
-        if (defaultWebEngine is not ("bing" or "google" or "duckduckgo" or "baidu" or "custom"))
-        {
-            defaultWebEngine = "bing";
-        }
-        if (!string.Equals(settings.Search.SearchDefaultWebEngine, defaultWebEngine, StringComparison.Ordinal))
-        {
-            settings.Search.SearchDefaultWebEngine = defaultWebEngine;
-            changed = true;
-        }
-
-        string customWebUrl = settings.Search.SearchCustomWebUrl?.Trim() ?? string.Empty;
-        if (!string.Equals(settings.Search.SearchCustomWebUrl, customWebUrl, StringComparison.Ordinal))
-        {
-            settings.Search.SearchCustomWebUrl = customWebUrl;
-            changed = true;
-        }
-
-        string handoffMode = SearchSettingsSlice.NormalizeDesktopHandoffMode(settings.Search.SearchDesktopHandoffMode);
-        if (!string.Equals(settings.Search.SearchDesktopHandoffMode, handoffMode, StringComparison.Ordinal))
-        {
-            settings.Search.SearchDesktopHandoffMode = handoffMode;
-            changed = true;
-        }
-
-        return changed;
-    }
+    private static bool NormalizeSearchSettings(AppSettings settings) =>
+        settings.Search.Normalize(DefaultSearchMaxResults);
 
     private static bool NormalizeClipboardSettings(AppSettings settings)
     {
@@ -4482,6 +4491,14 @@ settings.FocusClickedWidgetOnRaise = false;
         if (clipboard.ClipboardRetentionDays is not (0 or 1 or 7 or 30 or 90))
         {
             clipboard.ClipboardRetentionDays = 30;
+            changed = true;
+        }
+
+        // The Clipboard widget cannot work without recording: a profile with the
+        // widget on but recording off that the user did not turn off gets recording
+        // back on. A hand-set off is respected.
+        if (ClipboardRecordingPolicy.RepairClipboardWidgetRequiresRecording(settings))
+        {
             changed = true;
         }
 
@@ -4876,7 +4893,7 @@ settings.FocusClickedWidgetOnRaise = false;
 
     internal static bool NormalizeWeatherSettings(AppSettings settings)
     {
-        bool changed = false;
+        bool changed = WeatherPlaceBook.Normalize(settings.Weather);
 
         string normalizedTempUnit = settings.WeatherTemperatureUnit is WeatherTemperatureUnitFahrenheit
             ? WeatherTemperatureUnitFahrenheit
@@ -4946,14 +4963,23 @@ settings.FocusClickedWidgetOnRaise = false;
     private static bool NormalizeDeletionSettings(AppSettings settings)
     {
         int beforeIds = settings.DeletedWidgetIds.Count;
-        settings.DeletedWidgetIds = settings.DeletedWidgetIds
-            .Where(id => !string.IsNullOrWhiteSpace(id))
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
+        var deletedSet = new HashSet<string>(beforeIds, StringComparer.Ordinal);
+        var normalizedDeletedIds = new List<string>(beforeIds);
+        for (int i = 0; i < beforeIds; i++)
+        {
+            string? id = settings.DeletedWidgetIds[i];
+            if (!string.IsNullOrWhiteSpace(id) && deletedSet.Add(id))
+            {
+                normalizedDeletedIds.Add(id);
+            }
+        }
 
+        settings.DeletedWidgetIds = normalizedDeletedIds;
         bool changed = settings.DeletedWidgetIds.Count != beforeIds;
 
-        int removed = settings.Widgets.RemoveAll(widget => settings.DeletedWidgetIds.Contains(widget.Id));
+        int removed = deletedSet.Count > 0
+            ? settings.Widgets.RemoveAll(widget => deletedSet.Contains(widget.Id))
+            : 0;
         if (removed > 0)
         {
             changed = true;

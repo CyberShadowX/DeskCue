@@ -55,12 +55,6 @@ public sealed partial class TodoWidgetViewModel
 
     private static double Lerp(double min, double max, double t) => min + ((max - min) * t);
 
-    private static Thickness UniformThickness(double value)
-    {
-        double rounded = Math.Round(value);
-        return new Thickness(rounded);
-    }
-
     private TodoItemViewModel? FindGeneratedOccurrence(TodoItemViewModel item)
     {
         return string.IsNullOrWhiteSpace(item.Item.GeneratedNextItemId)
@@ -296,12 +290,18 @@ public sealed partial class TodoWidgetViewModel
             groupItems[0].UpdateRecurringHistoryState(
                 isLead: true,
                 isExpanded: isExpanded,
-                itemCount: groupItems.Count);
+                itemCount: groupItems.Count,
+                groupKey: groupKey);
             completedDisplayItems.Add(groupItems[0]);
 
-            if (isExpanded)
+            for (int index = 1; index < groupItems.Count; index++)
             {
-                for (int index = 1; index < groupItems.Count; index++)
+                groupItems[index].UpdateRecurringHistoryState(
+                    isLead: false,
+                    isExpanded: isExpanded,
+                    itemCount: groupItems.Count,
+                    groupKey: groupKey);
+                if (isExpanded)
                 {
                     completedDisplayItems.Add(groupItems[index]);
                 }
@@ -329,21 +329,21 @@ public sealed partial class TodoWidgetViewModel
             return true;
         }
 
-        string query = _searchQuery.Trim();
-        if (item.Text.Contains(query, StringComparison.OrdinalIgnoreCase))
+        string query = SettingsSearchMatcher.FoldTurkishI(_searchQuery.Trim());
+        if (SettingsSearchMatcher.FoldTurkishI(item.Text).Contains(query, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
         if (!string.IsNullOrWhiteSpace(item.Notes) &&
-            item.Notes.Contains(query, StringComparison.OrdinalIgnoreCase))
+            SettingsSearchMatcher.FoldTurkishI(item.Notes).Contains(query, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
         foreach (TodoStepViewModel step in item.Steps)
         {
-            if (step.Text.Contains(query, StringComparison.OrdinalIgnoreCase))
+            if (SettingsSearchMatcher.FoldTurkishI(step.Text).Contains(query, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -454,7 +454,6 @@ public sealed partial class TodoWidgetViewModel
         OnPropertyChanged(nameof(EmptyStateVisibility));
         OnPropertyChanged(nameof(IsAllTasksCompletedEmptyState));
         OnPropertyChanged(nameof(EmptyStateTitle));
-        OnPropertyChanged(nameof(EmptyStateText));
         OnPropertyChanged(nameof(ListHeaderText));
     }
 
@@ -511,7 +510,6 @@ public sealed partial class TodoWidgetViewModel
         OnPropertyChanged(nameof(ImportantFilterCountVisibility));
         OnPropertyChanged(nameof(CompletedFilterCountVisibility));
         OnPropertyChanged(nameof(EmptyStateTitle));
-        OnPropertyChanged(nameof(EmptyStateText));
         OnPropertyChanged(nameof(ClearCompletedText));
         OnPropertyChanged(nameof(ItemsLeftText));
         OnPropertyChanged(nameof(UndoActionText));
@@ -541,7 +539,6 @@ public sealed partial class TodoWidgetViewModel
         OnPropertyChanged(nameof(DetailResizePanesText));
         OnPropertyChanged(nameof(DetailResizeTitleEditorText));
         OnPropertyChanged(nameof(WideDetailEmptyTitle));
-        OnPropertyChanged(nameof(WideDetailEmptyText));
         OnPropertyChanged(nameof(DeleteText));
         OnPropertyChanged(nameof(ColorMarkerText));
         OnPropertyChanged(nameof(RedColorText));
@@ -748,18 +745,6 @@ public sealed partial class TodoWidgetViewModel
         _ => _showAllTab
     };
 
-    private static DateTimeOffset WithEndOfDay(DateTimeOffset date)
-    {
-        return new DateTimeOffset(
-            date.Year,
-            date.Month,
-            date.Day,
-            23,
-            59,
-            0,
-            date.Offset);
-    }
-
     private int CompareVisibleItemsForFilter(
         TodoItemViewModel? left,
         TodoItemViewModel? right,
@@ -930,29 +915,48 @@ public sealed partial class TodoWidgetViewModel
         return count > 0 ? $"{label} {count}" : label;
     }
 
-    private int GetUnderlyingInsertIndex(int targetVisibleIndex, TodoItemViewModel movingItem)
+    internal bool CanReorderItemsTogether(
+        TodoItemViewModel? left,
+        TodoItemViewModel? right) =>
+        CanReorderItemsTogether(left, right, SelectedFilter);
+
+    internal bool CanReorderItemsTogether(
+        TodoItemViewModel? left,
+        TodoItemViewModel? right,
+        TodoFilter filter)
     {
-        var visibleWithoutMoving = VisibleItems
-            .Where(item => !string.Equals(item.Id, movingItem.Id, StringComparison.Ordinal))
-            .ToList();
-        int clampedVisibleIndex = Math.Clamp(targetVisibleIndex, 0, visibleWithoutMoving.Count);
-        var samePartitionWithoutMoving = visibleWithoutMoving
-            .Where(item => item.IsCompleted == movingItem.IsCompleted)
-            .ToList();
-        if (samePartitionWithoutMoving.Count == 0)
+        if (left is null || right is null)
         {
-            return Math.Max(0, Items.IndexOf(movingItem));
+            return false;
         }
 
-        int samePartitionTargetIndex = visibleWithoutMoving
-            .Take(clampedVisibleIndex)
-            .Count(item => item.IsCompleted == movingItem.IsCompleted);
-        if (samePartitionTargetIndex >= samePartitionWithoutMoving.Count)
+        if (left.IsCompleted != right.IsCompleted)
         {
-            return Items.IndexOf(samePartitionWithoutMoving[^1]) + 1;
+            return false;
         }
 
-        return Math.Max(0, Items.IndexOf(samePartitionWithoutMoving[samePartitionTargetIndex]));
+        if (left.IsCompleted)
+        {
+            if (left.IsRecurringHistoryChild || right.IsRecurringHistoryChild)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(left.ActiveRecurringHistoryGroupKey) &&
+                string.Equals(left.ActiveRecurringHistoryGroupKey, right.ActiveRecurringHistoryGroupKey, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        if (filter == TodoFilter.Today)
+        {
+            return IsOverdueFromPreviousDays(left) == IsOverdueFromPreviousDays(right);
+        }
+
+        return true;
     }
 
     private void CaptureDeleteUndoSnapshot(IReadOnlyList<TodoItemViewModel> deletedItems, string message)
@@ -984,6 +988,8 @@ public sealed partial class TodoWidgetViewModel
         string leftMode = TodoRecurrenceMode.Normalize(left?.Mode);
         string rightMode = TodoRecurrenceMode.Normalize(right?.Mode);
         return string.Equals(leftMode, rightMode, StringComparison.Ordinal) &&
+               left?.IntervalDays == right?.IntervalDays &&
+               left?.WeekdayMask == right?.WeekdayMask &&
                Nullable.Equals(left?.AnchorDueDate, right?.AnchorDueDate);
     }
 

@@ -93,14 +93,7 @@ public sealed class FileDragTransferRemediationTests
                 string junctionDir = Path.Combine(root, "junction-dir");
                 string targetDir = Path.Combine(root, "target-dir");
                 Directory.CreateDirectory(targetDir);
-                using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c mklink /J \"{junctionDir}\" \"{targetDir}\"",
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                })!;
-                proc.WaitForExit(5000);
+                Assert.True(TestJunction.TryCreate(junctionDir, targetDir));
                 Assert.True(FileService.IsFileSystemLink(junctionDir));
                 return;
             }
@@ -848,13 +841,13 @@ public sealed class FileDragTransferRemediationTests
 
             using (var exclusiveLock = new FileStream(lockedAsset, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
-                StoreUserAssetMigrationFileOps.EnsureStoreDurableRootInitialized(
+                Assert.ThrowsAny<IOException>(() => StoreUserAssetMigrationFileOps.EnsureStoreDurableRootInitialized(
                     legacyRoot,
                     durableRoot,
                     legacyRecovery,
-                    durableRecovery);
+                    durableRecovery));
 
-                Assert.True(File.Exists(Path.Combine(durableRoot, "data", "settings.json")));
+                Assert.False(File.Exists(Path.Combine(durableRoot, "data", "settings.json")));
                 Assert.False(File.Exists(durableLockedAsset));
                 Assert.False(File.Exists(sentinelPath));
             }
@@ -1045,7 +1038,7 @@ public sealed class FileDragTransferRemediationTests
     {
         string stringsDir = TestPaths.FromRepository("src/DeskCue/Strings");
         string[] localeFiles = Directory.GetFiles(stringsDir, "*.json");
-        Assert.Equal(13, localeFiles.Length);
+        Assert.Equal(14, localeFiles.Length);
 
         // MessageMaxLines=3 capacity, minus a safety margin. Scripts with
         // wider average glyphs get tighter caps; the default covers the rest.
@@ -1065,6 +1058,7 @@ public sealed class FileDragTransferRemediationTests
             "Widget.DragHud.Win11CrossVolumeCopy",
             "Widget.DragHud.Win10MoveRejected",
             "Widget.DragHud.ExternalCopyProtected",
+            "Clipboard.Hud.CopiedElevatedFallback",
         ];
 
         foreach (string file in localeFiles)
@@ -1661,7 +1655,7 @@ public sealed class FileDragTransferRemediationTests
     }
 
     [Fact]
-    public void SubfolderDropHudReceipt_AllFourEntryPointsRouteThroughSingleHelper()
+    public void SubfolderDropHudReceipt_DropAndFolderPasteRouteThroughSingleHelper()
     {
         var surfaceType = typeof(FileSurfaceContent);
         const BindingFlags DeclaredMembers =
@@ -1701,7 +1695,8 @@ public sealed class FileDragTransferRemediationTests
             }
         }
 
-        Assert.Equal(5, callSiteOwnerNames.Count);
+        Assert.Equal(6, callSiteOwnerNames.Count);
+        Assert.Equal(1, callSiteOwnerNames.Count(static s => s.Contains("<PasteIntoFolderAsync>", StringComparison.Ordinal)));
         Assert.Equal(2, callSiteOwnerNames.Count(static s => s.Contains("<ItemSurface_Drop>", StringComparison.Ordinal)));
         Assert.Equal(1, callSiteOwnerNames.Count(static s => s.Contains("<ImportNativeDroppedFilesAsync>", StringComparison.Ordinal)));
         Assert.Equal(1, callSiteOwnerNames.Count(static s => s.Contains("<HandleFolderNavigationButtonDropAsync>", StringComparison.Ordinal)));
@@ -1790,6 +1785,79 @@ public sealed class FileDragTransferRemediationTests
                     : il.Length - offset,
                 _ => 4
             };
+        }
+    }
+
+    [Fact]
+    public void ClipboardElevatedPasteFallbackHud_ShowsForElevatedTargetFallback_AndRepeatsCleanly()
+    {
+        string tempDataDir = Path.Combine(
+            Path.GetTempPath(),
+            "DeskCue.Tests",
+            "ClipboardElevatedHud",
+            Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDataDir);
+
+        try
+        {
+            DesktopToastHudService.Shared.ResetForTests();
+            var settingsService = new SettingsService();
+            settingsService.Settings.Language = SettingsService.LanguageChinese;
+            var localization = new LocalizationService(settingsService);
+
+            // Only the elevated-target fallback outcome shows the hint; a plain copy
+            // fallback and a real paste do not.
+            Assert.False(DesktopToastHudService.Shared.TryShowClipboardElevatedPasteFallback(
+                ClipboardPasteOutcome.Pasted,
+                localization,
+                settingsService,
+                tempDataDir));
+
+            Assert.False(DesktopToastHudService.Shared.TryShowClipboardElevatedPasteFallback(
+                ClipboardPasteOutcome.CopiedFallback,
+                localization,
+                settingsService,
+                tempDataDir));
+
+            // The outcome is produced only when the relay was absent or its paste command
+            // failed, so the hint must show even while a relay session is active: an
+            // active relay never means the paste went through.
+            Assert.True(DesktopToastHudService.Shared.TryShowClipboardElevatedPasteFallback(
+                ClipboardPasteOutcome.CopiedFallbackElevatedTarget,
+                localization,
+                settingsService,
+                tempDataDir));
+
+            DesktopToastRequest? evaluated = DesktopToastHudService.Shared.LastEvaluatedRequestForTests;
+            Assert.NotNull(evaluated);
+            Assert.Equal(DesktopToastHudService.HintIdClipboardElevatedPasteFallback, evaluated!.HintId);
+            Assert.Equal("已复制到剪贴板，管理员窗口下请按 Ctrl+V 粘贴", evaluated.Message);
+            Assert.False(evaluated.PersistOnceOnShow);
+            Assert.False(evaluated.PersistDismissOnClose);
+            Assert.False(File.Exists(Path.Combine(tempDataDir, DesktopToastHudService.DismissedHintsFileName)));
+
+            DesktopToastHudService.Shared.NotifyWindowHidden();
+            Assert.True(DesktopToastHudService.Shared.TryShowClipboardElevatedPasteFallback(
+                ClipboardPasteOutcome.CopiedFallbackElevatedTarget,
+                localization,
+                settingsService,
+                tempDataDir));
+
+            MethodInfo? integrityProbe = typeof(ClipboardPlatformInterop).GetMethod(
+                "IsWindowOrFocusedChildHigherIntegrityThanCurrentProcess",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(integrityProbe);
+            Assert.True(Enum.IsDefined(ClipboardPasteOutcome.CopiedFallbackElevatedTarget));
+
+            MethodInfo? fallbackHudMethod = typeof(DesktopToastHudService).GetMethod(
+                "TryShowClipboardElevatedPasteFallback",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.NotNull(fallbackHudMethod);
+        }
+        finally
+        {
+            DesktopToastHudService.Shared.ResetForTests();
+            TryDeleteDirectory(tempDataDir);
         }
     }
 

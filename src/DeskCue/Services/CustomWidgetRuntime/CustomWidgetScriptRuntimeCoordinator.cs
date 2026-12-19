@@ -16,6 +16,9 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
     private DispatcherQueueTimer? _scriptTickTimer;
     private bool _scriptTickCatchUpPending;
     private long _scriptTickExecutionCount;
+    private long _visualTickCooldownUntil;
+    private long _checkMotionAt;
+    private bool _motionRestricted;
     private long _lastScriptNotifyUtcTicks;
     private CustomWidgetCompiledScript? _compiledScript;
     private string? _rawLogicJs;
@@ -24,6 +27,12 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
     private IReadOnlyDictionary<string, string>? _cachedI18nDict;
     private CustomWidgetManifest? _cachedSecretKeysManifest;
     private HashSet<string>? _cachedSecretKeys;
+    private CustomWidgetManifest? _cachedEffectiveSettingsManifest;
+    private long _cachedEffectiveSettingsMutationVersion = -1;
+    private bool _cachedEffectiveSettingsLocalFileAllowed;
+    private bool _cachedEffectiveSettingsUsedFolderExpansion;
+    private long _cachedEffectiveSettingsExpiresAtTick64;
+    private IReadOnlyDictionary<string, string>? _cachedEffectiveSettings;
 
     internal CustomWidgetScriptRuntimeCoordinator(CustomWidgetViewModel vm) => _vm = vm;
 
@@ -194,7 +203,8 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
         string? eventKind = null,
         string? eventText = null,
         IReadOnlyList<CustomWidgetDropItemRecord>? eventItems = null,
-        IReadOnlyDictionary<string, JsonElement>? argsJson = null)
+        IReadOnlyDictionary<string, JsonElement>? argsJson = null,
+        JsonValueKind eventValueKind = JsonValueKind.String)
     {
         mutatedPersisted = false;
         mutatedUi = false;
@@ -252,6 +262,7 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
         }
 
         bool suppressPreviewSideEffects = _vm.IsUntrustedStagePreview || _vm.IsStudioGalleryThumbnailPreview;
+        IReadOnlyDictionary<string, string> effectiveSettings = BuildEffectiveScriptSettings();
 
         var input = new CustomWidgetScriptExecutionInput
         {
@@ -259,7 +270,7 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
             StateJson = _vm.StateJsonInternal,
             Computed = _vm.ComputedInternal,
             Collections = _vm.CollectionsInternal,
-            Settings = BuildEffectiveScriptSettings(),
+            Settings = effectiveSettings,
             SecretKeysToExclude = _cachedSecretKeys,
             I18n = _cachedI18nDict,
             Args = args,
@@ -282,10 +293,18 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
                 Kind: eventKind,
                 Text: eventText,
                 Items: eventItems,
-                ArgsJson: argsJson),
+                ArgsJson: argsJson)
+            {
+                ValueKind = currentManifest.Script?.TypedEvents == true
+                    ? eventValue is null ? JsonValueKind.Undefined : eventValueKind
+                    : null
+            },
             CultureName = activeCulture,
             WidgetId = _vm.Config.Id,
-            ClockZones = _vm.ManifestUsesClock() ? BuildClockScriptZones() : null,
+            WindowWidth = _vm.Config.Width > 0 ? (int)Math.Round(_vm.Config.Width) : currentManifest.DefaultSize.Width,
+            WindowHeight = _vm.Config.Height > 0 ? (int)Math.Round(_vm.Config.Height) : currentManifest.DefaultSize.Height,
+            ClockOverride = _vm.PreviewRuntime?.Now,
+            ClockZones = _vm.ManifestUsesClock() ? BuildClockScriptZones(effectiveSettings) : null,
             SystemMetrics = _vm.CapabilityHost.SystemMetricsSnapshot,
             DeviceState = _vm.CapabilityHost.DeviceStateSnapshot,
             Weather = _vm.CapabilityHost.WeatherSnapshot,
@@ -306,11 +325,14 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
             TimeoutMs = timeoutMs
         };
 
+        long scriptStart = System.Diagnostics.Stopwatch.GetTimestamp();
         CustomWidgetScriptExecutionResult res = CustomWidgetScriptEngine.Execute(
             _compiledScript,
             functionName,
             input,
             requireExport);
+        _vm.Performance.Record(functionName == "onTick" ? WidgetPerformanceMonitor.Work.Tick :
+            WidgetPerformanceMonitor.Work.Script, scriptStart, !res.IsSuccess);
 
         if (!res.IsSuccess)
         {
@@ -436,6 +458,17 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
             }
         }
 
+        if (_vm.PreviewRuntime is { } trial)
+        {
+            foreach (var op in res.UiOps)
+            {
+                // A suppressed in-widget feedback toast is not an OS notification or evidence
+                // of success. Keep checking the actual state; all host operations remain blocked.
+                if (suppressPreviewSideEffects && string.Equals(op.Type.Trim(), "toast", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                trial.Check(op.Type, executing: false);
+            }
+        }
         if (!suppressPreviewSideEffects)
         {
             foreach (CustomWidgetScriptUiOp op in res.UiOps)
@@ -455,7 +488,11 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
                     {
                         if (allowCopy && !string.IsNullOrEmpty(op.Text))
                         {
-                            CustomWidgetViewModel.CopyTextToClipboard(op.Text);
+                            if (!CustomWidgetViewModel.CopyTextToClipboard(op.Text))
+                            {
+                                _vm.RaiseFeedback(_vm.LocalizationServiceInternal.T("Widget.Error.ClipboardWrite"), WidgetFeedbackSeverity.Warning);
+                                return false;
+                            }
                         }
                         break;
                     }
@@ -499,6 +536,7 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
             }
         }
 
+        _vm.PreviewRuntime?.CheckDispatched(res.DispatchedActions, suppressPreviewSideEffects);
         dispatchedActions = suppressPreviewSideEffects
             ? FilterSafePreviewDispatchedActions(res.DispatchedActions)
             : res.DispatchedActions;
@@ -544,7 +582,9 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
         return trimmed.StartsWith("state.", StringComparison.OrdinalIgnoreCase) ||
                trimmed.StartsWith("collection.", StringComparison.OrdinalIgnoreCase) ||
                trimmed.StartsWith("popover.", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.StartsWith("tip.", StringComparison.OrdinalIgnoreCase);
+               trimmed.StartsWith("tip.", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "window.resize", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, "ui.resize", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static WidgetFeedbackSeverity ParseScriptToastSeverity(string? tone) =>
@@ -631,7 +671,20 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
                 : 0;
         }
 
-        return Math.Clamp(rawTickMs, 1000, 3_600_000);
+        if (_vm.ManifestInternal.Script?.VisualTick != true || rawTickMs >= 1000)
+            return Math.Clamp(rawTickMs, 1000, 3_600_000);
+        // A virtual preview uses its own clock and action budget; never subscribe an
+        // additional timer for it. Only a visible expanded widget can request faster ticks.
+        if (_vm.PreviewRuntime is not null) return Math.Clamp(rawTickMs, 100, 3_600_000);
+        long now = Environment.TickCount64;
+        if (now >= _checkMotionAt)
+        {
+            _motionRestricted = !WindowsCompatibilityService.ShouldAnimate ||
+                MaterialCapabilityAdvisor.ReadEnergySaverActive() == true;
+            _checkMotionAt = now + 2000;
+        }
+        return _motionRestricted || _vm.ManifestInternal.Design.ReducedMotion || now < _visualTickCooldownUntil
+            ? 1000 : Math.Max(100, rawTickMs);
     }
 
     internal void UpdateScriptTickSubscription()
@@ -667,7 +720,7 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
             ExecuteScriptTickNow();
         }
 
-        if (_vm.DispatcherQueueInternal is null)
+        if (_vm.DispatcherQueueInternal is null || _vm.PreviewRuntime is not null)
         {
             StopScriptTickTimer();
             return;
@@ -702,8 +755,19 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
         }
     }
 
-    internal void OnScriptTickTimer(DispatcherQueueTimer sender, object args) =>
+    internal void OnScriptTickTimer(DispatcherQueueTimer sender, object args)
+    {
+        if (!ReferenceEquals(sender, _scriptTickTimer) || _vm.IsDisposedInternal) return;
+        long started = Environment.TickCount64;
         ExecuteScriptTickNow();
+        if (_vm.ManifestInternal.Script?.VisualTick != true || !ReferenceEquals(sender, _scriptTickTimer)) return;
+        // A costly script should not monopolize the dispatcher. Retry the requested rate
+        // later rather than building a backlog. An idle/collapsed widget still obeys its cap.
+        long now = Environment.TickCount64;
+        if (now - started > 16) _visualTickCooldownUntil = now + 10000;
+        if (now >= _checkMotionAt || now - started > 16 || sender.Interval.TotalMilliseconds >= 1000)
+            UpdateScriptTickSubscription();
+    }
 
     internal void ExecuteScriptTickNow()
     {
@@ -760,13 +824,27 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
 
     internal IReadOnlyDictionary<string, string> BuildEffectiveScriptSettings()
     {
-        if (_vm.ManifestInternal.Settings.Count == 0 || _vm.SettingsInternal.Count == 0)
+        CustomWidgetManifest manifest = _vm.ManifestInternal;
+        if (manifest.Settings.Count == 0 || _vm.SettingsInternal.Count == 0)
         {
             return _vm.SettingsInternal;
         }
 
+        long settingsVersion = _vm.SettingsMutationVersion;
+        bool localFileAllowed = _vm.IsPermissionAllowed(CustomWidgetPermissionKind.LocalFileAccess);
+        long nowTick = Environment.TickCount64;
+        if (_cachedEffectiveSettings is not null &&
+            ReferenceEquals(_cachedEffectiveSettingsManifest, manifest) &&
+            _cachedEffectiveSettingsMutationVersion == settingsVersion &&
+            _cachedEffectiveSettingsLocalFileAllowed == localFileAllowed &&
+            (!_cachedEffectiveSettingsUsedFolderExpansion || nowTick < _cachedEffectiveSettingsExpiresAtTick64))
+        {
+            return _cachedEffectiveSettings;
+        }
+
         Dictionary<string, string>? expandedDict = null;
-        foreach (CustomWidgetSettingDefinition def in _vm.ManifestInternal.Settings)
+        bool usedFolderExpansion = false;
+        foreach (CustomWidgetSettingDefinition def in manifest.Settings)
         {
             if (!_vm.SettingsInternal.TryGetValue(def.Key, out string? rawVal) ||
                 string.IsNullOrWhiteSpace(rawVal) ||
@@ -800,7 +878,7 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
 
                 candidate = CustomWidgetViewModel.TryUnwrapFileUriToLocalPath(candidate);
                 string expandedPath = CustomWidgetOnboardingHelper.ExpandUserProfilePlaceholder(candidate);
-                if (!_vm.IsPermissionAllowed(CustomWidgetPermissionKind.LocalFileAccess) ||
+                if (!localFileAllowed ||
                     !Path.IsPathRooted(expandedPath) ||
                     !CustomWidgetLocalFileEngine.TryResolveSafeLocalPath(expandedPath, forWrite: false, out string safeDir, out _) ||
                     !Directory.Exists(safeDir))
@@ -809,6 +887,7 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
                     continue;
                 }
 
+                usedFolderExpansion = true;
                 if (rewrittenLines is null)
                 {
                     rewrittenLines = new List<string>(lines.Length + 16);
@@ -860,16 +939,25 @@ internal sealed class CustomWidgetScriptRuntimeCoordinator : IDisposable
             }
         }
 
-        return expandedDict ?? _vm.SettingsInternal;
+        IReadOnlyDictionary<string, string> resolved = expandedDict ?? _vm.SettingsInternal;
+        _cachedEffectiveSettingsManifest = manifest;
+        _cachedEffectiveSettingsMutationVersion = settingsVersion;
+        _cachedEffectiveSettingsLocalFileAllowed = localFileAllowed;
+        _cachedEffectiveSettingsUsedFolderExpansion = usedFolderExpansion;
+        _cachedEffectiveSettingsExpiresAtTick64 = usedFolderExpansion ? nowTick + 10_000 : long.MaxValue;
+        _cachedEffectiveSettings = resolved;
+        return resolved;
     }
 
 
 
-    internal IReadOnlyList<string> BuildClockScriptZones()
+    internal IReadOnlyList<string> BuildClockScriptZones(
+        IReadOnlyDictionary<string, string>? precomputedSettings = null)
     {
         var zones = new List<string> { "local", "UTC" };
         var seen = new HashSet<string>(zones, StringComparer.Ordinal);
-        IReadOnlyDictionary<string, string> effectiveSettings = BuildEffectiveScriptSettings();
+        IReadOnlyDictionary<string, string> effectiveSettings =
+            precomputedSettings ?? BuildEffectiveScriptSettings();
         foreach (CustomWidgetSettingDefinition def in _vm.ManifestInternal.Settings)
         {
             if (def.Key.Contains("city", StringComparison.OrdinalIgnoreCase) ||

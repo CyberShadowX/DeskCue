@@ -49,7 +49,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
     private CustomWidgetViewModel? _previewVm;
     private CustomWidgetContent? _previewContent;
     private ColumnDefinition? _stageColumn;
-    private bool _stageWidthManuallyAdjusted;
     private double _lastPreviewWidth = CustomWidgetStudioWindow.DesiredWidth;
     private double _currentPreviewWidgetWidth = 320;
     private Border? _stageBorder;
@@ -67,9 +66,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
     private TextBlock? _stageGeneratingStatusText;
     private Border? _frameDivider;
     private FontIcon? _frameEditGlyph;
-    private Button? _pickElementButton;
-    private FontIcon? _pickElementIcon;
-    private TextBlock? _pickElementLabel;
+    private ToggleButton? _pickElementButton;
     private ToolkitControls.Segmented? _stageViewportModeSegmented;
     private ToolkitControls.Segmented? _stageBackdropSegmented;
     private ToolkitControls.Segmented? _stageWidgetThemeSegmented;
@@ -90,6 +87,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
     private Button? _runtimeAnomalyDiagnoseButton;
     private CustomWidgetRuntimeTraceEntry? _latestUnacknowledgedRuntimeAnomaly;
     private Button? _sampleDataToggleButton;
+    private TextBlock? _previewSourceStatus;
     private Button? _settingsPreviewButton;
     private string? _activeStudioPopoverPreviewId;
     private DropDownButton? _popoverPreviewButton;
@@ -120,7 +118,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
     internal CustomWidgetViewModel? PreviewVm { get => _previewVm; set => _previewVm = value; }
     internal CustomWidgetContent? PreviewContent { get => _previewContent; set => _previewContent = value; }
     internal ColumnDefinition? StageColumn { get => _stageColumn; set => _stageColumn = value; }
-    internal bool StageWidthManuallyAdjusted { get => _stageWidthManuallyAdjusted; set => _stageWidthManuallyAdjusted = value; }
     internal double LastPreviewWidth { get => _lastPreviewWidth; set => _lastPreviewWidth = value; }
     internal double CurrentPreviewWidgetWidth { get => _currentPreviewWidgetWidth; set => _currentPreviewWidgetWidth = value; }
     internal Border? StageBorder { get => _stageBorder; set => _stageBorder = value; }
@@ -142,6 +139,72 @@ internal sealed partial class StudioStageViewportController : IDisposable
     internal TextBlock? ScriptErrorBannerText { get => _scriptErrorBannerText; set => _scriptErrorBannerText = value; }
     internal Button? ScriptErrorFixButton { get => _scriptErrorFixButton; set => _scriptErrorFixButton = value; }
 
+    internal void SetInspectorMode(bool enabled)
+    {
+        _session.IsInspectorModeEnabled = enabled;
+        if (!enabled) _session.SelectedTargetNode = null;
+        if (_previewContent is not null)
+        {
+            _previewContent.SelectedNodePath = _session.SelectedTargetNode?.NodePath;
+            _previewContent.IsNodeSelectionEnabled = enabled;
+        }
+        RefreshStageToolbarChrome();
+        _shell.ChatPanel.RefreshTargetNodePillChrome();
+    }
+
+    private bool _syncingViewport;
+
+    internal bool SetViewport(bool capsule)
+    {
+        if (_session.IsCapsulePreviewMode == capsule)
+        {
+            EnsureStageVisible();
+            return true;
+        }
+        if (_session.IsAnyStudioJobRunning || string.IsNullOrWhiteSpace(_session.CurrentManifestJson) ||
+            capsule && _shell.PreviewTheme.CapsulePreviewFrame is null)
+        {
+            RefreshPickAvailability();
+            return false;
+        }
+        _session.IsCapsulePreviewMode = capsule;
+        if (capsule)
+        {
+            SetActiveStudioPopoverPreview(null);
+            SetInspectorMode(false);
+        }
+        EnsureStageVisible();
+        RefreshStageViewportModeVisuals(animateTransition: true);
+        return true;
+    }
+
+    internal void RefreshPickAvailability()
+    {
+        bool ready = !_session.IsAnyStudioJobRunning && !string.IsNullOrWhiteSpace(_session.CurrentManifestJson);
+        if (_stageViewportModeSegmented is { } selector && !_syncingViewport)
+        {
+            _syncingViewport = true;
+            try
+            {
+                selector.IsEnabled = ready && _shell.PreviewTheme.CapsulePreviewFrame is not null;
+                int active = _session.IsCapsulePreviewMode ? 1 : 0;
+                if (selector.SelectedIndex != active) selector.SelectedIndex = active;
+            }
+            finally { _syncingViewport = false; }
+        }
+        if (_resetPreviewStateButton is not null) _resetPreviewStateButton.IsEnabled = ready;
+        if (_sizeQuickButton is not null) _sizeQuickButton.IsEnabled = ready && !_session.IsCapsulePreviewMode;
+        if (_settingsPreviewButton is not null) _settingsPreviewButton.IsEnabled = ready;
+        if (_titleEditButton is not null) _titleEditButton.IsEnabled = ready;
+        if (_pickElementButton is not null)
+        {
+            _pickElementButton.IsEnabled = ready && !_session.IsCapsulePreviewMode;
+            _pickElementButton.IsChecked = _session.IsInspectorModeEnabled && _pickElementButton.IsEnabled;
+        }
+        if (_previewContent is not null)
+            _previewContent.IsNodeSelectionEnabled = ready && !_session.IsCapsulePreviewMode && _session.IsInspectorModeEnabled;
+    }
+
     internal void RefreshStageToolbarChrome()
     {
         ElementTheme stageTheme = _stageBorder?.RequestedTheme == ElementTheme.Light
@@ -162,46 +225,8 @@ internal sealed partial class StudioStageViewportController : IDisposable
 
         if (_pickElementButton is not null)
         {
-            _pickElementButton.IsEnabled = !_session.IsCapsulePreviewMode && !string.IsNullOrWhiteSpace(_session.CurrentManifestJson);
+            RefreshPickAvailability();
             _pickElementButton.RequestedTheme = stageTheme;
-            if (_session.IsInspectorModeEnabled && _pickElementButton.IsEnabled)
-            {
-                Brush accentStroke = StudioUiPrimitives.StageThemeBrush(_shell, "AccentFillColorDefaultBrush", stageTheme);
-                Brush accentText = StudioUiPrimitives.StageThemeBrush(_shell, "AccentTextFillColorPrimaryBrush", stageTheme);
-                Windows.UI.Color accentColor = accentStroke is SolidColorBrush scb
-                    ? scb.Color
-                    : (isLightStage
-                        ? Windows.UI.Color.FromArgb(255, 37, 99, 235)
-                        : Windows.UI.Color.FromArgb(255, 96, 165, 250));
-                _pickElementButton.Background = new SolidColorBrush(
-                    Windows.UI.Color.FromArgb((byte)(isLightStage ? 30 : 44), accentColor.R, accentColor.G, accentColor.B));
-                _pickElementButton.BorderBrush = accentStroke;
-                _pickElementButton.BorderThickness = new Thickness(1);
-                if (_pickElementIcon is not null)
-                {
-                    _pickElementIcon.Foreground = accentText;
-                }
-                if (_pickElementLabel is not null)
-                {
-                    _pickElementLabel.Foreground = accentText;
-                    _pickElementLabel.FontWeight = FontWeights.SemiBold;
-                }
-            }
-            else
-            {
-                _pickElementButton.Background = pillBg;
-                _pickElementButton.BorderBrush = pillBorder;
-                _pickElementButton.BorderThickness = new Thickness(1);
-                if (_pickElementIcon is not null)
-                {
-                    _pickElementIcon.Foreground = textSecondary;
-                }
-                if (_pickElementLabel is not null)
-                {
-                    _pickElementLabel.Foreground = textPrimary;
-                    _pickElementLabel.FontWeight = FontWeights.Normal;
-                }
-            }
         }
 
         if (_sizeQuickButton is not null)
@@ -224,7 +249,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
 
         if (_settingsPreviewButton is not null)
         {
-            _settingsPreviewButton.IsEnabled = !string.IsNullOrWhiteSpace(_session.CurrentManifestJson) && !_session.IsInPlaceGenerating;
             _settingsPreviewButton.RequestedTheme = stageTheme;
             _settingsPreviewButton.Background = pillBg;
             _settingsPreviewButton.BorderBrush = pillBorder;
@@ -406,8 +430,25 @@ internal sealed partial class StudioStageViewportController : IDisposable
         }
     }
 
+    private void RefreshPreviewSourceStatus()
+    {
+        if (_previewSourceStatus is null)
+            return;
+
+        string? key = _previewVm?.PreviewNetworkSourceStatus switch
+        {
+            PreviewSourceStatus.Verified => "CustomWidget.Workshop.Source.Verified",
+            PreviewSourceStatus.NeedsSetup => "CustomWidget.Workshop.Source.NeedsSetup",
+            PreviewSourceStatus.Unverified => "CustomWidget.Workshop.Source.Unverified",
+            _ => null
+        };
+        _previewSourceStatus.Text = key is null ? string.Empty : _loc.T(key);
+        _previewSourceStatus.Visibility = key is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     internal void RefreshSampleDataBadgeChrome()
     {
+        RefreshPreviewSourceStatus();
         if (_sampleDataToggleButton is null)
         {
             return;
@@ -455,39 +496,12 @@ internal sealed partial class StudioStageViewportController : IDisposable
         }
 
         string fullBadgeLabel = _loc.Format("CustomWidget.Workshop.Stage.SettingsBadgeFormat", settingsCount);
-        string compactCount = settingsCount.ToString(CultureInfo.InvariantCulture);
         string tip = $"{fullBadgeLabel}\n{_loc.T("CustomWidget.Workshop.Stage.SettingsTooltip")}";
-        _settingsPreviewButton.Content = StudioUiPrimitives.CreateSmallIconLabel("\uE713", compactCount);
+        _settingsPreviewButton.Content = new FontIcon { Glyph = "\uE713", FontSize = 15 };
         ToolTipService.SetToolTip(_settingsPreviewButton, tip);
         AutomationProperties.SetName(_settingsPreviewButton, fullBadgeLabel);
-        _settingsPreviewButton.IsEnabled = !_session.IsInPlaceGenerating;
+        _settingsPreviewButton.IsEnabled = !_session.IsAnyStudioJobRunning;
         _settingsPreviewButton.Visibility = Visibility.Visible;
-    }
-
-    private string ResolvePopoverDisplayTitle(CustomWidgetNodeSpec? pop, string fallbackId)
-    {
-        if (pop is null || string.IsNullOrWhiteSpace(pop.Title))
-        {
-            return fallbackId;
-        }
-
-        string raw = pop.Title.Trim();
-        if (_previewVm is not null)
-        {
-            try
-            {
-                string evaluated = CustomWidgetExpressionEvaluator.Interpolate(raw, _previewVm.CreateEvaluationContext()).Trim();
-                if (!string.IsNullOrWhiteSpace(evaluated))
-                {
-                    return evaluated;
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        return raw;
     }
 
     private void RefreshPopoverAndDropToolbarChrome()
@@ -516,65 +530,46 @@ internal sealed partial class StudioStageViewportController : IDisposable
             }
             else
             {
-                CustomWidgetNodeSpec? activePop = !string.IsNullOrWhiteSpace(_activeStudioPopoverPreviewId)
-                    ? popovers.FirstOrDefault(p => string.Equals(p.PopoverId ?? p.Id, _activeStudioPopoverPreviewId, StringComparison.OrdinalIgnoreCase))
-                    : null;
-                if (activePop is null && _activeStudioPopoverPreviewId is not null)
+                var entries = StudioPopoverMenu.Build(manifest!, _previewVm!.CreateEvaluationContext(),
+                    number => _loc.Format("CustomWidget.Workshop.Stage.PopoverNumber", number),
+                    title => _loc.Format("CustomWidget.Workshop.Stage.PopoverActiveFormat", title));
+                var selected = entries.FirstOrDefault(entry =>
+                    string.Equals(entry.Id, _activeStudioPopoverPreviewId, StringComparison.OrdinalIgnoreCase));
+                if (selected is null && _activeStudioPopoverPreviewId is not null)
                 {
                     _activeStudioPopoverPreviewId = null;
-                    if (_previewContent is not null)
-                    {
-                        _previewContent.ActivePopoverPreviewId = null;
-                    }
+                    if (_previewContent is not null) _previewContent.ActivePopoverPreviewId = null;
                 }
 
-                string label;
-                if (string.IsNullOrWhiteSpace(_activeStudioPopoverPreviewId))
-                {
-                    label = _loc.Format("CustomWidget.Workshop.Stage.PopoverBadgeFormat", popovers.Count);
-                }
-                else
-                {
-                    string resolvedTitle = ResolvePopoverDisplayTitle(activePop, _activeStudioPopoverPreviewId!);
-                    string shortTitle = resolvedTitle.Length > 10 ? $"{resolvedTitle[..10]}…" : resolvedTitle;
-                    label = _loc.Format("CustomWidget.Workshop.Stage.PopoverActiveFormat", shortTitle);
-                }
+                string label = selected?.ButtonText ?? _loc.Format("CustomWidget.Workshop.Stage.PopoverBadgeFormat", entries.Count);
                 string tip = _loc.T("CustomWidget.Workshop.Stage.PopoverTip");
-                _popoverPreviewButton.Content = StudioUiPrimitives.CreateSmallIconLabel("\uE8A7", label);
-                ToolTipService.SetToolTip(_popoverPreviewButton, tip);
-                AutomationProperties.SetName(_popoverPreviewButton, label);
+                var badge = StudioUiPrimitives.CreateSmallIconLabel("\uE8A7", label);
+                badge.ColumnDefinitions[1].MaxWidth = 154;
+                _popoverPreviewButton.Content = badge;
+                ToolTipService.SetToolTip(_popoverPreviewButton, selected is null ? tip : $"{selected.Title}\n{tip}");
+                AutomationProperties.SetName(_popoverPreviewButton, selected?.Title ?? label);
 
-                var menu = new MenuFlyout { Placement = FlyoutPlacementMode.Top };
+                // The switcher lives near the top of the stage. Open toward the available space.
+                var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
                 var mainItem = new ToggleMenuFlyoutItem
                 {
                     Text = _loc.T("CustomWidget.Workshop.Stage.PopoverMainView"),
-                    IsChecked = string.IsNullOrWhiteSpace(_activeStudioPopoverPreviewId)
+                    IsChecked = selected is null
                 };
                 mainItem.Click += (_, _) => SetActiveStudioPopoverPreview(null);
                 menu.Items.Add(mainItem);
                 menu.Items.Add(new MenuFlyoutSeparator());
 
-                foreach (CustomWidgetNodeSpec pop in popovers)
+                foreach (var entry in entries)
                 {
-                    string popId = !string.IsNullOrWhiteSpace(pop.PopoverId) ? pop.PopoverId!.Trim() : (pop.Id ?? string.Empty).Trim();
-                    if (string.IsNullOrEmpty(popId))
-                    {
-                        continue;
-                    }
-                    string resolvedTitle = ResolvePopoverDisplayTitle(pop, popId);
-                    string popTitle = !string.Equals(resolvedTitle, popId, StringComparison.OrdinalIgnoreCase)
-                        ? $"{resolvedTitle} ({popId})"
-                        : popId;
-                    string capturedId = popId;
-                    var popItem = new ToggleMenuFlyoutItem
-                    {
-                        Text = popTitle,
-                        IsChecked = string.Equals(_activeStudioPopoverPreviewId, capturedId, StringComparison.OrdinalIgnoreCase)
-                    };
-                    popItem.Click += (_, _) => SetActiveStudioPopoverPreview(capturedId);
-                    menu.Items.Add(popItem);
+                    var item = new ToggleMenuFlyoutItem { Text = entry.MenuText, IsChecked = entry == selected };
+                    if (entry.MenuText != entry.Title) ToolTipService.SetToolTip(item, entry.Title);
+                    AutomationProperties.SetName(item, entry.Title);
+                    item.Click += (_, _) => SetActiveStudioPopoverPreview(entry.Id);
+                    menu.Items.Add(item);
                 }
 
+                StudioUiPrimitives.BindMenuFlyoutToStudioTheme(_shell, menu);
                 _popoverPreviewButton.Flyout = menu;
                 _popoverPreviewButton.IsEnabled = true;
                 _popoverPreviewButton.Visibility = Visibility.Visible;
@@ -603,6 +598,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
             RefreshStageViewportModeVisuals();
         }
 
+        bool restoreFocus = normalized is null && !_session.IsCapsulePreviewMode;
         _activeStudioPopoverPreviewId = normalized;
         _session.SelectedTargetNode = null;
         if (_previewContent is not null)
@@ -621,7 +617,12 @@ internal sealed partial class StudioStageViewportController : IDisposable
             CustomWidgetSizeSpec effectiveFrameSize = ResolveEffectiveStageFrameSize(effectiveManifest);
             _widgetFrame.Width = Math.Clamp(effectiveFrameSize.Width, 160, 640);
             _widgetFrame.Height = Math.Clamp(effectiveFrameSize.Height, 96, 900);
+            _shell.PreviewTheme.ApplyWidgetFrameTheme(_widgetFrame, _previewContent, _frameTitleText,
+                _frameEditGlyph, _frameDivider, _widgetFrame.RequestedTheme, effectiveManifest);
         }
+
+        if (restoreFocus && _popoverPreviewButton is { IsLoaded: true } trigger)
+            trigger.Focus(FocusState.Programmatic);
 
         if (_resizeHandlesOverlay is not null)
         {
@@ -699,6 +700,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
             return;
         }
         _session.SessionSettingOverrides[key] = value ?? string.Empty;
+        RefreshPreviewSourceStatus();
     }
 
     private void OnPreviewVmSecretChanged(string key, string value)
@@ -715,6 +717,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
         {
             _session.SessionSecretOverrides[key] = value;
         }
+        RefreshPreviewSourceStatus();
     }
 
     internal void ReapplySessionSettingOverridesToPreviewVm()
@@ -863,11 +866,11 @@ internal sealed partial class StudioStageViewportController : IDisposable
             return baseSize;
         }
 
-        int popW = popSpec.Width is > 0 ? (int)Math.Round(popSpec.Width.Value) : Math.Max(baseSize.Width, 320);
-        int popH = popSpec.Height is > 0 ? (int)Math.Round(popSpec.Height.Value) + 64 : Math.Max(baseSize.Height, 320);
+        int popW = (int)Math.Round(WidgetPopoverLayout.WidthRange(popSpec).Preferred);
+        int popH = (int)Math.Round(popSpec.Height ?? popSpec.MaxHeight ?? 640);
         return new CustomWidgetSizeSpec
         {
-            Width = Math.Clamp(popW, 240, 640),
+            Width = Math.Clamp(popW, 180, 640),
             Height = Math.Clamp(popH, 180, 900)
         };
     }
@@ -936,6 +939,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
             _previewVm.PropertyChanged += OnPreviewVmPropertyChanged;
             _previewVm.SettingChanged += OnPreviewVmSettingChanged;
             _previewVm.SecretChanged += OnPreviewVmSecretChanged;
+            _previewVm.WindowResizeRequested += OnPreviewVmWindowResizeRequested;
         }
 
         _previewVm.AllowPreviewHostStandIns = !_session.IsSampleDataMutedInPreview;
@@ -1005,25 +1009,10 @@ internal sealed partial class StudioStageViewportController : IDisposable
 
         if (_titleEditButton is not null)
         {
-            _titleEditButton.IsEnabled = true;
+            _titleEditButton.IsEnabled = !_session.IsAnyStudioJobRunning && _session.CurrentManifestJson is not null;
             _titleEditButton.Flyout ??= _shell.StageDialogs.BuildHeaderQuickEditFlyout();
         }
-        if (_pickElementButton is not null)
-        {
-            _pickElementButton.IsEnabled = !_session.IsCapsulePreviewMode;
-        }
-        if (_sizeQuickButton is not null)
-        {
-            _sizeQuickButton.IsEnabled = true;
-        }
-        if (_settingsPreviewButton is not null)
-        {
-            _settingsPreviewButton.IsEnabled = !_session.IsInPlaceGenerating;
-        }
-        if (_resetPreviewStateButton is not null)
-        {
-            _resetPreviewStateButton.IsEnabled = !_session.IsInPlaceGenerating;
-        }
+        RefreshPickAvailability();
         if (_popoverPreviewButton is not null)
         {
             _popoverPreviewButton.IsEnabled = !_session.IsCapsulePreviewMode;
@@ -1051,8 +1040,12 @@ internal sealed partial class StudioStageViewportController : IDisposable
 
         _previewVm.ApplyPreviewBundle(progressiveManifestJson, _session.CurrentLogicJs, _session.CurrentLocales, preserveRuntimeData: true);
         CustomWidgetSizeSpec frameSize = ResolveEffectiveStageFrameSize(progressiveManifest);
+        RefreshSizeQuickButtonChrome(frameSize);
         _widgetFrame.Width = Math.Clamp(frameSize.Width, 160, 640);
         _widgetFrame.Height = Math.Clamp(frameSize.Height, 96, 900);
+        if (_activeStudioPopoverPreviewId is not null)
+            _shell.PreviewTheme.ApplyWidgetFrameTheme(_widgetFrame, _previewContent, _frameTitleText,
+                _frameEditGlyph, _frameDivider, _widgetFrame.RequestedTheme, progressiveManifest);
         string title = progressiveManifest.ResolveLocalizedName(_session.EffectivePreviewCultureName);
         if (_frameTitleText is not null)
         {
@@ -1182,11 +1175,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
             RefreshSizeQuickButtonChrome(nextSize);
         }
 
-        if (_stageColumn is not null && !_stageWidthManuallyAdjusted)
-        {
-            _stageColumn.Width = new GridLength(
-                CustomWidgetWorkshopFlow.ResolvePreviewStageWidth(_lastPreviewWidth, _currentPreviewWidgetWidth));
-        }
+        _layoutWorkspace?.Invoke();
 
         _session.LatestHealthReport = _shell.BuildCurrentHealthReport(json);
         _shell.PreviewTheme.RefreshCapsulePreviewCardContent();
@@ -1194,7 +1183,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
         RefreshSampleDataBadgeChrome();
         RefreshSettingsPreviewBadgeChrome();
         _shell.LocaleCenter.RefreshLocaleCenterChrome();
-        _shell.StageInspector.InspectorActiveNodePath = null;
         _shell.ChatPanel.RefreshRevisionChrome();
         _shell.ChatPanel.RefreshInPlaceGenerationChrome(refreshStream: false);
         _shell.ChatPanel.RefreshTargetNodePillChrome();
@@ -1275,6 +1263,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
         }
 
         _shell.StartGallery.DisposeTemplatePreviews();
+        _layoutWorkspace = null;
         DisposePreviewContentOnly();
         _session.Page = StudioPage.Preview;
 
@@ -1309,6 +1298,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
                 _previewVm.PropertyChanged += OnPreviewVmPropertyChanged;
                 _previewVm.SettingChanged += OnPreviewVmSettingChanged;
                 _previewVm.SecretChanged += OnPreviewVmSecretChanged;
+                _previewVm.WindowResizeRequested += OnPreviewVmWindowResizeRequested;
             }
 
             _previewVm.AllowPreviewHostStandIns = !_session.IsSampleDataMutedInPreview;
@@ -1359,8 +1349,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _frameEditGlyph = null;
         _shell.PreviewTheme.ResetPreviewFrameElements();
         _pickElementButton = null;
-        _pickElementIcon = null;
-        _pickElementLabel = null;
         _settingsPreviewButton = null;
         _shell.LocaleCenter.PreviewCultureOverridePillButton = null;
         _shell.LocaleCenter.I18nHeaderButton = null;
@@ -1393,7 +1381,9 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _runtimeAnomalyBannerText = null;
         _runtimeAnomalyDiagnoseButton = null;
 
-        root.Children.Add(BuildWorkspaceHeaderBar(hasLiveManifest, effectiveManifest));
+        var header = BuildWorkspaceHeaderBar(hasLiveManifest, effectiveManifest);
+        header.MinHeight = 32;
+        root.Children.Add(header);
 
         // Row 1 — Optional Draft Recovery + Incoming External Agent Stage Banners
         var previewTopBanners = new StackPanel { Spacing = 8 };
@@ -1410,7 +1400,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
 
         // Row 2 — Resizable Split Workspace: Live Preview Stage (Left) | GridSplitter | Co-Creation Workspace (Right)
         var body = new Grid();
-        double initialStageWidth = CustomWidgetWorkshopFlow.ResolvePreviewStageWidth(_lastPreviewWidth, _currentPreviewWidgetWidth);
+        double initialStageWidth = StudioWorkspaceLayout.StageWidth(_lastPreviewWidth, _currentPreviewWidgetWidth, _prefs.StageRatio);
         _stageColumn = new ColumnDefinition
         {
             MinWidth = 300,
@@ -1429,20 +1419,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
             root.Padding = w < 880
                 ? new Thickness(16, 10, 16, 14)
                 : new Thickness(24, 12, 24, 18);
-            if (_stageColumn is not null)
-            {
-                double maxStage = Math.Clamp(Math.Min(w - 400, w * 0.48), 300, 840);
-                _stageColumn.MaxWidth = maxStage;
-                if (!_stageWidthManuallyAdjusted)
-                {
-                    _stageColumn.Width = new GridLength(
-                        Math.Min(maxStage, CustomWidgetWorkshopFlow.ResolvePreviewStageWidth(w, _currentPreviewWidgetWidth)));
-                }
-                else if (_stageColumn.Width.Value > maxStage)
-                {
-                    _stageColumn.Width = new GridLength(maxStage);
-                }
-            }
         };
 
         _stageBorder = new Border
@@ -1485,7 +1461,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
 
         var stageGrid = new Grid();
         stageGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        stageGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         stageGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         stageGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -1496,17 +1471,17 @@ internal sealed partial class StudioStageViewportController : IDisposable
             IsHitTestVisible = false,
             Visibility = Visibility.Collapsed
         };
-        Grid.SetRowSpan(_stageWallpaperLayer, 4);
+        Grid.SetRowSpan(_stageWallpaperLayer, 3);
         stageGrid.Children.Add(_stageWallpaperLayer);
 
         _stageWallpaperScrim = new Border
         {
             CornerRadius = new CornerRadius(7),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0x22, 0x0D, 0x10, 0x18)),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0x9E, 0x12, 0x15, 0x1C)),
             IsHitTestVisible = false,
             Visibility = Visibility.Collapsed
         };
-        Grid.SetRowSpan(_stageWallpaperScrim, 4);
+        Grid.SetRowSpan(_stageWallpaperScrim, 3);
         stageGrid.Children.Add(_stageWallpaperScrim);
 
         var stageShadowReceiver = new Border
@@ -1517,7 +1492,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
             IsHitTestVisible = false
         };
         _stageShadowReceiver = stageShadowReceiver;
-        Grid.SetRowSpan(stageShadowReceiver, 4);
+        Grid.SetRowSpan(stageShadowReceiver, 3);
         stageGrid.Children.Add(stageShadowReceiver);
 
         _stageGeneratingProgressBar = new ProgressBar
@@ -1530,21 +1505,8 @@ internal sealed partial class StudioStageViewportController : IDisposable
         };
         stageGrid.Children.Add(_stageGeneratingProgressBar);
 
-        Grid stageTopBar = BuildStageTopToolbar(size, hasLiveManifest);
+        Grid stageTopBar = BuildStageTopToolbar(size, hasLiveManifest, out var stageBottomBar, out var contextTools);
         stageGrid.Children.Add(stageTopBar);
-
-        _shell.StageInspector.StageInspectorBarBorder = new Border
-        {
-            Margin = new Thickness(10, 2, 10, 4),
-            Padding = new Thickness(10, 6, 10, 6),
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            BorderBrush = StudioUiPrimitives.ThemeBrush(_shell, "CardStrokeColorDefaultBrush"),
-            Background = StudioUiPrimitives.ThemeBrush(_shell, "LayerOnMicaBaseAltFillColorDefaultBrush"),
-            Visibility = Visibility.Collapsed
-        };
-        Grid.SetRow(_shell.StageInspector.StageInspectorBarBorder, 1);
-        stageGrid.Children.Add(_shell.StageInspector.StageInspectorBarBorder);
 
         string resolvedManifestTitle = hasLiveManifest
             ? (effectiveManifest?.ResolveLocalizedName(_session.EffectivePreviewCultureName) ?? _loc.T("CustomWidget.Title"))
@@ -1552,7 +1514,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
                 ? _loc.T("CustomWidget.Workshop.Stage.BlueprintPreparing")
                 : _loc.T("CustomWidget.Title"));
 
-        UIElement stageCenterChild;
+        UIElement? stageCenterChild;
         if (hasLiveManifest && _previewContent is not null)
         {
             _widgetFrame = _shell.PreviewTheme.CreateWidgetFrame(
@@ -1582,12 +1544,12 @@ internal sealed partial class StudioStageViewportController : IDisposable
             _resizeHandlesOverlay = null;
             _resizeDimensionPill = null;
             _resizeDimensionText = null;
-            stageCenterChild = _shell.PreviewTheme.BuildBlueprintStagePlaceholder();
+            stageCenterChild = null; // Mounted on demand when a turn enters authoring.
         }
 
         var stageViewbox = new Viewbox
         {
-            Margin = new Thickness(18, 6, 18, 8),
+            Margin = new Thickness(12, 8, 12, 8),
             Stretch = Stretch.Uniform,
             StretchDirection = StretchDirection.DownOnly,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -1595,8 +1557,18 @@ internal sealed partial class StudioStageViewportController : IDisposable
             Child = stageCenterChild
         };
         _stageViewbox = stageViewbox;
-        Grid.SetRow(stageViewbox, 2);
-        stageGrid.Children.Add(stageViewbox);
+        var stageScroll = new ScrollViewer
+        {
+            Content = stageViewbox,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Stretch,
+            HorizontalScrollMode = ScrollMode.Disabled,
+            VerticalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        Grid.SetRow(stageScroll, 1);
+        stageGrid.Children.Add(stageScroll);
 
         _stageGeneratingStatusText = new TextBlock
         {
@@ -1631,7 +1603,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
             Visibility = Visibility.Collapsed,
             Child = pillStack
         };
-        Grid.SetRow(_stageGeneratingStatusPill, 2);
+        Grid.SetRow(_stageGeneratingStatusPill, 1);
         stageGrid.Children.Add(_stageGeneratingStatusPill);
 
         _stageToastTitleText = new TextBlock
@@ -1682,7 +1654,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
             Child = toastRow
         };
         Canvas.SetZIndex(_stageToastBorder, 24);
-        Grid.SetRow(_stageToastBorder, 2);
+        Grid.SetRow(_stageToastBorder, 1);
         stageGrid.Children.Add(_stageToastBorder);
 
         _runtimeAnomalyBannerText = new TextBlock
@@ -1757,10 +1729,9 @@ internal sealed partial class StudioStageViewportController : IDisposable
             Child = anomalyGrid
         };
         Canvas.SetZIndex(_runtimeAnomalyBannerBorder, 22);
-        Grid.SetRow(_runtimeAnomalyBannerBorder, 2);
+        Grid.SetRow(_runtimeAnomalyBannerBorder, 1);
         stageGrid.Children.Add(_runtimeAnomalyBannerBorder);
 
-        ToolkitControls.Segmented viewportModeSegmented = BuildStageViewportModeSegmented(hasLiveManifest);
         _popoverPreviewButton = new DropDownButton
         {
             Height = 28,
@@ -1773,52 +1744,9 @@ internal sealed partial class StudioStageViewportController : IDisposable
             Visibility = Visibility.Collapsed
         };
 
-        void UpdateStageZoomBadge()
-        {
-            FrameworkElement? activeViewportEl = _session.IsCapsulePreviewMode
-                ? _shell.PreviewTheme.CapsulePreviewFrame
-                : _widgetFrame;
-            int? nextPct = null;
-            if (activeViewportEl is not null &&
-                activeViewportEl.ActualWidth > 0 &&
-                activeViewportEl.ActualHeight > 0 &&
-                stageViewbox.ActualWidth > 0 &&
-                stageViewbox.ActualHeight > 0)
-            {
-                double scaleX = stageViewbox.ActualWidth / activeViewportEl.ActualWidth;
-                double scaleY = stageViewbox.ActualHeight / activeViewportEl.ActualHeight;
-                double scale = Math.Min(1.0, Math.Min(scaleX, scaleY));
-                if (scale < 0.985)
-                {
-                    nextPct = Math.Clamp((int)Math.Round(scale * 100), 10, 99);
-                }
-            }
-
-            if (nextPct != _currentStageZoomPercent)
-            {
-                _currentStageZoomPercent = nextPct;
-                RefreshSizeQuickButtonChrome();
-            }
-        }
-
-        _refreshStageZoomBadgeAction = UpdateStageZoomBadge;
-        stageViewbox.SizeChanged += (_, _) => UpdateStageZoomBadge();
-        if (_widgetFrame is not null)
-        {
-            _widgetFrame.SizeChanged += (_, _) => UpdateStageZoomBadge();
-        }
-
-        var stageBottomBar = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(10, 4, 10, 10)
-        };
-        stageBottomBar.Children.Add(viewportModeSegmented);
-        stageBottomBar.Children.Add(_popoverPreviewButton);
-        Grid.SetRow(stageBottomBar, 3);
+        contextTools.Children.Add(_popoverPreviewButton);
+        AttachZoomControls(stageBottomBar, stageScroll, stageViewbox);
+        Grid.SetRow(stageBottomBar, 2);
         stageGrid.Children.Add(stageBottomBar);
 
         _stageBorder.Child = stageGrid;
@@ -1834,13 +1762,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
         {
             stageSplitter.Style = splitterStyle;
         }
-        stageSplitter.PointerPressed += (_, _) => _stageWidthManuallyAdjusted = true;
-        Grid.SetColumn(stageSplitter, 1);
-        body.Children.Add(stageSplitter);
-
-        FrameworkElement refinePanel = _shell.ChatPanel.BuildRefinePanel();
-        Grid.SetColumn(refinePanel, 2);
-        body.Children.Add(refinePanel);
+        MountWorkspace(body, stageSplitter, stageScroll);
         root.Children.Add(body);
 
         _shell.SetPage(new Grid { Children = { root } });
@@ -1916,6 +1838,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
         if (showCapsule)
         {
             _session.IsInspectorModeEnabled = false;
+            _session.SelectedTargetNode = null;
             if (_previewContent is not null)
             {
                 _previewContent.IsNodeSelectionEnabled = false;
@@ -1929,17 +1852,10 @@ internal sealed partial class StudioStageViewportController : IDisposable
             _previewContent.SelectedNodePath = _session.SelectedTargetNode?.NodePath;
         }
 
-        if (animateTransition)
+        if (animateTransition && WindowsCompatibilityService.ShouldAnimate)
         {
             UIElement? morphTarget = showCapsule ? capsulePreviewFrame : _widgetFrame;
             FluentMotionHelper.PlayViewportMorphIn(morphTarget, durationMs: 160);
-        }
-
-        if (_shell.ChatPanel.RefineTextBox is not null)
-        {
-            _shell.ChatPanel.RefineTextBox.PlaceholderText = _loc.T(showCapsule
-                ? "CustomWidget.Workshop.Refine.CapsulePlaceholder"
-                : "CustomWidget.Workshop.Refine.Placeholder");
         }
 
         _shell.PreviewTheme.RefreshCapsulePreviewCardContent();
@@ -1998,6 +1914,8 @@ internal sealed partial class StudioStageViewportController : IDisposable
         {
             if (!_shell.IsClosed && _session.Page == StudioPage.Preview)
             {
+                if (e.PropertyName == nameof(CustomWidgetViewModel.PreviewNetworkSourceStatus))
+                    RefreshPreviewSourceStatus();
                 _shell.PreviewTheme.RefreshCapsulePreviewCardContent();
             }
         });
@@ -2139,16 +2057,14 @@ internal sealed partial class StudioStageViewportController : IDisposable
             return;
         }
 
-        string locRef = _session.LiveRuntimeScriptErrorLine is { } ln and > 0
-            ? $"logic.js:{ln}"
-            : "logic.js";
         string prompt = _shell.Generation.BuildCombinedHealthAndDiagnosticsRepairPrompt(primaryHealthIssue: null);
-        string displayPrompt = _loc.Format("CustomWidget.Workshop.ScriptError.AutoFixDisplayFormat", locRef);
+        string displayPrompt = _loc.T("CustomWidget.Workshop.Review.RepairRequest");
         await _shell.Generation.BeginGenerationAsync(prompt, displayPrompt: displayPrompt);
     }
 
     internal void OnPreviewNodePicked(CustomWidgetPickedNode picked)
     {
+        if (_session.IsAnyStudioJobRunning || _session.IsCapsulePreviewMode) return;
         _session.SelectedTargetNode = picked;
         _session.IsInspectorModeEnabled = true;
         if (_previewContent is not null)
@@ -2267,6 +2183,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
 
     private void OnPreviewVmFeedbackRequested(object? sender, WidgetFeedbackRequestedEventArgs e)
     {
+        if (e.PresentedInline && !_session.IsCapsulePreviewMode) return;
         _shell.DispatcherQueue.TryEnqueue(() =>
         {
             if (_shell.IsClosed || _session.Page != StudioPage.Preview)
@@ -2318,6 +2235,90 @@ internal sealed partial class StudioStageViewportController : IDisposable
         });
     }
 
+    private void OnPreviewVmWindowResizeRequested(CustomWidgetWindowResizeRequest request)
+    {
+        _shell.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_shell.IsClosed ||
+                _session.Page != StudioPage.Preview ||
+                _session.IsCapsulePreviewMode ||
+                !string.IsNullOrWhiteSpace(_activeStudioPopoverPreviewId) ||
+                _widgetFrame is null ||
+                _previewContent is null ||
+                _previewVm is null)
+            {
+                return;
+            }
+
+            if (request.ClearAutoSizePause)
+            {
+                _previewVm.SetAutoSizeHeightPaused(false, persist: false);
+            }
+            else if (request.IsDeclarativeAutoSizePass && _previewVm.IsAutoSizeHeightPaused)
+            {
+                return;
+            }
+
+            double nextWidth = _widgetFrame.Width;
+            double nextHeight = _widgetFrame.Height;
+            if (!double.IsFinite(nextWidth) || nextWidth <= 0)
+            {
+                nextWidth = _currentPreviewWidgetWidth;
+            }
+            if (!double.IsFinite(nextHeight) || nextHeight <= 0)
+            {
+                nextHeight = _previewVm.Manifest.DefaultSize.Height;
+            }
+
+            if (request.WidthDip is double reqW && double.IsFinite(reqW) && reqW > 0)
+            {
+                nextWidth = Math.Clamp(reqW, SettingsService.MinWidgetWidth, 640);
+            }
+
+            if (request.FitHeightToContent)
+            {
+                (_, double measuredBodyH) = _previewContent.MeasureNaturalContentSize(nextWidth);
+                if (measuredBodyH <= 1.0)
+                {
+                    return;
+                }
+
+                const double stageHeaderAndBorderDip = 38.0;
+                double rawTotalH = Math.Ceiling(measuredBodyH + stageHeaderAndBorderDip);
+                CustomWidgetAutoSizeSpec autoSpec = _previewVm.Manifest.AutoSize;
+                double minH = Math.Max(SettingsService.MinWidgetHeight, autoSpec.MinHeight ?? 0);
+                double maxH = autoSpec.MaxHeight is int specMax && specMax > 0
+                    ? Math.Min(900, Math.Max(minH, specMax))
+                    : 900;
+                nextHeight = Math.Clamp(rawTotalH, minH, maxH);
+            }
+            else if (request.HeightDip is double reqH && double.IsFinite(reqH) && reqH > 0)
+            {
+                nextHeight = Math.Clamp(reqH, SettingsService.MinWidgetHeight, 900);
+            }
+
+            bool widthChanged = Math.Abs(_widgetFrame.Width - nextWidth) >= 1.5;
+            bool heightChanged = Math.Abs(_widgetFrame.Height - nextHeight) >= 1.5;
+            if (!widthChanged && !heightChanged)
+            {
+                return;
+            }
+
+            _widgetFrame.Width = nextWidth;
+            _widgetFrame.Height = nextHeight;
+            _currentPreviewWidgetWidth = nextWidth;
+            _previewVm.Config.Width = nextWidth;
+            _previewVm.Config.Height = nextHeight;
+
+            if (_sizeQuickButton is not null)
+            {
+                RefreshSizeQuickButtonChrome(new CustomWidgetSizeSpec(
+                    (int)Math.Round(nextWidth),
+                    (int)Math.Round(nextHeight)));
+            }
+        });
+    }
+
     internal void DisposePreview()
     {
         DisposePreviewContentOnly();
@@ -2333,6 +2334,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
                 _previewVm.PropertyChanged -= OnPreviewVmPropertyChanged;
                 _previewVm.SettingChanged -= OnPreviewVmSettingChanged;
                 _previewVm.SecretChanged -= OnPreviewVmSecretChanged;
+                _previewVm.WindowResizeRequested -= OnPreviewVmWindowResizeRequested;
                 _previewVm.Dispose();
             }
         }
@@ -2343,7 +2345,7 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _previewVm = null;
         _shell.StartGallery.RefreshTemplateGalleryFromRemote = null;
         _stageColumn = null;
-        _stageWidthManuallyAdjusted = false;
+        _layoutWorkspace = null;
         _stageBorder = null;
         _widgetFrame = null;
         _shell.PreviewTheme.ResetPreviewFrameElements();
@@ -2363,10 +2365,13 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _runtimeAnomalyDiagnoseButton = null;
         _latestUnacknowledgedRuntimeAnomaly = null;
         _resetPreviewStateButton = null;
+        _previewSourceStatus = null;
         _sampleDataToggleButton = null;
         _settingsPreviewButton = null;
         _popoverPreviewButton = null;
         _fileDropTestButton = null;
+        _guidance = null;
+        _guidanceTitle = _guidanceHint = null;
         _stageViewbox = null;
         _stageShadowReceiver = null;
         _titleEditButton = null;
@@ -2375,22 +2380,12 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _resizeDimensionText = null;
         _showIncomingStageBannerAction = null;
         _hideIncomingStageBannerAction = null;
-        _shell.StageInspector.StageInspectorBarBorder = null;
-        _shell.StageInspector.InspectorActiveNodePath = null;
-        _shell.StageInspector.InspectorActivePropKey = null;
-        _shell.StageInspector.InspectorTextBox = null;
-        _shell.StageInspector.InspectorStyleCombo = null;
-        _shell.StageInspector.InspectorToneCombo = null;
-        _shell.StageInspector.InspectorSpacingBox = null;
         _headerEmojiText = null;
         _nameText = null;
         _frameTitleIcon = null;
         _frameTitleText = null;
-        _shell.ChatPanel.UndoButton = null;
-        _shell.ChatPanel.RedoButton = null;
         _sizeQuickButton = null;
         _shell.ChatPanel.RevisionsMenuButton = null;
-        _shell.ChatPanel.BriefHeaderButton = null;
         _shell.LocaleCenter.I18nHeaderButton = null;
         _shell.LocaleCenter.I18nHeaderIcon = null;
         _shell.LocaleCenter.I18nHeaderLabel = null;
@@ -2410,10 +2405,8 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _shell.ChatPanel.ChatStreamPanel = null;
         _shell.ChatPanel.StageHealthDiagnosticBar = null;
         _shell.ChatPanel.SuggestionChipsPanel = null;
-        _shell.ChatPanel.TargetNodePillBorder = null;
-        _shell.ChatPanel.TargetNodePillText = null;
+        _shell.ChatPanel.ClearPickedAction();
         _shell.ChatPanel.RefineTextBox = null;
-        _shell.ChatPanel.RefineSubmitButton = null;
         _shell.ChatPanel.ApplyInPlaceButton = null;
         _shell.ChatPanel.CommitButton = null;
         _stageWallpaperLayer = null;
@@ -2425,8 +2418,6 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _frameDivider = null;
         _frameEditGlyph = null;
         _pickElementButton = null;
-        _pickElementIcon = null;
-        _pickElementLabel = null;
         _settingsPreviewButton = null;
         _stageViewportModeSegmented = null;
         _stageBackdropSegmented = null;
@@ -2435,21 +2426,10 @@ internal sealed partial class StudioStageViewportController : IDisposable
         _stageAppearanceButton = null;
         _currentStageZoomPercent = null;
         _refreshStageZoomBadgeAction = null;
+        _previewSourceStatus = null;
         _sampleDataToggleButton = null;
-        _shell.ChatPanel.DirectStageTitleText = null;
-        _shell.ChatPanel.DirectStatsBadgeText = null;
-        _shell.ChatPanel.DirectThinkingContainer = null;
-        _shell.ChatPanel.DirectThinkingHeaderText = null;
-        _shell.ChatPanel.DirectThinkingCollapsedPreviewText = null;
-        _shell.ChatPanel.DirectThinkingScroller = null;
-        _shell.ChatPanel.DirectThinkingText = null;
         _shell.ChatPanel.PendingChatStickyScrollQueued = false;
-        _shell.ChatPanel.PendingThinkingStickyScrollQueued = false;
-        _shell.ChatPanel.DirectActionTracePanel = null;
-        _shell.ChatPanel.DirectStreamHintText = null;
-        _shell.ChatPanel.DirectStep1Pill = null;
-        _shell.ChatPanel.DirectStep2Pill = null;
-        _shell.ChatPanel.DirectStep3Pill = null;
+        _shell.ChatPanel.ClearDirectStreamingRefs();
     }
 
     internal void ClearWallpaperLayerBackground()

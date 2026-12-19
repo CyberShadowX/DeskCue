@@ -5,6 +5,7 @@
 
 #define DESKCUE_NATIVE_ABI_VERSION 2u
 #define DESKCUE_EXPLORER_SHELL_LAUNCH_STRUCT_VERSION_1 1u
+#define DESKCUE_INPUT_HOOK_STRUCT_VERSION_1 1u
 #define DESKCUE_QUICK_ACCESS_STRUCT_VERSION_1 1u
 #define DESKCUE_RECYCLE_BIN_STRUCT_VERSION_1 1u
 #define DESKCUE_MUSIC_VOLUME_STRUCT_VERSION_1 1u
@@ -20,6 +21,7 @@
 #define DESKCUE_NATIVE_CAPABILITY_EXPLORER_SHELL_LAUNCH_V1 (1ull << 6)
 #define DESKCUE_NATIVE_CAPABILITY_QUICK_ACCESS_V1 (1ull << 7)
 #define DESKCUE_NATIVE_CAPABILITY_RECYCLE_BIN_V1 (1ull << 8)
+#define DESKCUE_NATIVE_CAPABILITY_INPUT_HOOK_V1 (1ull << 9)
 #define DESKCUE_NATIVE_CAPABILITIES_STAGE_3C2 \
     (DESKCUE_NATIVE_CAPABILITY_SHORTCUT_READ_STORED_RAW_V2 | \
      DESKCUE_NATIVE_CAPABILITY_SHORTCUT_READ_EFFECTIVE_DIAGNOSTIC_V2 | \
@@ -38,7 +40,10 @@
 #define DESKCUE_NATIVE_CAPABILITIES_STAGE_5B4C1B1 \
     (DESKCUE_NATIVE_CAPABILITIES_STAGE_4D4B | \
      DESKCUE_NATIVE_CAPABILITY_RECYCLE_BIN_V1)
-#define DESKCUE_NATIVE_CAPABILITIES DESKCUE_NATIVE_CAPABILITIES_STAGE_5B4C1B1
+#define DESKCUE_NATIVE_CAPABILITIES_STAGE_5C \
+    (DESKCUE_NATIVE_CAPABILITIES_STAGE_5B4C1B1 | \
+     DESKCUE_NATIVE_CAPABILITY_INPUT_HOOK_V1)
+#define DESKCUE_NATIVE_CAPABILITIES DESKCUE_NATIVE_CAPABILITIES_STAGE_5C
 
 #define DESKCUE_NATIVE_STATUS_OK 0u
 #define DESKCUE_NATIVE_STATUS_INVALID_ARGUMENT 1u
@@ -134,6 +139,11 @@
 #define DESKCUE_RECYCLE_BIN_PHASE_PROPERTY (1u << 6)
 #define DESKCUE_RECYCLE_BIN_PHASE_INVOKE (1u << 7)
 
+#define DESKCUE_INPUT_HOOK_OPERATION_START_MOUSE_LL 1u
+#define DESKCUE_INPUT_HOOK_OPERATION_STOP_MOUSE_LL 2u
+#define DESKCUE_INPUT_HOOK_OPERATION_QUERY_AND_DRAIN_MOUSE_LL 3u
+#define DESKCUE_INPUT_HOOK_MAX_SAMPLE_CAPACITY 32u
+
 #define DESKCUE_SHORTCUT_DEFAULT_RESOLVE_TIMEOUT_MS 3000u
 #define DESKCUE_SHORTCUT_MAX_RESOLVE_TIMEOUT_MS 65535u
 #define DESKCUE_SHORTCUT_MAX_INPUT_PATH_CHARS 32767u
@@ -163,6 +173,9 @@
 #define DESKCUE_QUICK_ACCESS_RESULT_V1_SIZE_64 112u
 #define DESKCUE_RECYCLE_BIN_REQUEST_V1_SIZE_64 80u
 #define DESKCUE_RECYCLE_BIN_RESULT_V1_SIZE_64 104u
+#define DESKCUE_MOUSE_DOWN_SAMPLE_V1_SIZE_64 16u
+#define DESKCUE_INPUT_HOOK_REQUEST_V1_SIZE_64 64u
+#define DESKCUE_INPUT_HOOK_RESULT_V1_SIZE_64 80u
 
 #if defined(_WIN32)
 #define DESKCUE_NATIVE_API __declspec(dllimport)
@@ -424,6 +437,41 @@ typedef struct DeskCueRecycleBinResultV1 {
     uint64_t reserved[4];
 } DeskCueRecycleBinResultV1;
 
+typedef struct DeskCueMouseDownSampleV1 {
+    int32_t pt_x;
+    int32_t pt_y;
+    uint32_t event_time;
+    uint32_t flags;
+} DeskCueMouseDownSampleV1;
+
+typedef struct DeskCueInputHookRequestV1 {
+    uint32_t struct_size;
+    uint32_t struct_version;
+    uint32_t operation;
+    uint32_t flags;
+    uint64_t notify_event_handle;
+    DeskCueMouseDownSampleV1* samples_buffer;
+    uint32_t sample_capacity;
+    uint32_t reserved0;
+    uint64_t reserved[3];
+} DeskCueInputHookRequestV1;
+
+typedef struct DeskCueInputHookResultV1 {
+    uint32_t struct_size;
+    uint32_t struct_version;
+    uint32_t status;
+    int32_t operation_hresult;
+    uint32_t win32_error;
+    uint32_t is_active;
+    uint32_t thread_id;
+    uint32_t drained_sample_count;
+    uint64_t last_callback_ticks;
+    uint64_t mouse_down_count;
+    uint64_t injected_count;
+    uint64_t dropped_count;
+    uint64_t reserved[2];
+} DeskCueInputHookResultV1;
+
 #if UINTPTR_MAX == UINT64_MAX
 #if defined(__cplusplus)
 static_assert(sizeof(DeskCueNativeUtf16BufferV1) == DESKCUE_NATIVE_UTF16_BUFFER_V1_SIZE_64,
@@ -460,6 +508,12 @@ static_assert(sizeof(DeskCueRecycleBinRequestV1) == DESKCUE_RECYCLE_BIN_REQUEST_
               "DeskCueRecycleBinRequestV1 ABI size changed");
 static_assert(sizeof(DeskCueRecycleBinResultV1) == DESKCUE_RECYCLE_BIN_RESULT_V1_SIZE_64,
               "DeskCueRecycleBinResultV1 ABI size changed");
+static_assert(sizeof(DeskCueMouseDownSampleV1) == DESKCUE_MOUSE_DOWN_SAMPLE_V1_SIZE_64,
+              "DeskCueMouseDownSampleV1 ABI size changed");
+static_assert(sizeof(DeskCueInputHookRequestV1) == DESKCUE_INPUT_HOOK_REQUEST_V1_SIZE_64,
+              "DeskCueInputHookRequestV1 ABI size changed");
+static_assert(sizeof(DeskCueInputHookResultV1) == DESKCUE_INPUT_HOOK_RESULT_V1_SIZE_64,
+              "DeskCueInputHookResultV1 ABI size changed");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(DeskCueNativeUtf16BufferV1) == DESKCUE_NATIVE_UTF16_BUFFER_V1_SIZE_64,
                "DeskCueNativeUtf16BufferV1 ABI size changed");
@@ -495,6 +549,12 @@ _Static_assert(sizeof(DeskCueRecycleBinRequestV1) == DESKCUE_RECYCLE_BIN_REQUEST
                "DeskCueRecycleBinRequestV1 ABI size changed");
 _Static_assert(sizeof(DeskCueRecycleBinResultV1) == DESKCUE_RECYCLE_BIN_RESULT_V1_SIZE_64,
                "DeskCueRecycleBinResultV1 ABI size changed");
+_Static_assert(sizeof(DeskCueMouseDownSampleV1) == DESKCUE_MOUSE_DOWN_SAMPLE_V1_SIZE_64,
+               "DeskCueMouseDownSampleV1 ABI size changed");
+_Static_assert(sizeof(DeskCueInputHookRequestV1) == DESKCUE_INPUT_HOOK_REQUEST_V1_SIZE_64,
+               "DeskCueInputHookRequestV1 ABI size changed");
+_Static_assert(sizeof(DeskCueInputHookResultV1) == DESKCUE_INPUT_HOOK_RESULT_V1_SIZE_64,
+               "DeskCueInputHookResultV1 ABI size changed");
 #endif
 #endif
 
@@ -528,6 +588,9 @@ DESKCUE_NATIVE_API uint32_t DESKCUE_NATIVE_CALL deskcue_quick_access_v1(
 DESKCUE_NATIVE_API uint32_t DESKCUE_NATIVE_CALL deskcue_recycle_bin_v1(
     const DeskCueRecycleBinRequestV1* request,
     DeskCueRecycleBinResultV1* result);
+DESKCUE_NATIVE_API uint32_t DESKCUE_NATIVE_CALL deskcue_input_hook_v1(
+    const DeskCueInputHookRequestV1* request,
+    DeskCueInputHookResultV1* result);
 
 #ifdef __cplusplus
 }

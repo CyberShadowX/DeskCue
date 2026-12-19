@@ -517,57 +517,58 @@ internal static partial class StorageMigrationNativeMethods
             return false;
         }
 
-        try
+        try { return TryReadFileUsn(handle, out usn); }
+        finally { CloseHandle(handle); }
+    }
+
+    // The caller owns the handle and keeps it alive for this synchronous call.
+    internal static unsafe bool TryReadFileUsn(IntPtr handle, out long usn)
+    {
+        usn = 0;
+        byte* buffer = stackalloc byte[512];
+        var input = new ReadFileUsnDataInput { MinMajorVersion = 2, MaxMajorVersion = 3 };
+        if (!DeviceIoControl(
+                handle,
+                FsctlReadFileUsnData,
+                ref input,
+                (uint)sizeof(ReadFileUsnDataInput),
+                buffer,
+                512,
+                out uint bytesReturned,
+                IntPtr.Zero) &&
+            !DeviceIoControl(
+                handle,
+                FsctlReadFileUsnData,
+                IntPtr.Zero,
+                0,
+                buffer,
+                512,
+                out bytesReturned,
+                IntPtr.Zero))
         {
-            byte* buffer = stackalloc byte[512];
-            var input = new ReadFileUsnDataInput { MinMajorVersion = 2, MaxMajorVersion = 3 };
-            if (!DeviceIoControl(
-                    handle,
-                    FsctlReadFileUsnData,
-                    ref input,
-                    (uint)sizeof(ReadFileUsnDataInput),
-                    buffer,
-                    512,
-                    out uint bytesReturned,
-                    IntPtr.Zero) &&
-                !DeviceIoControl(
-                    handle,
-                    FsctlReadFileUsnData,
-                    IntPtr.Zero,
-                    0,
-                    buffer,
-                    512,
-                    out bytesReturned,
-                    IntPtr.Zero))
-            {
-                return false;
-            }
-
-            if (bytesReturned < 32)
-            {
-                return false;
-            }
-
-            ReadOnlySpan<byte> span = new(buffer, (int)bytesReturned);
-            ushort major = MemoryMarshal.Read<ushort>(span.Slice(4, 2));
-            if (major == 2)
-            {
-                usn = MemoryMarshal.Read<long>(span.Slice(24, 8));
-                return usn > 0;
-            }
-
-            if (major == 3 && bytesReturned >= 48)
-            {
-                usn = MemoryMarshal.Read<long>(span.Slice(40, 8));
-                return usn > 0;
-            }
-
             return false;
         }
-        finally
+
+        if (bytesReturned < 32)
         {
-            CloseHandle(handle);
+            return false;
         }
+
+        ReadOnlySpan<byte> span = new(buffer, (int)bytesReturned);
+        ushort major = MemoryMarshal.Read<ushort>(span.Slice(4, 2));
+        if (major == 2)
+        {
+            usn = MemoryMarshal.Read<long>(span.Slice(24, 8));
+            return true;
+        }
+
+        if (major == 3 && bytesReturned >= 48)
+        {
+            usn = MemoryMarshal.Read<long>(span.Slice(40, 8));
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -930,18 +931,21 @@ internal static partial class StorageMigrationNativeMethods
     private static uint OnProgress(long total, long transferred, long streamSize, long streamTransferred,
         uint streamNumber, uint reason, IntPtr source, IntPtr destination, IntPtr context)
     {
-        var state = (CopyState)GCHandle.FromIntPtr(context).Target!;
+        CopyState? state = null;
         try
         {
+            if (context == IntPtr.Zero) return 2;
+            state = GCHandle.FromIntPtr(context).Target as CopyState;
+            if (state is null) return 2;
             if (state.Token.IsCancellationRequested) return 2; // PROGRESS_STOP preserves the partial copy.
             if (streamTransferred == streamSize && !FlushFileBuffers(destination))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
             state.Progress(transferred);
             return 0;
         }
         catch (Exception ex)
         {
-            state.Error = ex;
+            if (state is not null) state.Error = ex;
             return 2;
         }
     }
@@ -959,9 +963,10 @@ internal static partial class StorageMigrationNativeMethods
         char* lpszLongPath,
         uint cchBuffer);
 
-    internal static unsafe bool TryExpandShortPathExceedingMaxPath(
-        string candidatePath,
-        out string expandedLongPath)
+    internal static bool TryExpandShortPathExceedingMaxPath(string candidatePath, out string expandedLongPath) =>
+        TryExpandShortPath(candidatePath, out expandedLongPath, minimumLength: 258);
+
+    internal static unsafe bool TryExpandShortPath(string candidatePath, out string expandedLongPath, int minimumLength = 0)
     {
         expandedLongPath = string.Empty;
         if (string.IsNullOrWhiteSpace(candidatePath) ||
@@ -997,17 +1002,8 @@ internal static partial class StorageMigrationNativeMethods
                 return false;
             }
 
-            string resolved = new(buffer, 0, (int)length);
-            if (resolved.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
-            {
-                resolved = @"\\" + resolved[@"\\?\UNC\".Length..];
-            }
-            else if (resolved.StartsWith(@"\\?\", StringComparison.Ordinal))
-            {
-                resolved = resolved[@"\\?\".Length..];
-            }
-
-            if (resolved.Length < 258)
+            string resolved = ShortcutShellPath.NormalizePrefix(new string(buffer, 0, (int)length));
+            if (resolved.Length < minimumLength)
             {
                 return false;
             }

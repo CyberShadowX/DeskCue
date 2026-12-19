@@ -15,7 +15,8 @@ public sealed partial class TodoWidgetContent
     private void DetailTitleTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         QueueDetailTitleHeightUpdate();
-        ScheduleDetailTitleAutoSave();
+        if (DetailTitleTextBox is not null && !Helpers.ImeCompositionGuard.IsActivelyComposing(DetailTitleTextBox))
+            OnDetailTitleEdited();
     }
 
     private void QueueDetailTitleHeightUpdate()
@@ -105,6 +106,11 @@ public sealed partial class TodoWidgetContent
     {
         _isDetailTitleHeightDragging = false;
         CapturePreferredDetailTitleHeight();
+    }
+
+    private void ResetDetailTitleHeightDragState()
+    {
+        _isDetailTitleHeightDragging = false;
     }
 
     private void DetailTitleHeightSizer_KeyUp(object sender, KeyRoutedEventArgs e)

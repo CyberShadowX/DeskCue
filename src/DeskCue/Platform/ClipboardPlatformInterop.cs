@@ -10,7 +10,8 @@ namespace DeskCue.Platform;
 internal enum ClipboardPasteOutcome
 {
     Pasted,
-    CopiedFallback
+    CopiedFallback,
+    CopiedFallbackElevatedTarget
 }
 
 internal readonly record struct ClipboardSourceAppInfo(
@@ -275,6 +276,25 @@ internal static partial class ClipboardPlatformInterop
 
     internal static bool TryOpenClipboardOnce() =>
         ClipboardNativeMethods.OpenClipboard(IntPtr.Zero);
+
+    // EmptyClipboard transfers ownership to the HWND passed to OpenClipboard.
+    // Use a message-only window on this thread even before a tray HWND exists.
+    // Only fully materialized formats are published. Never await while open.
+    internal sealed class WriteOwner : IDisposable
+    {
+        private readonly IntPtr _window = CreateWindowEx(0, "STATIC", string.Empty, 0, 0, 0, 0, 0,
+            HWND_MESSAGE, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        private bool _opened;
+
+        internal bool TryOpen() =>
+            _window != IntPtr.Zero && (_opened = ClipboardNativeMethods.OpenClipboard(_window));
+
+        public void Dispose()
+        {
+            if (_opened) ClipboardNativeMethods.CloseClipboard();
+            if (_window != IntPtr.Zero) DestroyWindow(_window);
+        }
+    }
 
     /// <summary>
     /// Inspects standard Windows privacy clipboard formats and Explorer move-only drop flags
@@ -630,8 +650,76 @@ internal static partial class ClipboardPlatformInterop
         className.SequenceEqual("NotifyIconOverflowWindow") ||
         className.SequenceEqual("TopLevelWindowForOverflowXamlIsland");
 
+    internal static bool IsWindowOrFocusedChildHigherIntegrityThanCurrentProcess(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (UIAccessPlatformInterop.IsWindowHigherIntegrityThanCurrentProcess(hwnd))
+        {
+            return true;
+        }
+
+        uint threadId = GetWindowThreadProcessId(hwnd, out _);
+        if (threadId == 0)
+        {
+            return false;
+        }
+
+        var gui = new GUITHREADINFO
+        {
+            cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>()
+        };
+
+        if (GetGUIThreadInfo(threadId, ref gui))
+        {
+            if (gui.hwndFocus != IntPtr.Zero &&
+                gui.hwndFocus != hwnd &&
+                UIAccessPlatformInterop.IsWindowHigherIntegrityThanCurrentProcess(gui.hwndFocus))
+            {
+                return true;
+            }
+
+            if (gui.hwndActive != IntPtr.Zero &&
+                gui.hwndActive != hwnd &&
+                gui.hwndActive != gui.hwndFocus &&
+                UIAccessPlatformInterop.IsWindowHigherIntegrityThanCurrentProcess(gui.hwndActive))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal static unsafe ClipboardPasteOutcome TryPasteToActiveOrLastWindow(IntPtr lastExternalHwnd)
     {
+        IntPtr preferredRelayTarget = IsEligibleExternalPasteTarget(lastExternalHwnd)
+            ? lastExternalHwnd
+            : GetForegroundWindow();
+        if (IsEligibleExternalPasteTarget(preferredRelayTarget) &&
+            IsWindowOrFocusedChildHigherIntegrityThanCurrentProcess(preferredRelayTarget))
+        {
+            if (DeskCue.Services.UIAccessRelayService.IsRelayActive &&
+                DeskCue.Services.UIAccessRelayService.TryExecutePasteChordStatic(preferredRelayTarget))
+            {
+                return ClipboardPasteOutcome.Pasted;
+            }
+
+            if (GetForegroundWindow() != preferredRelayTarget)
+            {
+                _ = SetForegroundWindow(preferredRelayTarget);
+            }
+
+            // Windows UIPI silently drops SendInput keystrokes from lower-integrity
+            // processes targeting elevated windows while still returning cInputs on
+            // Win11. Short-circuit with CopiedFallbackElevatedTarget so callers can
+            // surface an explicit Ctrl+V HUD prompt instead of a false paste success.
+            return ClipboardPasteOutcome.CopiedFallbackElevatedTarget;
+        }
+
         IntPtr targetHwnd = GetForegroundWindow();
         if (IsEligibleExternalPasteTarget(lastExternalHwnd) && targetHwnd != lastExternalHwnd)
         {
@@ -651,15 +739,42 @@ internal static partial class ClipboardPlatformInterop
 
             if (!SetForegroundWindow(lastExternalHwnd))
             {
-                return ClipboardPasteOutcome.CopiedFallback;
+                if (DeskCue.Services.UIAccessRelayService.IsRelayActive &&
+                    DeskCue.Services.UIAccessRelayService.TryExecutePasteChordStatic(lastExternalHwnd))
+                {
+                    return ClipboardPasteOutcome.Pasted;
+                }
+
+                return IsWindowOrFocusedChildHigherIntegrityThanCurrentProcess(lastExternalHwnd)
+                    ? ClipboardPasteOutcome.CopiedFallbackElevatedTarget
+                    : ClipboardPasteOutcome.CopiedFallback;
             }
 
             Thread.Sleep(30);
             targetHwnd = GetForegroundWindow();
             if (!IsEligibleExternalPasteTarget(targetHwnd))
             {
-                return ClipboardPasteOutcome.CopiedFallback;
+                if (DeskCue.Services.UIAccessRelayService.IsRelayActive &&
+                    DeskCue.Services.UIAccessRelayService.TryExecutePasteChordStatic(lastExternalHwnd))
+                {
+                    return ClipboardPasteOutcome.Pasted;
+                }
+
+                return IsWindowOrFocusedChildHigherIntegrityThanCurrentProcess(lastExternalHwnd)
+                    ? ClipboardPasteOutcome.CopiedFallbackElevatedTarget
+                    : ClipboardPasteOutcome.CopiedFallback;
             }
+        }
+
+        if (IsWindowOrFocusedChildHigherIntegrityThanCurrentProcess(targetHwnd))
+        {
+            if (DeskCue.Services.UIAccessRelayService.IsRelayActive &&
+                DeskCue.Services.UIAccessRelayService.TryExecutePasteChordStatic(targetHwnd))
+            {
+                return ClipboardPasteOutcome.Pasted;
+            }
+
+            return ClipboardPasteOutcome.CopiedFallbackElevatedTarget;
         }
 
         // Release both left/right physical and generic Shift/Alt/Win keys if held
@@ -699,13 +814,23 @@ internal static partial class ClipboardPlatformInterop
             return ClipboardPasteOutcome.Pasted;
         }
 
+        int sendError = Marshal.GetLastPInvokeError();
+
         // Best-effort key-up safety so Ctrl or V can never stick on partial UIPI failure.
         INPUT* release = stackalloc INPUT[2];
         release[0] = CreateKeyInput(VK_V, KEYEVENTF_KEYUP);
         release[1] = CreateKeyInput(VK_CONTROL, KEYEVENTF_KEYUP);
         _ = SendInput(2, release, sizeof(INPUT));
 
-        return ClipboardPasteOutcome.CopiedFallback;
+        if (DeskCue.Services.UIAccessRelayService.IsRelayActive &&
+            DeskCue.Services.UIAccessRelayService.TryExecutePasteChordStatic(targetHwnd))
+        {
+            return ClipboardPasteOutcome.Pasted;
+        }
+
+        return sendError == 5 || IsWindowOrFocusedChildHigherIntegrityThanCurrentProcess(targetHwnd)
+            ? ClipboardPasteOutcome.CopiedFallbackElevatedTarget
+            : ClipboardPasteOutcome.CopiedFallback;
     }
 
     /// <summary>
@@ -1675,22 +1800,22 @@ internal static partial class ClipboardPlatformInterop
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
         private static IntPtr ListenerWindowProc(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam)
         {
-            if (msg == WM_CLIPBOARDUPDATE &&
-                s_sessionsByWindow.TryGetValue(hWnd, out ListenerSession? session) &&
-                !session._disposed)
+            try
             {
-                try
+                if (msg == WM_CLIPBOARDUPDATE &&
+                    s_sessionsByWindow.TryGetValue(hWnd, out ListenerSession? session) &&
+                    !session._disposed)
                 {
                     session.OnClipboardUpdateMessage();
-                }
-                catch
-                {
+                    return IntPtr.Zero;
                 }
 
+                return DefWindowProcW(hWnd, msg, wParam, lParam);
+            }
+            catch
+            {
                 return IntPtr.Zero;
             }
-
-            return DefWindowProcW(hWnd, msg, wParam, lParam);
         }
 
         public IntPtr LastExternalForegroundWindow => _lastExternalHwnd;
@@ -1704,10 +1829,19 @@ internal static partial class ClipboardPlatformInterop
                 return;
             }
 
-            IntPtr currentFg = GetForegroundWindow();
-            if (IsEligibleExternalPasteTarget(currentFg))
+            CaptureExternalForeground(GetForegroundWindow());
+        }
+
+        public void CaptureExternalForeground(IntPtr candidateFg)
+        {
+            if (_disposed || candidateFg == IntPtr.Zero)
             {
-                _lastExternalHwnd = currentFg;
+                return;
+            }
+
+            if (IsEligibleExternalPasteTarget(candidateFg))
+            {
+                _lastExternalHwnd = candidateFg;
             }
         }
 

@@ -48,11 +48,21 @@ internal static class RestoreMachineLocalPathRebase
         }
 
         string trimmed = sourceDataPath.Trim();
-        int segmentIndex = trimmed.LastIndexOf("\\DeskCue\\.appdata\\", StringComparison.OrdinalIgnoreCase);
+        int segmentIndex = trimmed.LastIndexOf("\\.deskcue\\", StringComparison.OrdinalIgnoreCase);
         if (segmentIndex <= 0 &&
-            trimmed.EndsWith("\\DeskCue\\.appdata", StringComparison.OrdinalIgnoreCase))
+            trimmed.EndsWith("\\.deskcue", StringComparison.OrdinalIgnoreCase))
         {
-            segmentIndex = trimmed.Length - "\\DeskCue\\.appdata".Length;
+            segmentIndex = trimmed.Length - "\\.deskcue".Length;
+        }
+
+        if (segmentIndex <= 0)
+        {
+            segmentIndex = trimmed.LastIndexOf("\\DeskCue\\.appdata\\", StringComparison.OrdinalIgnoreCase);
+            if (segmentIndex <= 0 &&
+                trimmed.EndsWith("\\DeskCue\\.appdata", StringComparison.OrdinalIgnoreCase))
+            {
+                segmentIndex = trimmed.Length - "\\DeskCue\\.appdata".Length;
+            }
         }
 
         if (segmentIndex <= 0)
@@ -136,6 +146,16 @@ internal static class RestoreMachineLocalPathRebase
         }
 
         if (TryRebaseProfilePath(
+                settings.FileWidget.CustomWidgetExportRootPath,
+                sourceProfile,
+                targetProfile,
+                out string newExportRootPath))
+        {
+            settings.FileWidget.CustomWidgetExportRootPath = newExportRootPath;
+            settingsCount++;
+        }
+
+        if (TryRebaseDelimitedProfilePaths(
                 settings.Music.MusicLocalLyricsFolder,
                 sourceProfile,
                 targetProfile,
@@ -146,8 +166,22 @@ internal static class RestoreMachineLocalPathRebase
         }
 
         int widgetCount = 0;
-        foreach (WidgetConfig widget in settings.WidgetLayout.Widgets)
+        // Null elements (a malformed restored store) are skipped, not fatal:
+        // one of them used to abort the whole pass and leave every other path dangling.
+        foreach (WidgetConfig widget in settings.WidgetLayout.Widgets ?? [])
         {
+            if (widget is null)
+            {
+                continue;
+            }
+
+            if (widget.WidgetKind == WidgetKind.File)
+            {
+                // Object IDs (VolumeSerialNumber + FILE_ID_128) are bound to the
+                // source machine's filesystem and must never carry across profiles.
+                DeskCue.Services.Storage.WidgetFolderIdentityService.ClearPersistedIdentity(widget);
+            }
+
             if (widget.WidgetKind != WidgetKind.File ||
                 !widget.FollowsDefaultStoragePath ||
                 string.IsNullOrWhiteSpace(widget.MappedFolderPath))
@@ -164,6 +198,53 @@ internal static class RestoreMachineLocalPathRebase
         }
 
         return new RestorePathRebaseResult(true, settingsCount, widgetCount, sourceProfile, rebasedStorageRoot);
+    }
+
+    private static bool TryRebaseDelimitedProfilePaths(
+        string? rawPaths,
+        string sourceProfile,
+        string targetProfile,
+        out string rebasedPaths)
+    {
+        rebasedPaths = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPaths))
+        {
+            return false;
+        }
+
+        if (rawPaths.IndexOf(';') < 0 && rawPaths.IndexOf('；') < 0)
+        {
+            return TryRebaseProfilePath(rawPaths, sourceProfile, targetProfile, out rebasedPaths);
+        }
+
+        string[] segments = rawPaths.Split([';', '；'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        bool anyChanged = false;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string cleanSeg = segments[i].Trim('"').Trim();
+            if (TryRebaseProfilePath(cleanSeg, sourceProfile, targetProfile, out string segRebased))
+            {
+                segments[i] = segRebased;
+                anyChanged = true;
+            }
+            else
+            {
+                segments[i] = cleanSeg;
+            }
+        }
+
+        if (!anyChanged)
+        {
+            return false;
+        }
+
+        rebasedPaths = string.Join(';', segments);
+        return true;
     }
 
     internal static bool TryRebaseProfilePath(

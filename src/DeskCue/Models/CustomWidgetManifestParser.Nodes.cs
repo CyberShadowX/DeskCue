@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using DeskCue.Services;
 
 namespace DeskCue.Models;
 
@@ -17,6 +17,24 @@ public static partial class CustomWidgetManifestParser
         string.Equals(nodeType, "Markdown", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(nodeType, "CodeBlock", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(nodeType, "RichText", StringComparison.OrdinalIgnoreCase);
+
+    // A plain collection name wrapped as an interpolation is a common authoring mistake.
+    // Only unwrap a declared collection. State, computed and arbitrary expressions stay dynamic.
+    internal static string? LiteralCollectionReference(string? binding, Func<string, bool> declared)
+    {
+        if (binding is null) return null;
+        string text = binding.Trim();
+        if (!text.StartsWith("${", StringComparison.Ordinal) || !text.EndsWith('}')) return null;
+        string id = text[2..^1].Trim();
+        if (id.StartsWith("collections.", StringComparison.Ordinal)) id = id["collections.".Length..];
+        if (id.Length == 0 || id.Any(c => !char.IsLetterOrDigit(c) && c is not '_' and not '-')) return null;
+        return declared(id) ? id : null;
+    }
+
+    internal static bool IsRecordWrite(string type) =>
+        type.Equals("collection.prepend", StringComparison.OrdinalIgnoreCase) ||
+        type.Equals("collection.append", StringComparison.OrdinalIgnoreCase) ||
+        type.Equals("collection.update", StringComparison.OrdinalIgnoreCase);
 
     private static CustomWidgetNodeSpec ParseNode(
         JsonElement el,
@@ -43,6 +61,7 @@ public static partial class CustomWidgetManifestParser
             "Column" or "column" or "VStack" or "vstack" => (impliedOrientation = "vertical") is not null ? "Stack" : "Stack",
             "Overlay" or "OverlayStack" or "LayerStack" => "ZStack",
             "UniformGrid" or "TileGrid" => "ItemsGrid",
+            "Rect" or "rect" => "Rectangle",
             "Carousel" => "FlipView",
             "PieChart" or "piechart" => "DonutChart",
             "LineChart" or "BarChart" or "AreaChart" => "Chart",
@@ -60,6 +79,12 @@ public static partial class CustomWidgetManifestParser
             "ColorSwatch" => "ColorPicker",
             _ => rawNodeType
         };
+        if (type.Equals("xypad", StringComparison.OrdinalIgnoreCase)) type = "XYPad";
+        if (type.Equals("rangeslider", StringComparison.OrdinalIgnoreCase)) type = "RangeSlider";
+        bool adaptive = type.Equals("AdaptiveRow", StringComparison.OrdinalIgnoreCase);
+        bool wrapItems = type.Equals("ItemsWrap", StringComparison.OrdinalIgnoreCase);
+        if (adaptive) { type = "Stack"; impliedOrientation = "horizontal"; }
+        if (wrapItems) type = "ItemsGrid";
         if (!SupportedNodeTypes.Contains(type))
         {
             diagnostics.Add(new(
@@ -232,7 +257,8 @@ public static partial class CustomWidgetManifestParser
             }
         }
 
-        string? iconRaw = TryGetString(el, "icon");
+        string? iconRaw = TryGetString(el, "icon") ??
+            (type.Equals("Icon", StringComparison.OrdinalIgnoreCase) ? TryGetString(el, "glyph") : null);
         string rawOrientation = TryGetString(el, "orientation")
             ?? TryGetString(el, "direction")
             ?? impliedOrientation
@@ -382,6 +408,11 @@ public static partial class CustomWidgetManifestParser
 
         string? boundCollection = TryGetString(el, "collection") ?? TryGetString(el, "eventsCollection");
         string? boundItems = TryGetString(el, "items") ?? TryGetString(el, "itemsSource");
+        if (flatGraph is not null && type is "List" or "ItemsGrid" or "BarList")
+        {
+            boundItems = LiteralCollectionReference(boundItems, flatGraph.Collections.ContainsKey) ?? boundItems;
+            boundCollection = LiteralCollectionReference(boundCollection, flatGraph.Collections.ContainsKey) ?? boundCollection;
+        }
         if (children.Count > 0 &&
             (!string.IsNullOrWhiteSpace(boundCollection) || !string.IsNullOrWhiteSpace(boundItems)) &&
             (string.Equals(type, "ItemsGrid", StringComparison.OrdinalIgnoreCase) ||
@@ -398,21 +429,42 @@ public static partial class CustomWidgetManifestParser
         double? rawFlex = TryGetOptionalDouble(el, "flex");
         double? normalizedFlex = rawFlex is double fv && double.IsFinite(fv) && fv > 0 ? fv : null;
 
-        return new CustomWidgetNodeSpec
+        string spaceKey = el.TryGetProperty("spacing",out _) ? "spacing" : "gap";
+        string? rawSpacing = TryGetScalarAsString(el, spaceKey);
+        double? namedSpacing = CustomWidgetDesign.Space(rawSpacing);
+        if (rawSpacing is not null && namedSpacing is null && !rawSpacing.Contains("${", StringComparison.Ordinal) &&
+            !double.TryParse(rawSpacing, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
+            diagnostics.Add(new(path + "." + spaceKey,"Use a DIP number or none/xs/sm/md/lg/xl.",false,"design.invalid"));
+        double breakpoint = 0;
+        if (el.TryGetProperty("collapseBelow", out var threshold))
+        {
+            if (!(type.Equals("Grid", StringComparison.OrdinalIgnoreCase) ||
+                (type.Equals("Stack", StringComparison.OrdinalIgnoreCase) && normalizedOrientation == "horizontal")) ||
+                threshold.ValueKind != JsonValueKind.Number || !threshold.TryGetDouble(out breakpoint) ||
+                !double.IsFinite(breakpoint) || breakpoint is < 1 or > 4096)
+            {
+                diagnostics.Add(new(path + ".collapseBelow", "Use a numeric breakpoint (1..4096 DIP) on Grid or horizontal Stack.", false, "layout.invalid_breakpoint"));
+                breakpoint = 0;
+            }
+        }
+
+        var parsedNode = new CustomWidgetNodeSpec
         {
             Type = type,
+            CollapseBelow = breakpoint,
             NodePath = path,
             Id = TryGetString(el, "id") ?? implicitElementId,
             When = TryGetString(el, "$when") ?? TryGetString(el, "when") ?? TryGetScalarAsString(el, "visible"),
+            EnabledWhen = TryGetScalarAsString(el,"enabled") ?? TryGetScalarAsString(el,"isEnabled"),
             Orientation = normalizedOrientation,
             Flex = normalizedFlex,
-            Spacing = GetDouble(el, "spacing", 8),
-            HasExplicitSpacing = el.TryGetProperty("spacing", out _),
+            Spacing = namedSpacing ?? GetDouble(el, spaceKey, 8),
+            HasExplicitSpacing = el.TryGetProperty(spaceKey, out _),
             ColumnSpacing = TryGetOptionalDouble(el, "columnSpacing"),
             RowSpacing = TryGetOptionalDouble(el, "rowSpacing"),
             Dir = normalizedDir,
-            Padding = TryGetScalarAsString(el, "padding"),
-            Margin = TryGetScalarAsString(el, "margin"),
+            Padding = CustomWidgetDesign.Length(TryGetScalarAsString(el, "padding")),
+            Margin = CustomWidgetDesign.Length(TryGetScalarAsString(el, "margin")),
             Columns = parsedColumns,
             Rows = parsedRows,
             Column = el.TryGetProperty("column", out _) ? GetInt(el, "column", 0) : GetInt(el, "col", 0),
@@ -442,6 +494,9 @@ public static partial class CustomWidgetManifestParser
             BorderColor = TryGetString(el, "borderColor") ?? TryGetString(el, "stroke"),
             BorderWidth = TryGetScalarAsString(el, "borderWidth") ?? TryGetScalarAsString(el, "borderThickness"),
             FontSize = TryGetDouble(el, "fontSize"),
+            FontSizeExpression = TryGetScalarAsString(el, "fontSize"),
+            LineHeight = TryGetDouble(el, "lineHeight"),
+            LineHeightExpression = TryGetScalarAsString(el, "lineHeight"),
             FontWeight = TryGetScalarAsString(el, "fontWeight") ?? TryGetScalarAsString(el, "weight"),
             FontFamily = TryGetString(el, "fontFamily") ?? TryGetString(el, "font"),
             Opacity = TryGetDouble(el, "opacity"),
@@ -468,11 +523,13 @@ public static partial class CustomWidgetManifestParser
             Placeholder = TryGetString(el, "placeholder"),
             Value = TryGetScalarAsString(el, "value") ?? TryGetScalarAsString(el, "checked") ?? TryGetScalarAsString(el, "values"),
             Bind = parsedBind,
+            BindEnd = type is "XYPad" or "RangeSlider" ? TryGetString(el, "bindEnd") : null,
             Icon = iconRaw is null ? null : NormalizeGlyphWithDiagnostics(iconRaw, $"{path}.icon", diagnostics, "\uE71D"),
             Tooltip = TryGetString(el, "tooltip"),
             Style = GetString(el, "style", "body"),
             Color = GetString(el, "color", "default"),
             Variant = GetString(el, "variant", "standard"),
+            HasExplicitVariant = el.TryGetProperty("variant", out _),
             MaxLines = GetInt(el, "maxLines", 0),
             Strikethrough = GetBool(el, "strikethrough", false),
             AnimateChange = GetBool(el, "animateChange", false),
@@ -503,6 +560,8 @@ public static partial class CustomWidgetManifestParser
             IsOpen = TryGetScalarAsString(el, "isOpen") ?? TryGetScalarAsString(el, "isPaneOpen"),
             MinItemWidth = TryGetDouble(el, "minItemWidth") ?? TryGetDouble(el, "minColumnWidth"),
             MaxItems = Math.Max(0, GetInt(el, "maxItems", 0)),
+            BarListRowLimitBinding = type.Equals("BarList", StringComparison.OrdinalIgnoreCase) &&
+                TryGetString(el, "maxItems")?.Trim() is { } limit && limit.StartsWith('$') ? limit : null,
             ShowPager = GetBool(el, "showPager", true),
             MenuItems = menuItems,
             ContextMenu = contextMenu,
@@ -546,7 +605,11 @@ public static partial class CustomWidgetManifestParser
             PairGroup = TryGetString(el, "pairGroup"),
             PairWidth = TryGetString(el, "pairWidth"),
             PinTrailingGroup = TryGetString(el, "pinTrailingGroup"),
-            TableColumns = ParseTableColumns(el),
+            TableColumns = type.Equals("Table", StringComparison.OrdinalIgnoreCase) ? ParseTableColumns(el, path, diagnostics) : [],
+            TableSearchable = GetBool(el, "searchable", false),
+            TableAllowAdd = GetBool(el, "allowAdd", false),
+            TableAllowImport = GetBool(el, "allowImport", false),
+            TablePageSize = Math.Clamp(GetInt(el, "pageSize", 0), 0, 200),
             ShowHeader = GetBool(el, "showHeader", true),
             Striped = GetBool(el, "striped", false),
             Sortable = GetBool(el, "sortable", true),
@@ -605,6 +668,12 @@ public static partial class CustomWidgetManifestParser
             OnPointerUp = ParseNodeActions(el, "onPointerUp", path, diagnostics),
             Children = children
         };
+        if (type is "XYPad" or "RangeSlider" && !WidgetDualInput.Valid(parsedNode))
+            diagnostics.Add(new(path, $"{type} needs two distinct local state keys bind and bindEnd, a finite min < max and positive step.", IsError:true, Code:"InvalidDualInput"));
+        if (NativeShape(type) is { } shape) return AsVectorNode(el, parsedNode, shape);
+        if (adaptive) return AsAdaptiveRow(parsedNode);
+        if (wrapItems) return parsedNode with { Type = "ItemsWrap" };
+        return parsedNode;
     }
 
     public static IReadOnlyList<CustomWidgetActionSpec> ParseDispatchedActions(string? rawJson) =>
@@ -678,8 +747,11 @@ public static partial class CustomWidgetManifestParser
         return stops;
     }
 
-    private static CustomWidgetLinearGradientSpec? ParseLinearGradient(JsonElement el)
+    internal static CustomWidgetLinearGradientSpec? ParseLinearGradient(JsonElement el)
     {
+        if (el.TryGetProperty("fill", out var paint) && paint.ValueKind == JsonValueKind.Object &&
+            (paint.TryGetProperty("linearGradient", out _) || paint.TryGetProperty("gradient", out _)))
+            el = paint;
         JsonElement gradEl = default;
         if (el.TryGetProperty("linearGradient", out JsonElement lgProp) && lgProp.ValueKind == JsonValueKind.Object)
         {
@@ -701,12 +773,19 @@ public static partial class CustomWidgetManifestParser
         }
 
         double angle = GetDouble(gradEl, "angle", 135);
+        if (!gradEl.TryGetProperty("angle", out _) &&
+            TryGetDouble(gradEl, "x1") is { } x1 && TryGetDouble(gradEl, "y1") is { } y1 &&
+            TryGetDouble(gradEl, "x2") is { } x2 && TryGetDouble(gradEl, "y2") is { } y2)
+            angle = 90 + Math.Atan2(y2 - y1, x2 - x1) * 180 / Math.PI;
         List<CustomWidgetGradientStopSpec> stops = ParseGradientStops(gradEl);
         return stops.Count >= 2 ? new CustomWidgetLinearGradientSpec(angle, stops) : null;
     }
 
-    private static CustomWidgetRadialGradientSpec? ParseRadialGradient(JsonElement el)
+    internal static CustomWidgetRadialGradientSpec? ParseRadialGradient(JsonElement el)
     {
+        if (el.TryGetProperty("fill", out var paint) && paint.ValueKind == JsonValueKind.Object &&
+            (paint.TryGetProperty("radialGradient", out _) || paint.TryGetProperty("gradient", out _)))
+            el = paint;
         JsonElement gradEl = default;
         if (el.TryGetProperty("radialGradient", out JsonElement rgProp) && rgProp.ValueKind == JsonValueKind.Object)
         {
@@ -771,6 +850,7 @@ public static partial class CustomWidgetManifestParser
             string text = GetScalarAsString(item, "text", GetScalarAsString(item, "value", string.Empty));
             string? color = TryGetString(item, "color") ?? TryGetString(item, "textColor") ?? TryGetString(item, "fg");
             double? fontSize = TryGetDouble(item, "fontSize") ?? TryGetDouble(item, "size");
+            string? fontSizeExpression = TryGetScalarAsString(item, "fontSize") ?? TryGetScalarAsString(item, "size");
             string? fontWeight = TryGetScalarAsString(item, "fontWeight") ?? TryGetScalarAsString(item, "weight");
             string? fontFamily = TryGetString(item, "fontFamily") ?? TryGetString(item, "font");
             bool bold = GetBool(item, "bold", false);
@@ -794,7 +874,8 @@ public static partial class CustomWidgetManifestParser
                 monospace,
                 href,
                 bold,
-                onClick.Count > 0 ? onClick : null));
+                onClick.Count > 0 ? onClick : null,
+                fontSizeExpression));
             idx++;
         }
 
@@ -862,8 +943,14 @@ public static partial class CustomWidgetManifestParser
         return list;
     }
 
-    private static IReadOnlyList<CustomWidgetTableColumnSpec> ParseTableColumns(JsonElement el)
+    private static IReadOnlyList<CustomWidgetTableColumnSpec> ParseTableColumns(JsonElement el, string path, List<CustomWidgetValidationDiagnostic> diagnostics)
     {
+        void Report(string prop, string detail) => diagnostics.Add(new(path + "." + prop, detail, false, "table.invalid"));
+        if (el.TryGetProperty("editable", out _)) Report("editable", "Set editable on each editable column, not on Table.");
+        if (el.TryGetProperty("columns", out var raw) && raw.ValueKind != JsonValueKind.Array)
+            Report("columns", "Table.columns must be an array of {key,header} objects. Grid tracks are only for Grid.");
+        if (el.TryGetProperty("pageSize", out _) && GetInt(el, "pageSize", 0) is < 1 or > 200)
+            Report("pageSize", "Table.pageSize must be 1..200.");
         JsonElement colsEl = default;
         if (el.TryGetProperty("columns", out JsonElement cProp) && cProp.ValueKind == JsonValueKind.Array)
         {
@@ -879,8 +966,10 @@ public static partial class CustomWidgetManifestParser
         }
 
         var cols = new List<CustomWidgetTableColumnSpec>();
+        int index = 0;
         foreach (JsonElement item in colsEl.EnumerateArray())
         {
+            string location = $"columns[{index++}]";
             if (item.ValueKind == JsonValueKind.Object)
             {
                 string field = GetString(item, "field", GetString(item, "key", string.Empty));
@@ -891,14 +980,40 @@ public static partial class CustomWidgetManifestParser
                 string? format = TryGetString(item, "format");
                 if (!string.IsNullOrWhiteSpace(field))
                 {
-                    cols.Add(new CustomWidgetTableColumnSpec(field, header, width, align, color, format));
+                    string cellType = GetString(item, "type", "text").Trim().ToLowerInvariant();
+                    string? aggregate = TryGetString(item, "aggregate")?.Trim().ToLowerInvariant();
+                    var choices = ParseStringArray(item, "options");
+                    bool edit = GetBool(item, "editable", false);
+                    if (cellType is not ("text" or "currency" or "number" or "percent" or "date" or "status" or "progress" or "checkbox"))
+                        Report(location + ".type", "Use text, currency, number, percent, date, status, progress or checkbox.");
+                    if (aggregate is not (null or "count" or "sum" or "avg" or "min" or "max"))
+                        Report(location + ".aggregate", "Use count, sum, avg, min or max.");
+                    if (edit && cellType == "status" && choices.Count == 0)
+                        Report(location + ".options", "An editable status needs a list of string options.");
+                    if (edit && (field is "id" or "createdAt" or "timeText" or "dateText" or "isToday" || field.IndexOfAny(['.', '[']) >= 0))
+                        Report(location + ".key", "Use a writable top-level record field.");
+                    if (item.TryGetProperty("editable", out var flag) && flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        Report(location + ".editable", "editable must be a boolean.");
+                    if (!IsValidStaticGridTrackList(width) || width.Contains(','))
+                        Report(location + ".width", "Use a single column width, e.g. 96, * or 2*.");
+                    foreach (var p in item.EnumerateObject())
+                        if (p.Name is not ("field" or "key" or "header" or "title" or "label" or "width" or "align" or
+                            "color" or "textColor" or "format" or "type" or "aggregate" or "options" or "editable" or "priority"))
+                            Report(location + "." + p.Name, $"Unsupported Table column property '{p.Name}'.");
+                    cols.Add(new CustomWidgetTableColumnSpec(field, header, width, align, color, format)
+                    {
+                        CellType = cellType, Aggregate = aggregate, Editable = edit,
+                        Priority = GetInt(item, "priority", 0), Choices = choices
+                    });
                 }
+                else Report(location, "Table column requires a key or field.");
             }
             else if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
             {
                 string f = item.GetString()!.Trim();
                 cols.Add(new CustomWidgetTableColumnSpec(f, f));
             }
+            else Report(location, "Expected a column object or non-empty field name.");
         }
 
         return cols;
@@ -1137,7 +1252,8 @@ public static partial class CustomWidgetManifestParser
         Dictionary<string, string>? itemFields = null;
         Dictionary<string, JsonElement>? itemFieldsJson = null;
         if ((el.TryGetProperty("item", out JsonElement itemEl) ||
-             el.TryGetProperty("fields", out itemEl)) &&
+             el.TryGetProperty("fields", out itemEl) ||
+             (IsRecordWrite(type) && el.TryGetProperty("value", out itemEl))) &&
             itemEl.ValueKind == JsonValueKind.Object)
         {
             itemFields = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -1151,6 +1267,12 @@ public static partial class CustomWidgetManifestParser
                 }
             }
         }
+
+        if ((type.Equals("collection.append", StringComparison.OrdinalIgnoreCase) ||
+             type.Equals("collection.prepend", StringComparison.OrdinalIgnoreCase)) &&
+            itemFields is not { Count: > 0 })
+            diagnostics.Add(new(path + ".item", "Saving a record requires a nonempty item object mapping field names to values.",
+                IsError: true, Code: "collection.missingItem"));
 
         IReadOnlyList<CustomWidgetActionSpec>? thenActions = null;
         if (el.TryGetProperty("then", out JsonElement thenEl))
@@ -1358,7 +1480,10 @@ public static partial class CustomWidgetManifestParser
             ItemFieldsJson: itemFieldsJson,
             DueIso: TryGetScalarAsString(el, "dueIso") ?? TryGetScalarAsString(el, "dueDate") ?? TryGetScalarAsString(el, "due"),
             Priority: TryGetScalarAsString(el, "priority"),
-            ArgsJson: structuredArgsJson);
+            ArgsJson: structuredArgsJson,
+            Width: TryGetScalarAsString(el, "width") ?? TryGetScalarAsString(el, "w"),
+            Height: TryGetScalarAsString(el, "height") ?? TryGetScalarAsString(el, "h"),
+            Fit: TryGetScalarAsString(el, "fit") ?? TryGetScalarAsString(el, "autoSize") ?? TryGetScalarAsString(el, "sizeToContent"));
     }
 
     private static IReadOnlyList<string> ParseScalarArray(JsonElement el, string name)
@@ -1681,8 +1806,59 @@ public static partial class CustomWidgetManifestParser
             return false;
         }
 
-        return SecretInterpolationExprRegex().IsMatch(raw);
+        // Linear equivalent of `\$\{[^}]*\bsecrets\.[A-Za-z0-9_]+` (ignore case). The backtracking regex
+        // re-scanned the remainder of the string for every "${" and was quadratic on crafted input such as
+        // "${${${...secrets.[". Only the first "${" of each '}'-delimited segment can match: a hit found from
+        // a later "${" in the same segment is also reachable from the first one, because the prefix before
+        // "secrets" contains no '}' either way. Segments never overlap, so every character is visited once.
+        int length = raw.Length;
+        int searchFrom = 0;
+        while (searchFrom < length)
+        {
+            int open = raw.IndexOf("${", searchFrom, StringComparison.Ordinal);
+            if (open < 0)
+            {
+                break;
+            }
+
+            int close = raw.IndexOf('}', open + 2);
+            int segmentEnd = close < 0 ? length : close;
+            int pos = open + 2;
+            while (pos < segmentEnd)
+            {
+                int hit = raw.IndexOf("secrets", pos, segmentEnd - pos, StringComparison.OrdinalIgnoreCase);
+                if (hit < 0)
+                {
+                    break;
+                }
+
+                int afterKeyword = hit + "secrets".Length;
+                bool hasIdentifierAfterDot =
+                    afterKeyword + 1 < length &&
+                    raw[afterKeyword] == '.' &&
+                    raw[afterKeyword + 1] is ((>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_');
+                if (hasIdentifierAfterDot && !IsRegexWordChar(raw[hit - 1]))
+                {
+                    return true;
+                }
+
+                pos = hit + 1;
+            }
+
+            if (close < 0)
+            {
+                break;
+            }
+
+            searchFrom = close + 1;
+        }
+
+        return false;
     }
+
+    private static bool IsRegexWordChar(char value) =>
+        char.IsLetterOrDigit(value) ||
+        CharUnicodeInfo.GetUnicodeCategory(value) is UnicodeCategory.NonSpacingMark or UnicodeCategory.ConnectorPunctuation;
 
     internal static bool HasUnclosedInterpolation(string? rawTemplate)
     {
@@ -1752,7 +1928,4 @@ public static partial class CustomWidgetManifestParser
 
         return false;
     }
-
-    [GeneratedRegex(@"\$\{[^}]*(?:\$secrets|\bsecrets)\.[A-Za-z0-9_]+", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
-    private static partial Regex SecretInterpolationExprRegex();
 }

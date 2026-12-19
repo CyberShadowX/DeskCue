@@ -48,6 +48,7 @@
 
         <Border
             x:Name="InlineComposerCard"
+            x:Load="False"
             Padding="10,8,10,6"
             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -56,6 +57,7 @@
             Visibility="{x:Bind ExpandedCardVisibility, Mode=OneWay}">
             <Grid RowSpacing="6">
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
@@ -94,14 +96,17 @@
                     </TextBox.Resources>
                 </TextBox>
 
-                <Grid Grid.Row="1" ColumnSpacing="4">
+                <ScrollViewer x:Name="TodoScheduleHost" Grid.Row="1" Margin="0" HorizontalContentAlignment="Stretch"
+                    Visibility="Collapsed" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled" />
+                <Grid Grid.Row="2" ColumnSpacing="4">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
                     <StackPanel Orientation="Horizontal" Spacing="2">
-                        <Grid>
+                        <Grid x:Name="ManualDueSlot">
                             <Border
                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                 CornerRadius="5"
@@ -154,7 +159,7 @@
                             </StackPanel>
                         </Grid>
 
-                        <Grid>
+                        <Grid x:Name="ManualRepeatSlot">
                             <Border
                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                 CornerRadius="5"

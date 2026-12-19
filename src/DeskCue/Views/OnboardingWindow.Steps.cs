@@ -1,11 +1,12 @@
+using DeskCue.Contracts;
 using DeskCue.Helpers;
 using DeskCue.Platform;
 using DeskCue.Models;
 using DeskCue.Services;
+using DeskCue.Services.Storage;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
 
 namespace DeskCue.Views;
 
@@ -15,6 +16,8 @@ public sealed partial class OnboardingWindow
     private const string StatusCompleteGlyph = "\uE73E";
     private const string StatusHiddenGlyph = "\uE890";
     private const string StatusVisibleGlyph = "\uE8A7";
+    private const string CollapseLabelPrefix = "Onboarding.Quick.Collapse.";
+    private const string MaterialLabelPrefix = "Onboarding.Quick.Material.";
 
     private int _summonToggleCount;
     private bool _isSynchronizingDoubleClick;
@@ -31,7 +34,7 @@ public sealed partial class OnboardingWindow
     private void SetupDropStep()
     {
         RefreshDropStepPathAndDrives();
-        _dropSceneShowsCopy = IsCurrentDropModeCopy();
+        _dropSceneShowsCopy = RefreshDropExplanation();
     }
 
     private void RefreshDropStepPathAndDrives()
@@ -39,10 +42,13 @@ public sealed partial class OnboardingWindow
         // Slice reads (never the AppSettings facade passthroughs — the
         // facade-access contract test pins this file's budget).
         string root = CurrentManagedStorageRoot();
-        string subfolder = _localizationService.T("Widget.ManagedFolderBaseName");
+        string subfolder = ManagedWidgetFolder.GetPreviewName(root, _settingsService.Settings.WidgetLayout);
+        SceneDropBoxTitle.Text = subfolder;
         string fullPath = System.IO.Path.Combine(root, subfolder);
-        Step2PathValue.Text = fullPath;
-        ToolTipService.SetToolTip(Step2PathValue, fullPath);
+        // The picker and Open button target the root. Only the animation
+        // uses a preview child, which need not exist yet.
+        Step2PathValue.Text = root;
+        ToolTipService.SetToolTip(Step2PathValue, root);
 
         string fileName = _localizationService.T("Onboarding.Scene.FileName1");
         string desktopTail = PathTail(Environment.GetFolderPath(Environment.SpecialFolder.Desktop));
@@ -105,19 +111,24 @@ public sealed partial class OnboardingWindow
 
         foreach (ManagedStorageSelectableDriveOption option in options)
         {
-            bool isSelected = ManagedStorageMigrationService.Same(currentRoot, option.TargetRootPath);
-            var button = new ToggleButton
+            bool isSelected = ManagedStoragePathService.SameDriveRoot(currentRoot, option.DriveRootPath);
+            var button = new Button
             {
                 Content = $"{option.DriveLabel} · {FormatDriveFreeSpace(option.AvailableFreeSpace)}",
                 Tag = option.TargetRootPath,
-                IsChecked = isSelected,
+                Style = isSelected ? (Style)Application.Current.Resources["AccentButtonStyle"] : null,
                 IsEnabled = !_isChangingStoragePath,
                 MinHeight = 30,
                 Padding = new Thickness(11, 4, 11, 4),
                 CornerRadius = new CornerRadius(6)
             };
-            ToolTipService.SetToolTip(button, option.TargetRootPath);
-            AutomationProperties.SetName(button, $"{option.DriveLabel} {option.TargetRootPath}");
+            if (isSelected)
+            {
+                button.Content = $"✓  {button.Content}";
+                AutomationProperties.SetItemStatus(button, _localizationService.T("Common.CurrentLocation"));
+            }
+            ToolTipService.SetToolTip(button, isSelected ? currentRoot : option.TargetRootPath);
+            AutomationProperties.SetName(button, $"{option.DriveLabel} {(isSelected ? currentRoot : option.TargetRootPath)}");
             button.Click += Step2DriveButton_Click;
             Step2DriveButtonsHost.Children.Add(button);
         }
@@ -168,15 +179,25 @@ public sealed partial class OnboardingWindow
             System.IO.Path.DirectorySeparatorChar,
             System.IO.Path.AltDirectorySeparatorChar));
 
-    /// <summary>
-    /// Returns whether the persisted unified drag-drop preference is Copy so
-    /// the Step 2 stage animation mirrors external Settings changes while open.
-    /// </summary>
-    private bool IsCurrentDropModeCopy() =>
-        string.Equals(
-            _settingsService.Settings.FileWidget.ManagedDropAction,
-            SettingsService.ManagedDropActionCopy,
-            StringComparison.Ordinal);
+    private bool RefreshDropExplanation()
+    {
+        string mode = _settingsService.Settings.FileWidget.ManagedDropAction;
+        Step2BodyText.Text = _localizationService.T(mode switch
+        {
+            ManagedDropActions.Copy => "Onboarding.Step2.CopyExplain",
+            ManagedDropActions.FollowWindows => "Onboarding.Step2.SystemExplain",
+            _ => "Onboarding.Step2.Body"
+        });
+
+        // Follow Windows uses the drives in the desktop example, not a
+        // guarantee about other sources or a particular drag operation.
+        return mode == ManagedDropActions.Copy ||
+               (mode == ManagedDropActions.FollowWindows &&
+                !string.Equals(
+                    System.IO.Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Desktop)),
+                    System.IO.Path.GetPathRoot(CurrentManagedStorageRoot()),
+                    StringComparison.OrdinalIgnoreCase));
+    }
 
     private void Step2OpenFolder_Click(object sender, RoutedEventArgs e)
     {
@@ -194,20 +215,17 @@ public sealed partial class OnboardingWindow
 
     private void Step2DriveButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_isChangingStoragePath || sender is not ToggleButton { Tag: string targetRoot })
+        if (_isChangingStoragePath || sender is not Button { Tag: string targetRoot })
         {
-            RefreshStep2DriveButtons(CurrentManagedStorageRoot());
             return;
         }
 
         string currentRoot = CurrentManagedStorageRoot();
-        if (ManagedStorageMigrationService.Same(currentRoot, targetRoot))
+        if (ManagedStoragePathService.SameDriveRoot(currentRoot, targetRoot))
         {
-            RefreshStep2DriveButtons(currentRoot);
             return;
         }
 
-        RefreshStep2DriveButtons(currentRoot);
         _storagePathUpdateTask = ApplyOnboardingStorageRootAfterAsync(
             _storagePathUpdateTask,
             targetRoot);
@@ -486,18 +504,25 @@ public sealed partial class OnboardingWindow
     //  Step 3: summon / dismiss (live, wired to the real toggle path)
     // ════════════════════════════════════════════════════════════
 
+    private bool CanUseSummonHotkey =>
+        _settingsService.Settings.Core.GlobalHotkeyEnabled &&
+        App.Current.GlobalHotkeyService?.IsRegistered == true;
+
     private void SetupSummonStep()
     {
+        SceneMiniWidgetTitle.Text = ManagedWidgetFolder.GetPreviewName(
+            CurrentManagedStorageRoot(), _settingsService.Settings.WidgetLayout);
         string hotkeyText = GlobalHotkeyService.FormatActivation(
             GlobalHotkeyService.NormalizeActivation(
-                _settingsService.Settings.GlobalHotkeyActivationKind,
-                _settingsService.Settings.GlobalHotkeyModifiers,
-                _settingsService.Settings.GlobalHotkeyKey),
+                _settingsService.Settings.Core.GlobalHotkeyActivationKind,
+                _settingsService.Settings.Core.GlobalHotkeyModifiers,
+                _settingsService.Settings.Core.GlobalHotkeyKey),
             _localizationService);
-        Step3BodyText.Text = _localizationService.Format(
-            "Onboarding.Step3.Body",
-            hotkeyText);
-        SceneKeycapText.Text = hotkeyText;
+        bool available = CanUseSummonHotkey;
+        Step3BodyText.Text = available
+            ? _localizationService.Format("Onboarding.Step3.Body", hotkeyText)
+            : _localizationService.T("Onboarding.Step3.StatusReady");
+        SceneKeycapText.Text = available ? hotkeyText : "—";
         RefreshSummonStatus();
         SynchronizeDoubleClickToggle();
         RefreshSearchHotkeyStepControls();
@@ -670,6 +695,9 @@ public sealed partial class OnboardingWindow
         }
 
         bool hasVisible = App.Current.HasVisibleWidgetsForOnboarding;
+        string action = _localizationService.T(hasVisible ? "ShellMenu.Background.HideWidgets" : "ShellMenu.Background.ShowWidgets");
+        Step3TryButton.Content = action;
+        AutomationProperties.SetName(Step3TryButton, action);
         string key;
         string glyph;
         if (_hasCompletedSummonPractice)
@@ -690,6 +718,8 @@ public sealed partial class OnboardingWindow
             glyph = StatusInfoGlyph;
         }
 
+        Step3StatusBadge.Visibility = key == "Onboarding.Step3.StatusReady" && !CanUseSummonHotkey
+            ? Visibility.Collapsed : Visibility.Visible;
         Step3StatusIcon.Glyph = glyph;
         Step3StatusText.Text = _localizationService.T(key);
     }
@@ -738,7 +768,7 @@ public sealed partial class OnboardingWindow
 
     // ════════════════════════════════════════════════════════════
     //  Step 4: the tray menu, opened for real, plus the settings
-    //  people reach for first (current value + deep link)
+    //  people reach for first, editable in place.
     // ════════════════════════════════════════════════════════════
 
     private void Step4OpenMenu_Click(object sender, RoutedEventArgs e)
@@ -748,33 +778,119 @@ public sealed partial class OnboardingWindow
 
     private void SetupTrayStep()
     {
-        Step4CapsuleValue.Text = _settingsService.Settings.WidgetShell.WidgetCollapseBehavior switch
-        {
-            "Click" => _localizationService.T("Onboarding.Quick.Collapse.Click"),
-            "Smart" => _localizationService.T("Onboarding.Quick.Collapse.Smart"),
-            _ => _localizationService.T("Onboarding.Quick.Collapse.Expanded"),
-        };
-        string effectiveMaterial = WindowsCompatibilityService.ResolveWidgetMaterialType(
-            _settingsService.Settings.WidgetShell.WidgetMaterialType);
-        Step4AppearanceValue.Text = effectiveMaterial switch
-        {
-            "MicaAlt" => _localizationService.T("Onboarding.Quick.Material.MicaAlt"),
-            "Acrylic" => _localizationService.T("Onboarding.Quick.Material.Acrylic"),
-            "AcrylicBase" => _localizationService.T("Onboarding.Quick.Material.AcrylicBase"),
-            "Solid" => _localizationService.T("Onboarding.Quick.Material.Solid"),
-            _ => _localizationService.T("Onboarding.Quick.Material.Mica"),
-        };
-        Step4AutoStartValue.Text = _settingsService.Settings.Core.AutoStart
-            ? _localizationService.T("Common.On")
-            : _localizationService.T("Common.Off");
+        RefreshTrayAppearance();
+        _ = UpdateTrayAutoStartAsync();
     }
 
-    private void Step4QuickSetting_Click(object sender, RoutedEventArgs e)
+    private void RefreshTrayAppearance()
     {
-        if (sender is FrameworkElement { Tag: string sectionTag } &&
-            !string.IsNullOrWhiteSpace(sectionTag))
+        var shell = _settingsService.Settings.WidgetShell;
+        Step4CapsuleValue.Text = _localizationService.T(CollapseLabelPrefix +
+            SettingsService.NormalizeWidgetCollapseBehavior(shell.WidgetCollapseBehavior));
+        Step4AppearanceValue.Text = _localizationService.T(MaterialLabelPrefix +
+            WindowsCompatibilityService.ResolveWidgetMaterialType(shell.WidgetMaterialType));
+    }
+
+    private void Step4CollapseMenu_Opening(object sender, object args)
+    {
+        var menu = (MenuFlyout)sender;
+        menu.Items.Clear();
+        AddTrayOptions(menu.Items, [CapsuleOptionKinds.CollapseExpanded, CapsuleOptionKinds.CollapseClick,
+            CapsuleOptionKinds.CollapseSmart], CollapseLabelPrefix,
+            SettingsService.NormalizeWidgetCollapseBehavior(_settingsService.Settings.WidgetShell.WidgetCollapseBehavior),
+            _capsuleSettings.SetWidgetCollapseBehavior);
+    }
+
+    private void Step4AppearanceMenu_Opening(object sender, object args)
+    {
+        var menu = (MenuFlyout)sender;
+        var shell = _settingsService.Settings.WidgetShell;
+        menu.Items.Clear();
+        AddTrayOptions(menu.Items,
+            ViewModels.SettingsViewModel.ResolveSupportedMaterialKinds(WindowsCompatibilityService.IsWindows11OrLater),
+            MaterialLabelPrefix, WindowsCompatibilityService.ResolveWidgetMaterialType(shell.WidgetMaterialType),
+            _appearanceSettings.SetWidgetMaterialType);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        var color = new MenuFlyoutSubItem { Text = _localizationService.T("Settings.BorderColor.Title") };
+        menu.Items.Add(color);
+        AddTrayOptions(color.Items, [WidgetBorderKinds.ColorNeutral, WidgetBorderKinds.ColorAccent, WidgetBorderKinds.ColorNone],
+            "Settings.BorderColor.", shell.WidgetBorderColorMode, _appearanceSettings.SetWidgetBorderColorMode);
+        var width = new MenuFlyoutSubItem
         {
-            OpenSettingsSection(sectionTag);
+            Text = _localizationService.T("Settings.Border.Title"),
+            IsEnabled = shell.WidgetBorderColorMode != WidgetBorderKinds.ColorNone
+        };
+        menu.Items.Add(width);
+        AddTrayOptions(width.Items, [WidgetBorderKinds.StyleThin, WidgetBorderKinds.StyleMedium, WidgetBorderKinds.StyleThick],
+            "Settings.Border.", shell.WidgetBorderStyle, _appearanceSettings.SetWidgetBorderStyle);
+    }
+
+    private void AddTrayOptions(IList<MenuFlyoutItemBase> items, string[] values, string keyPrefix,
+        string current, Action<string> apply)
+    {
+        foreach (string value in values)
+        {
+            var item = new RadioMenuFlyoutItem
+            {
+                Text = _localizationService.T(keyPrefix + value),
+                GroupName = keyPrefix,
+                IsChecked = value == current
+            };
+            item.Click += (_, _) =>
+            {
+                apply(value);
+                RefreshTrayAppearance();
+            };
+            items.Add(item);
+        }
+    }
+
+    private bool _updatingTrayAutoStart;
+
+    private void Step4AutoStart_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (!_updatingTrayAutoStart && _hasLoaded && _stepIndex == 3)
+        {
+            _ = UpdateTrayAutoStartAsync(Step4AutoStartSwitch.IsOn);
+        }
+    }
+
+    private async Task UpdateTrayAutoStartAsync(bool? requested = null)
+    {
+        if (_updatingTrayAutoStart) return;
+        _updatingTrayAutoStart = true;
+        Step4AutoStartSwitch.IsEnabled = false;
+        try
+        {
+            StartupOperationResult status = requested is bool enabled
+                ? await _setAutoStartEnabled(enabled)
+                : await _getAutoStartStatus();
+            if (_isClosed) return;
+            bool failed = status.State is StartupRegistrationState.BlockedOrFailed or StartupRegistrationState.PathMismatch;
+            if (failed && requested.HasValue)
+            {
+                status = await _getAutoStartStatus();
+                if (_isClosed) return;
+            }
+            Step4AutoStartSwitch.IsOn = AutoStartDefaultPolicy.IsEnabledState(status.State);
+            Step4StartupAppsLink.Visibility = status.RequiresSystemSettings ? Visibility.Visible : Visibility.Collapsed;
+            Step4AutoStartHint.Text = _localizationService.T(status.RequiresSystemSettings
+                ? "Settings.AutoStart.WindowsDisabled"
+                : failed ? "Settings.AutoStart.ChangeFailed" : "Settings.AutoStart.Description");
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Onboarding] Startup registration failed: {ex}");
+            if (!_isClosed)
+            {
+                Step4AutoStartSwitch.IsOn = _settingsService.Settings.Core.AutoStart;
+                Step4AutoStartHint.Text = _localizationService.T("Settings.AutoStart.ChangeFailed");
+            }
+        }
+        finally
+        {
+            if (!_isClosed) Step4AutoStartSwitch.IsEnabled = true;
+            _updatingTrayAutoStart = false;
         }
     }
 
@@ -920,14 +1036,21 @@ public sealed partial class OnboardingWindow
             RefreshDropStepPathAndDrives();
         }
 
-        bool copy = IsCurrentDropModeCopy();
+        bool copy = RefreshDropExplanation();
         if (copy != _dropSceneShowsCopy)
         {
             SetDropSceneMode(copy, replay: true);
         }
 
-        SynchronizeDoubleClickToggle();
-        RefreshSearchHotkeyStepControls();
+        if (_stepIndex == 2)
+        {
+            SetupSummonStep();
+        }
+        else
+        {
+            SynchronizeDoubleClickToggle();
+            RefreshSearchHotkeyStepControls();
+        }
         if (_stepIndex == 3)
         {
             SetupTrayStep();

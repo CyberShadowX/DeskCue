@@ -78,6 +78,18 @@ public sealed class TodoWidgetContentAdapter :
     internal bool HasActiveInlineOverlay =>
         MaterializedView is TodoWidgetContent { HasActiveInlineOverlay: true };
 
+    internal bool HasActiveReorderDrag =>
+        MaterializedView is TodoWidgetContent { HasActiveReorderDrag: true };
+
+    internal bool HasActiveInternalPointerInteraction =>
+        MaterializedView is TodoWidgetContent { HasActiveInternalPointerInteraction: true };
+
+    public bool HasActiveOutboundDrag =>
+        !IsDisposed &&
+        MaterializedView is TodoWidgetContent { HasActiveOutboundDrag: true };
+
+    public event EventHandler? OutboundDragCompleted;
+
     public event EventHandler<WidgetFeedbackRequestedEventArgs>? FeedbackRequested;
     public event EventHandler? PreferredHeightInvalidated;
 
@@ -126,6 +138,7 @@ public sealed class TodoWidgetContentAdapter :
             todoContent.WideSelectionWasAutomatic = _pendingWideSelectionWasAutomatic;
             todoContent.SetHostWindowActivated(_isHostActivated);
             todoContent.FeedbackRequested += TodoContent_FeedbackRequested;
+            todoContent.OutboundDragCompleted += TodoContent_OutboundDragCompleted;
             todoContent.PreferredHeightInvalidated += TodoContent_PreferredHeightInvalidated;
         }
     }
@@ -135,6 +148,11 @@ public sealed class TodoWidgetContentAdapter :
         WidgetFeedbackRequestedEventArgs e)
     {
         FeedbackRequested?.Invoke(this, e);
+    }
+
+    private void TodoContent_OutboundDragCompleted(object? sender, EventArgs e)
+    {
+        OutboundDragCompleted?.Invoke(this, e);
     }
 
     public override Task InitializeAsync()
@@ -414,6 +432,28 @@ public sealed class TodoWidgetContentAdapter :
             : ImportHibernatedNativeDroppedFilesAsync(files, targetItem);
     }
 
+    internal async Task<bool> ImportNativeDroppedTextAsync(string text)
+    {
+        if (IsDisposed || string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        if (MaterializedView is TodoWidgetContent todoContent)
+        {
+            return await todoContent.ImportNativeDroppedTextAsync(text);
+        }
+
+        TodoItemViewModel? created = await ViewModel.AddItemAsync(text.Trim());
+        if (created is not null)
+        {
+            RaiseHibernatedTodoFeedback("Todo.Dropped", WidgetFeedbackSeverity.Success);
+            return true;
+        }
+
+        return false;
+    }
+
     private async Task<bool> ImportHibernatedExternalDropAsync(DataPackageView dataView)
     {
         if (IsDisposed)
@@ -564,6 +604,7 @@ public sealed class TodoWidgetContentAdapter :
         {
             todoContent.FlushPendingEditsBeforeTeardown();
             todoContent.FeedbackRequested -= TodoContent_FeedbackRequested;
+            todoContent.OutboundDragCompleted -= TodoContent_OutboundDragCompleted;
             todoContent.PreferredHeightInvalidated -= TodoContent_PreferredHeightInvalidated;
             todoContent.Dispose();
         }
@@ -579,6 +620,7 @@ public sealed class TodoWidgetContentAdapter :
             todoContent.FlushPendingEditsBeforeTeardown();
             todoContent.ReleaseTransientRenderingSubscriptions();
             todoContent.FeedbackRequested -= TodoContent_FeedbackRequested;
+            todoContent.OutboundDragCompleted -= TodoContent_OutboundDragCompleted;
             todoContent.PreferredHeightInvalidated -= TodoContent_PreferredHeightInvalidated;
             todoContent.Dispose();
         }

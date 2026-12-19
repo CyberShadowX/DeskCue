@@ -44,6 +44,85 @@ public sealed class AppearanceSettingsEditorTests : IDisposable
     }
 
     [Fact]
+    public void DensityUndo_RestoresOnlyPresetFieldsAndYieldsToManualEdits()
+    {
+        var (service, editor) = CreateEditor(_root);
+        editor.IconSize = 44;
+        editor.TextSize = 14;
+        editor.HorizontalSpacingScale = .74;
+        var oldWidth = editor.FileNameWidthScale;
+        editor.LayoutDensity = LayoutDensityKinds.Compact;
+        Assert.True(editor.CanUndoDensity);
+        editor.FileNameLineCount = LayoutDensityKinds.HiddenFileNameLineCount;
+        Assert.False(editor.ShowFileNameWidth);
+        editor.UndoDensity();
+        Assert.False(editor.CanUndoDensity);
+        Assert.Equal(44, editor.IconSize);
+        Assert.Equal(14, service.Settings.WidgetShell.TextSize);
+        Assert.Equal(.74, editor.HorizontalSpacingScale, 5);
+        Assert.Equal(oldWidth, editor.FileNameWidthScale);
+        Assert.False(editor.ShowFileNameWidth);
+        editor.LayoutDensity = LayoutDensityKinds.Standard;
+        editor.IconSize = 40;
+        Assert.False(editor.CanUndoDensity);
+        editor.UndoDensity();
+        Assert.Equal(40, service.Settings.WidgetShell.IconSize);
+    }
+
+    [Fact]
+    public void EnergySaverBannerFollowsPowerAndSelectedBackground()
+    {
+        var (_, editor) = CreateEditor(_root);
+        editor.MaterialType = WidgetMaterialKinds.Acrylic;
+        editor.WidgetBackgroundMode = WidgetBackgroundModeKinds.Material;
+        var visibleStates = new List<bool>();
+        editor.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(editor.ShowEnergySaverWarning))
+                visibleStates.Add(editor.ShowEnergySaverWarning);
+        };
+
+        Assert.False(editor.ShowEnergySaverWarning);
+        editor.UpdateEnergySaverState(true);
+        editor.MaterialType = WidgetMaterialKinds.Solid;
+        editor.MaterialType = WidgetMaterialKinds.Mica;
+        editor.WidgetBackgroundMode = WidgetBackgroundModeKinds.Panorama;
+        editor.WidgetBackgroundMode = WidgetBackgroundModeKinds.Material;
+        editor.UpdateEnergySaverState(false);
+        Assert.Equal(new[] { true, false, true, false, true, false }, visibleStates);
+    }
+
+    [Fact]
+    public void EnergySaverNoticeRetriesFailedDeliveryAndShowsOnceForGlass()
+    {
+        var notices = new List<(string Title, string Body)>();
+        bool Show(string title, string body)
+        {
+            notices.Add((title, body));
+            return notices.Count >= 2;
+        }
+
+        MaterialCapabilityAdvisor.WarnIfMaterialDegraded(WidgetMaterialKinds.Solid, WidgetBackgroundModeKinds.Material, true, Show);
+        MaterialCapabilityAdvisor.WarnIfMaterialDegraded(WidgetMaterialKinds.Mica, WidgetBackgroundModeKinds.UnifiedImage, true, Show);
+        Assert.Empty(notices);
+        for (int attempt = 0; attempt < 3; attempt++)
+            MaterialCapabilityAdvisor.WarnIfMaterialDegraded(WidgetMaterialKinds.Acrylic, WidgetBackgroundModeKinds.Material, true, Show);
+        var expected = ("Display.Material.BatterySaver.Title", "Display.Material.BatterySaver.Body");
+        Assert.Equal(new[] { expected, expected }, notices);
+    }
+
+    [Fact]
+    public void EnergySaverRecoveryRequiresAnObservedExit()
+    {
+        bool? lastKnown = null;
+        Assert.False(MaterialCapabilityAdvisor.ObserveEnergySaverExit(ref lastKnown, false));
+        Assert.False(MaterialCapabilityAdvisor.ObserveEnergySaverExit(ref lastKnown, true));
+        Assert.False(MaterialCapabilityAdvisor.ObserveEnergySaverExit(ref lastKnown, null));
+        Assert.True(MaterialCapabilityAdvisor.ObserveEnergySaverExit(ref lastKnown, false));
+        Assert.False(MaterialCapabilityAdvisor.ObserveEnergySaverExit(ref lastKnown, false));
+    }
+
+    [Fact]
     public void Constructor_ProjectsPersistedPresentationFromTheReadSnapshot()
     {
         (_, AppearanceSettingsViewModel editor) = CreateEditor(
@@ -386,7 +465,8 @@ public sealed class AppearanceSettingsEditorTests : IDisposable
 
         Assert.False(editor.Windows10Compatibility);
         Assert.False(editor.NativeCornersSupported);
-        Assert.Equal(3, editor.AvailableMaterialTypeOptions.Count);
+        Assert.Equal(4, editor.AvailableMaterialTypeOptions.Count);
+        Assert.Equal(AppearanceSettingsViewModel.TransparentChoice, editor.AvailableMaterialTypeOptions[^1].Value);
 
         editor.UpdateHostEnvironment(
             windows10Compatibility: false,
@@ -397,6 +477,8 @@ public sealed class AppearanceSettingsEditorTests : IDisposable
                 SettingsService.WidgetMaterialTypeMica
             ]);
         Assert.Equal(2, editor.AvailableMaterialTypeOptions.Count);
+        Assert.DoesNotContain(editor.AvailableMaterialTypeOptions,
+            option => Equals(option.Value, AppearanceSettingsViewModel.TransparentChoice));
 
         // The material-kind gates follow the current material type.
         editor.MaterialType = SettingsService.WidgetMaterialTypeMica;
@@ -405,6 +487,92 @@ public sealed class AppearanceSettingsEditorTests : IDisposable
         editor.MaterialType = SettingsService.WidgetMaterialTypeSolid;
         Assert.True(editor.ShowOpacitySlider);
         Assert.False(editor.ShowMaterialIntensitySlider);
+    }
+
+    [Fact]
+    public void MicaSource_ChangesOnlyMicaAndIsRememberedAcrossImageModes()
+    {
+        var (service, editor) = CreateEditor(_root);
+        editor.UpdateHostEnvironment(windows10Compatibility: false, supportsNativeCorners: true,
+            supportedMaterialKinds: [WidgetMaterialKinds.Acrylic, WidgetMaterialKinds.Mica, WidgetMaterialKinds.MicaAlt]);
+        var shell = service.Settings.WidgetShell;
+        Assert.Null(shell.WidgetMicaSource);
+        Assert.Equal(MicaSourceKinds.Auto, editor.MicaSource);
+        Assert.Equal(3, editor.MicaSourceOptions.Count);
+        editor.SelectedMaterial = WidgetMaterialKinds.Mica;
+        Assert.True(editor.ShowMicaSource);
+        editor.MicaSource = MicaSourceKinds.BuiltIn;
+        Assert.Equal(MicaSourceKinds.BuiltIn, shell.WidgetMicaSource);
+        editor.WidgetBackgroundMode = WidgetBackgroundModeKinds.Panorama;
+        Assert.False(editor.ShowMicaSource);
+        editor.SelectedMaterial = WidgetMaterialKinds.Acrylic;
+        Assert.False(editor.ShowMicaSource);
+        editor.SelectedMaterial = WidgetMaterialKinds.MicaAlt;
+        Assert.True(editor.ShowMicaSource);
+        editor.SyncPresentation();
+        Assert.Equal(MicaSourceKinds.BuiltIn, editor.MicaSource);
+        editor.MicaSource = MicaSourceKinds.System;
+        Assert.Equal(MicaSourceKinds.System, shell.WidgetMicaSource);
+        editor.MicaSource = MicaSourceKinds.Auto;
+        Assert.Null(shell.WidgetMicaSource);
+        Assert.Equal(WidgetMaterialKinds.MicaAlt, shell.WidgetMaterialType);
+    }
+
+    [Fact]
+    public void TransparentChoice_RoundTripsAsSolidAndRestoresTheLastVisibleOpacity()
+    {
+        var (service, editor) = CreateEditor(_root);
+        editor.WidgetTransparency = 0.34;
+        editor.SelectedMaterial = AppearanceSettingsViewModel.TransparentChoice;
+        var shell = service.Settings.WidgetShell;
+        Assert.Equal(WidgetMaterialKinds.Solid, shell.WidgetMaterialType);
+        Assert.Equal(0, shell.WidgetOpacity);
+        Assert.Equal(1, editor.WidgetTransparency);
+        Assert.True(editor.ShowOpacitySlider);
+        Assert.False(editor.ShowMaterialIntensitySlider);
+        Assert.Equal(0, editor.PreviewOpacity(AppearanceSettingsViewModel.TransparentChoice));
+        Assert.Equal(0.66, editor.PreviewOpacity(WidgetMaterialKinds.Solid), 6);
+        editor.SyncPresentation();
+        Assert.Equal(AppearanceSettingsViewModel.TransparentChoice, editor.SelectedMaterial);
+        editor.SelectedMaterial = WidgetMaterialKinds.Acrylic;
+        Assert.Equal(WidgetMaterialKinds.Acrylic, shell.WidgetMaterialType);
+        Assert.Equal(0.66, shell.WidgetOpacity, 6);
+    }
+
+    [Fact]
+    public void LegacyZeroOpacity_RecognizesTransparentAndKeepsSolidReachable()
+    {
+        var (service, editor) = CreateEditor(_root, s =>
+        {
+            s.Settings.WidgetShell.WidgetMaterialType = WidgetMaterialKinds.Solid;
+            s.Settings.WidgetShell.WidgetOpacity = 0;
+        });
+        Assert.Equal(AppearanceSettingsViewModel.TransparentChoice, editor.SelectedMaterial);
+        editor.SelectedMaterial = WidgetMaterialKinds.Solid;
+        Assert.Equal(SettingsService.DefaultWidgetOpacity, service.Settings.WidgetShell.WidgetOpacity);
+        editor.WidgetTransparency = 1;
+        Assert.Equal(AppearanceSettingsViewModel.TransparentChoice, editor.SelectedMaterial);
+        editor.WidgetTransparency = 0.98;
+        Assert.Equal(WidgetMaterialKinds.Solid, editor.SelectedMaterial);
+        Assert.Equal(0.02, service.Settings.WidgetShell.WidgetOpacity, 6);
+    }
+
+    [Fact]
+    public void MaterialSamples_ReturnToMaterialWithoutDeletingImageChoices()
+    {
+        var (service, editor) = CreateEditor(_root);
+        var shell = service.Settings.WidgetShell;
+        shell.WidgetBackgroundUnifiedImage = "unified.png";
+        shell.WidgetBackgroundPanoramaImage = "panorama.jpg";
+        editor.WidgetBackgroundMode = WidgetBackgroundModeKinds.Panorama;
+        editor.SelectMaterial(AppearanceSettingsViewModel.TransparentChoice);
+        Assert.Equal(WidgetBackgroundModeKinds.Material, editor.WidgetBackgroundMode);
+        Assert.Null(shell.WidgetBackgroundMode);
+        Assert.Equal("unified.png", shell.WidgetBackgroundUnifiedImage);
+        Assert.Equal("panorama.jpg", shell.WidgetBackgroundPanoramaImage);
+        editor.WidgetBackgroundMode = WidgetBackgroundModeKinds.UnifiedImage;
+        editor.SelectMaterial(editor.SelectedMaterial);
+        Assert.False(editor.ShowImageBackgroundOptions);
     }
 
     [Fact]
@@ -475,7 +643,8 @@ public sealed class AppearanceSettingsEditorTests : IDisposable
             ["System", "Light", "Dark"],
             editor.AvailableThemeOptions.Select(option => option.Value));
         Assert.Equal(
-            [LayoutDensityKinds.Compact, LayoutDensityKinds.Standard, LayoutDensityKinds.Relaxed, LayoutDensityKinds.Custom],
+            [LayoutDensityKinds.Compact, LayoutDensityKinds.Standard, LayoutDensityKinds.Relaxed,
+             LayoutDensityKinds.Custom],
             editor.AvailableLayoutDensityOptions.Select(option => option.Value));
         Assert.Equal(
             [0, 1, 2],

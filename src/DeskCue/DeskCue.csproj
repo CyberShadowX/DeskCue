@@ -22,7 +22,12 @@
          across incompatible native dependency policies. -->
     <DeskCueRustCrtLinkage Condition="'$(DeskCueRustCrtLinkage)' == ''">Static</DeskCueRustCrtLinkage>
     <DeskCueShellThumbnailProxy Condition="'$(DeskCueShellThumbnailProxy)' == ''">true</DeskCueShellThumbnailProxy>
+    <DeskCueShellExtension Condition="'$(DeskCueShellExtension)' == ''">true</DeskCueShellExtension>
+    <DeskCueDirectSparseMsix Condition="'$(DeskCueDirectSparseMsix)' == '' and '$(DeskCueDistribution)' != 'Store'">true</DeskCueDirectSparseMsix>
+    <DeskCueDirectSparseMsix Condition="'$(DeskCueDistribution)' == 'Store'">false</DeskCueDirectSparseMsix>
     <DeskCueQjsNative Condition="'$(DeskCueQjsNative)' == ''">true</DeskCueQjsNative>
+    <DeskCueUIAccessHelper Condition="'$(DeskCueUIAccessHelper)' == '' and '$(DeskCueDistribution)' != 'Store'">true</DeskCueUIAccessHelper>
+    <DeskCueUIAccessHelper Condition="'$(DeskCueDistribution)' == 'Store'">false</DeskCueUIAccessHelper>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <DefineConstants Condition="'$(DeskCueDistribution)' == 'Store'">$(DefineConstants);DESKCUE_STORE</DefineConstants>
     <DefineConstants Condition="'$(DeskCuePgoInstrumentation)' == 'true'">$(DefineConstants);DESKCUE_PGO_INSTRUMENTATION</DefineConstants>
@@ -31,7 +36,7 @@
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
     <ApplicationIcon>Assets\deskcue.ico</ApplicationIcon>
-    <DefaultItemExcludes>$(DefaultItemExcludes);**\.mimosa\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**\.mimosa\**;ShellExtension\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
@@ -231,7 +236,86 @@
     <DeskCueQjsInput Include="$(MSBuildProjectDirectory)\..\..\scripts\rust-arm64-msvc-environment.ps1" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(DeskCueUIAccessHelper)' == 'true' and '$(DeskCueDistribution)' != 'Store'">
+    <DeskCueUIAccessPlatform Condition="'$(RuntimeIdentifier)' == 'win-x64'">x64</DeskCueUIAccessPlatform>
+    <DeskCueUIAccessPlatform Condition="'$(RuntimeIdentifier)' == 'win-arm64'">ARM64</DeskCueUIAccessPlatform>
+    <DeskCueUIAccessPlatform Condition="'$(RuntimeIdentifier)' == '' and '$(Platform)' == 'ARM64'">ARM64</DeskCueUIAccessPlatform>
+    <DeskCueUIAccessPlatform Condition="'$(RuntimeIdentifier)' == '' and ('$(Platform)' == 'x64' or '$(Platform)' == 'AnyCPU' or '$(Platform)' == '')">x64</DeskCueUIAccessPlatform>
+    <DeskCueUIAccessBuildPlatform Condition="'$(Platform)' != ''">$(Platform)</DeskCueUIAccessBuildPlatform>
+    <DeskCueUIAccessBuildPlatform Condition="'$(Platform)' == ''">AnyCPU</DeskCueUIAccessBuildPlatform>
+    <DeskCueUIAccessRuntimeSegment Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</DeskCueUIAccessRuntimeSegment>
+    <DeskCueUIAccessRuntimeSegment Condition="'$(RuntimeIdentifier)' == ''">no-rid</DeskCueUIAccessRuntimeSegment>
+    <DeskCueUIAccessIntermediateDir Condition="'$(DeskCueUIAccessIntermediateDir)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'rust-uiaccess', '$(Configuration)', '$(DeskCueUIAccessBuildPlatform)', '$(DeskCueUIAccessRuntimeSegment)', '$(DeskCueRustCrtLinkage)'))</DeskCueUIAccessIntermediateDir>
+    <DeskCueUIAccessCargoTargetDir Condition="'$(DeskCueUIAccessCargoTargetDir)' == ''">$(DeskCueUIAccessIntermediateDir)\cargo-target</DeskCueUIAccessCargoTargetDir>
+    <DeskCueUIAccessExe>$(DeskCueUIAccessIntermediateDir)\DeskCue.UIAccess.exe</DeskCueUIAccessExe>
+    <DeskCueUIAccessPdb>$(DeskCueUIAccessIntermediateDir)\DeskCue.UIAccess.pdb</DeskCueUIAccessPdb>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(DeskCueUIAccessHelper)' == 'true' and '$(DeskCueDistribution)' != 'Store'">
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\rust-toolchain.toml" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\native\Cargo.toml" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\native\Cargo.lock" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-uiaccess\Cargo.toml" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-uiaccess\build.rs" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-uiaccess\DeskCue.UIAccess.manifest" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-uiaccess\src\**\*" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\scripts\build-rust-uiaccess.ps1" />
+    <DeskCueUIAccessInput Include="$(MSBuildProjectDirectory)\..\..\scripts\rust-arm64-msvc-environment.ps1" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(DeskCueShellExtension)' == 'true'">
+    <DeskCueShellExtPlatform Condition="'$(RuntimeIdentifier)' == 'win-x64'">x64</DeskCueShellExtPlatform>
+    <DeskCueShellExtPlatform Condition="'$(RuntimeIdentifier)' == 'win-arm64'">ARM64</DeskCueShellExtPlatform>
+    <DeskCueShellExtPlatform Condition="'$(RuntimeIdentifier)' == '' and '$(Platform)' == 'ARM64'">ARM64</DeskCueShellExtPlatform>
+    <DeskCueShellExtPlatform Condition="'$(RuntimeIdentifier)' == '' and ('$(Platform)' == 'x64' or '$(Platform)' == 'AnyCPU' or '$(Platform)' == '')">x64</DeskCueShellExtPlatform>
+    <DeskCueShellExtBuildPlatform Condition="'$(Platform)' != ''">$(Platform)</DeskCueShellExtBuildPlatform>
+    <DeskCueShellExtBuildPlatform Condition="'$(Platform)' == ''">AnyCPU</DeskCueShellExtBuildPlatform>
+    <DeskCueShellExtRuntimeSegment Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</DeskCueShellExtRuntimeSegment>
+    <DeskCueShellExtRuntimeSegment Condition="'$(RuntimeIdentifier)' == ''">no-rid</DeskCueShellExtRuntimeSegment>
+    <DeskCueShellExtIntermediateDir Condition="'$(DeskCueShellExtIntermediateDir)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'rust-shell-ext', '$(Configuration)', '$(DeskCueShellExtBuildPlatform)', '$(DeskCueShellExtRuntimeSegment)', '$(DeskCueRustCrtLinkage)'))</DeskCueShellExtIntermediateDir>
+    <DeskCueShellExtCargoTargetDir Condition="'$(DeskCueShellExtCargoTargetDir)' == ''">$(DeskCueShellExtIntermediateDir)\cargo-target</DeskCueShellExtCargoTargetDir>
+    <DeskCueShellExtDll>$(DeskCueShellExtIntermediateDir)\deskcue_shell_ext.dll</DeskCueShellExtDll>
+    <DeskCueShellExtPdb>$(DeskCueShellExtIntermediateDir)\deskcue_shell_ext.pdb</DeskCueShellExtPdb>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(DeskCueShellExtension)' == 'true'">
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\rust-toolchain.toml" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\native\Cargo.toml" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\native\Cargo.lock" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-shell-ext\Cargo.toml" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-shell-ext\build.rs" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-shell-ext\deskcue_shell_ext.def" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\native\deskcue-shell-ext\src\**\*" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\scripts\build-rust-shell-ext.ps1" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\scripts\native-pe-contract.ps1" />
+    <DeskCueShellExtInput Include="$(MSBuildProjectDirectory)\..\..\scripts\rust-arm64-msvc-environment.ps1" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="'$(DeskCueDirectSparseMsix)' == 'true' and '$(DeskCueDistribution)' != 'Store'">
+    <DeskCueSparseMsixPlatform Condition="'$(RuntimeIdentifier)' == 'win-x64'">x64</DeskCueSparseMsixPlatform>
+    <DeskCueSparseMsixPlatform Condition="'$(RuntimeIdentifier)' == 'win-arm64'">ARM64</DeskCueSparseMsixPlatform>
+    <DeskCueSparseMsixPlatform Condition="'$(RuntimeIdentifier)' == '' and '$(Platform)' == 'ARM64'">ARM64</DeskCueSparseMsixPlatform>
+    <DeskCueSparseMsixPlatform Condition="'$(RuntimeIdentifier)' == '' and ('$(Platform)' == 'x64' or '$(Platform)' == 'AnyCPU' or '$(Platform)' == '')">x64</DeskCueSparseMsixPlatform>
+    <DeskCueSparseMsixBuildPlatform Condition="'$(Platform)' != ''">$(Platform)</DeskCueSparseMsixBuildPlatform>
+    <DeskCueSparseMsixBuildPlatform Condition="'$(Platform)' == ''">AnyCPU</DeskCueSparseMsixBuildPlatform>
+    <DeskCueSparseMsixRuntimeSegment Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</DeskCueSparseMsixRuntimeSegment>
+    <DeskCueSparseMsixRuntimeSegment Condition="'$(RuntimeIdentifier)' == ''">no-rid</DeskCueSparseMsixRuntimeSegment>
+    <DeskCueSparseMsixIntermediateDir Condition="'$(DeskCueSparseMsixIntermediateDir)' == ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'direct-sparse-msix', '$(Configuration)', '$(DeskCueSparseMsixBuildPlatform)', '$(DeskCueSparseMsixRuntimeSegment)'))</DeskCueSparseMsixIntermediateDir>
+    <DeskCueSparseMsixFile>$(DeskCueSparseMsixIntermediateDir)\DeskCue.Shell.msix</DeskCueSparseMsixFile>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(DeskCueDirectSparseMsix)' == 'true' and '$(DeskCueDistribution)' != 'Store'">
+    <DeskCueSparseMsixInput Include="$(MSBuildProjectDirectory)\..\Directory.Build.props" />
+    <DeskCueSparseMsixInput Include="$(MSBuildProjectDirectory)\ShellExtension\SparseAppxManifest.template.xml" />
+    <DeskCueSparseMsixInput Include="$(MSBuildProjectDirectory)\Assets\Store\StoreLogo.png" />
+    <DeskCueSparseMsixInput Include="$(MSBuildProjectDirectory)\Assets\Store\Square44x44Logo.png" />
+    <DeskCueSparseMsixInput Include="$(MSBuildProjectDirectory)\Assets\Store\Square150x150Logo.png" />
+    <DeskCueSparseMsixInput Include="$(MSBuildProjectDirectory)\..\..\scripts\build-direct-shell-sparse-msix.ps1" />
+  </ItemGroup>
+
   <PropertyGroup Condition="'$(DeskCueDistribution)' == 'Store'">
+    <DeskCueUIAccessHelper>false</DeskCueUIAccessHelper>
+    <DeskCueDirectSparseMsix>false</DeskCueDirectSparseMsix>
     <WindowsPackageType>MSIX</WindowsPackageType>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <DefaultLanguage>zh-CN</DefaultLanguage>
@@ -243,7 +327,7 @@
     <AppxBundle Condition="'$(DeskCueCreateMsixPackage)' == 'true' and '$(AppxBundle)' == ''">Never</AppxBundle>
   </PropertyGroup>
 
-  <ItemGroup Condition="'$(PublishAot)' != 'true'">
+  <ItemGroup Condition="'$(PublishAot)' != 'true' and '$(DeskCueDistribution)' != 'Store'">
     <ProjectReference
       Include="..\DeskCue.Updater\DeskCue.Updater.csproj"
       ReferenceOutputAssembly="false"
@@ -294,6 +378,7 @@
     -->
     <Content Remove="Assets\wechat-qrcode.jpg" />
     <Content Remove="Assets\Support\*.png" />
+    <Content Remove="Assets\SupportIcons\*.svg" Condition="'$(DeskCueDistribution)' == 'Store'" />
     <Content Remove="Assets\CustomWidgets\capability-registry.json" />
     <EmbeddedResource Include="Assets\CustomWidgets\capability-registry.json" LogicalName="DeskCue.Assets.CustomWidgets.capability-registry.json" />
     <!-- city data ships as external Content (Assets\Cities\cities.json) -->
@@ -313,7 +398,27 @@
     </Content>
   </ItemGroup>
 
+  <!-- Keep channel-specific copy out of the shared locale tree. A Store build
+       never modifies the resources that a concurrent Direct build consumes. -->
+  <PropertyGroup Condition="'$(DeskCueDistribution)' == 'Store'">
+    <StoreStringsDir>$(BaseIntermediateOutputPath)StoreStrings\$(Platform)\$(Configuration)\$(RuntimeIdentifier)</StoreStringsDir>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(DeskCueDistribution)' == 'Store'">
+    <Content Remove="Strings\*.json" />
+    <StoreLocale Include="Strings\*.json" />
+    <Content Include="@(StoreLocale->'$(StoreStringsDir)\%(Filename)%(Extension)')"
+             Link="Strings\%(Filename)%(Extension)" TargetPath="Strings\%(Filename)%(Extension)"
+             CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" />
+  </ItemGroup>
+  <Target Name="PrepareStoreChannelStrings" BeforeTargets="PrepareForBuild"
+          Condition="'$(DeskCueDistribution)' == 'Store' and '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(StoreLocale);..\..\scripts\Prepare-StoreStrings.ps1;..\..\scripts\StoreChannelStrings.json"
+          Outputs="@(StoreLocale->'$(StoreStringsDir)\%(Filename)%(Extension)')">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\Prepare-StoreStrings.ps1&quot; -SourceDirectory &quot;$(MSBuildProjectDirectory)\Strings&quot; -OutputDirectory &quot;$(StoreStringsDir)&quot;" />
+  </Target>
+
   <ItemGroup>
+    <Content Update="Assets\Materials\*.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Update="Assets\deskcue.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
@@ -350,6 +455,7 @@
     <Content Update="Assets\deskcue-tray-dark.svg">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <Content Update="Assets\SupportIcons\*.svg" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Update="Assets\SettingsNavIcons\*.svg">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
@@ -364,6 +470,11 @@
     </Content>
     <Content Update="Assets\WidgetTitleIcons\*.svg">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Remove="Assets\Cities\places.tsv;Assets\Cities\NOTICE.txt" />
+    <Content Include="Assets\Cities\places.tsv;Assets\Cities\NOTICE.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
     <Content Update="Assets\Cities\cities.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -632,6 +743,165 @@
         <TargetPath>deskcue_qjs.pdb</TargetPath>
       </AppxPackagePayload>
     </ItemGroup>
+  </Target>
+
+  <!--
+    DeskCue.UIAccess.exe is strictly Direct-distribution only. Never package it
+    into Microsoft Store MSIX payloads (Store forbids uiAccess="true" without
+    restricted accessibility capabilities).
+  -->
+  <Target
+    Name="BuildDeskCueUIAccessHelper"
+    BeforeTargets="CoreCompile"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueDistribution)' != 'Store' and '$(DeskCueUIAccessHelper)' == 'true'"
+    Inputs="$(MSBuildAllProjects);@(DeskCueUIAccessInput)"
+    Outputs="$(DeskCueUIAccessExe);$(DeskCueUIAccessPdb)">
+    <Error
+      Condition="'$(DeskCueUIAccessPlatform)' == ''"
+      Text="DeskCue UIAccess helper could not resolve an x64 or ARM64 target." />
+    <Exec
+      Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\build-rust-uiaccess.ps1&quot; -Platform $(DeskCueUIAccessPlatform) -Configuration $(Configuration) -CrtLinkage $(DeskCueRustCrtLinkage) -OutputDirectory &quot;$(DeskCueUIAccessIntermediateDir)&quot; -CargoTargetDirectory &quot;$(DeskCueUIAccessCargoTargetDir)&quot;" />
+  </Target>
+
+  <Target
+    Name="CopyDeskCueUIAccessHelperToOutput"
+    AfterTargets="Build"
+    DependsOnTargets="BuildDeskCueUIAccessHelper"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueDistribution)' != 'Store' and '$(DeskCueUIAccessHelper)' == 'true'">
+    <Copy
+      SourceFiles="$(DeskCueUIAccessExe)"
+      DestinationFolder="$(TargetDir)"
+      SkipUnchangedFiles="true">
+      <Output TaskParameter="DestinationFiles" ItemName="FileWrites" />
+    </Copy>
+    <Copy
+      SourceFiles="$(DeskCueUIAccessPdb)"
+      DestinationFolder="$(TargetDir)"
+      SkipUnchangedFiles="true"
+      Condition="Exists('$(DeskCueUIAccessPdb)')">
+      <Output TaskParameter="DestinationFiles" ItemName="FileWrites" />
+    </Copy>
+  </Target>
+
+  <Target
+    Name="CopyDeskCueUIAccessHelperToPublish"
+    AfterTargets="Publish"
+    DependsOnTargets="BuildDeskCueUIAccessHelper"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueDistribution)' != 'Store' and '$(DeskCueUIAccessHelper)' == 'true'">
+    <Copy
+      SourceFiles="$(DeskCueUIAccessExe)"
+      DestinationFolder="$(PublishDir)"
+      SkipUnchangedFiles="true" />
+    <Copy
+      SourceFiles="$(DeskCueUIAccessPdb)"
+      DestinationFolder="$(PublishDir)"
+      SkipUnchangedFiles="true"
+      Condition="Exists('$(DeskCueUIAccessPdb)')" />
+  </Target>
+
+  <!--
+    deskcue_shell_ext.dll ships in BOTH Direct and Store editions (hosted out-of-process
+    in dllhost.exe via SurrogateServer). DeskCue.Shell.msix is strictly Direct-only.
+  -->
+  <Target
+    Name="BuildDeskCueShellExt"
+    BeforeTargets="CoreCompile"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueShellExtension)' == 'true'"
+    Inputs="$(MSBuildAllProjects);@(DeskCueShellExtInput)"
+    Outputs="$(DeskCueShellExtDll);$(DeskCueShellExtPdb)">
+    <Error
+      Condition="'$(DeskCueShellExtPlatform)' == ''"
+      Text="DeskCue shell extension could not resolve an x64 or ARM64 target." />
+    <Exec
+      Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\build-rust-shell-ext.ps1&quot; -Platform $(DeskCueShellExtPlatform) -Configuration $(Configuration) -CrtLinkage $(DeskCueRustCrtLinkage) -OutputDirectory &quot;$(DeskCueShellExtIntermediateDir)&quot; -CargoTargetDirectory &quot;$(DeskCueShellExtCargoTargetDir)&quot;" />
+  </Target>
+
+  <Target
+    Name="CopyDeskCueShellExtToOutput"
+    AfterTargets="Build"
+    DependsOnTargets="BuildDeskCueShellExt"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueShellExtension)' == 'true'">
+    <Copy
+      SourceFiles="$(DeskCueShellExtDll)"
+      DestinationFolder="$(TargetDir)"
+      SkipUnchangedFiles="true">
+      <Output TaskParameter="DestinationFiles" ItemName="FileWrites" />
+    </Copy>
+    <Copy
+      SourceFiles="$(DeskCueShellExtPdb)"
+      DestinationFolder="$(TargetDir)"
+      SkipUnchangedFiles="true"
+      Condition="Exists('$(DeskCueShellExtPdb)')">
+      <Output TaskParameter="DestinationFiles" ItemName="FileWrites" />
+    </Copy>
+  </Target>
+
+  <Target
+    Name="CopyDeskCueShellExtToPublish"
+    AfterTargets="Publish"
+    DependsOnTargets="BuildDeskCueShellExt"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueShellExtension)' == 'true'">
+    <Copy
+      SourceFiles="$(DeskCueShellExtDll)"
+      DestinationFolder="$(PublishDir)"
+      SkipUnchangedFiles="true" />
+    <Copy
+      SourceFiles="$(DeskCueShellExtPdb)"
+      DestinationFolder="$(PublishDir)"
+      SkipUnchangedFiles="true"
+      Condition="Exists('$(DeskCueShellExtPdb)')" />
+  </Target>
+
+  <Target
+    Name="PrepareDeskCueStoreShellExtPayload"
+    BeforeTargets="_ComputeAppxPackagePayload"
+    DependsOnTargets="BuildDeskCueShellExt"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueDistribution)' == 'Store' and '$(DeskCueShellExtension)' == 'true'">
+    <ItemGroup>
+      <AppxPackagePayload Include="$(DeskCueShellExtDll)">
+        <TargetPath>deskcue_shell_ext.dll</TargetPath>
+      </AppxPackagePayload>
+      <AppxPackagePayload Include="$(DeskCueShellExtPdb)" Condition="Exists('$(DeskCueShellExtPdb)') and ('$(UapAppxPackageBuildMode)' == 'StoreUpload' or '$(AppxSymbolPackageEnabled)' == 'true')">
+        <TargetPath>deskcue_shell_ext.pdb</TargetPath>
+      </AppxPackagePayload>
+    </ItemGroup>
+  </Target>
+
+  <Target
+    Name="BuildDeskCueDirectSparseMsix"
+    BeforeTargets="CoreCompile"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueDistribution)' != 'Store' and '$(DeskCueDirectSparseMsix)' == 'true'"
+    Inputs="$(MSBuildAllProjects);@(DeskCueSparseMsixInput)"
+    Outputs="$(DeskCueSparseMsixFile)">
+    <Error
+      Condition="'$(DeskCueSparseMsixPlatform)' == ''"
+      Text="DeskCue Direct Sparse MSIX could not resolve an x64 or ARM64 target." />
+    <Exec
+      Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\build-direct-shell-sparse-msix.ps1&quot; -Platform $(DeskCueSparseMsixPlatform) -Version $(FileVersion) -OutputDirectory &quot;$(DeskCueSparseMsixIntermediateDir)&quot;" />
+  </Target>
+
+  <Target
+    Name="CopyDeskCueDirectSparseMsixToOutput"
+    AfterTargets="Build"
+    DependsOnTargets="BuildDeskCueDirectSparseMsix"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueDistribution)' != 'Store' and '$(DeskCueDirectSparseMsix)' == 'true'">
+    <Copy
+      SourceFiles="$(DeskCueSparseMsixFile)"
+      DestinationFolder="$(TargetDir)"
+      SkipUnchangedFiles="true">
+      <Output TaskParameter="DestinationFiles" ItemName="FileWrites" />
+    </Copy>
+  </Target>
+
+  <Target
+    Name="CopyDeskCueDirectSparseMsixToPublish"
+    AfterTargets="Publish"
+    DependsOnTargets="BuildDeskCueDirectSparseMsix"
+    Condition="'$(DesignTimeBuild)' != 'true' and '$(DeskCueDistribution)' != 'Store' and '$(DeskCueDirectSparseMsix)' == 'true'">
+    <Copy
+      SourceFiles="$(DeskCueSparseMsixFile)"
+      DestinationFolder="$(PublishDir)"
+      SkipUnchangedFiles="true" />
   </Target>
 
 </Project>

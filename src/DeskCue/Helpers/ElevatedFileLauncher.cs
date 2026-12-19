@@ -159,8 +159,6 @@ public static class ElevatedFileLauncher
             Show = 1
         };
 
-        using IDisposable? childLaunchScope =
-            DeskCue.Services.ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope();
         _ = Win32Helper.AllowSetForegroundWindow(uint.MaxValue);
 
         try

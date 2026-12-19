@@ -111,9 +111,10 @@ public static partial class CustomWidgetManifestParser
         "Button", "IconButton", "SplitButton", "DropDownButton", "Toggle", "CheckBox",
         "Select", "Segmented", "RadioGroup", "Rating", "ColorPicker", "DatePicker", "TimePicker",
         "Badge", "InfoBadge", "InfoBar", "TeachingTip",
-        "Slider", "NumberBox", "Image", "MediaPlayer", "Table",
+        "Slider", "RangeSlider", "XYPad", "NumberBox", "Image", "MediaPlayer", "Table",
         "ProgressBar", "ProgressRing", "RingGauge", "RadialGauge", "BarList", "DonutChart", "Chart", "Sparkline", "HeatmapGrid", "Canvas",
-        "Divider", "Spacer",
+        "Divider", "Spacer", "Icon", "AdaptiveRow", "ItemsWrap", "Caption",
+        "Rectangle", "Circle", "Ellipse", "Line", "Arc", "Path", "Polygon", "Polyline",
         "StatCard", "CalendarGrid", "DropZone", "RecycleBin", "ControlTile",
         "ProgressRow", "KeyValueRow", "FileChip", "EmptyState"
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
@@ -152,6 +153,7 @@ public static partial class CustomWidgetManifestParser
         "system.control", "system.openSetting",
         "deskcue.search", "app.openSearch",
         "source.refresh", "refreshSource",
+        "window.resize", "ui.resize",
         "script.run"
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
@@ -164,6 +166,7 @@ public static partial class CustomWidgetManifestParser
             return new(null, diagnostics);
         }
 
+        json = DeskCue.Services.WidgetFeatureRequirements.NormalizePreviewMinimum(json);
         JsonDocument document;
         try
         {
@@ -188,6 +191,14 @@ public static partial class CustomWidgetManifestParser
             {
                 diagnostics.Add(new("$", "Root element must be a JSON object."));
                 return new(null, diagnostics);
+            }
+
+            if (!WidgetComposition.TryExpand(root, diagnostics, out var compiledDocument, out var componentOrigins)) return new(null,diagnostics);
+            using var expanded = compiledDocument;
+            if (expanded is not null)
+            {
+                root = expanded.RootElement;
+                json = root.GetRawText();
             }
 
             int schemaVersion = CurrentSchemaVersion;
@@ -239,6 +250,15 @@ public static partial class CustomWidgetManifestParser
                     Code: "UnsupportedSchemaVersion"));
             }
 
+            if (root.TryGetProperty("requiredFeatures",out var requiredFeatures) &&
+                (requiredFeatures.ValueKind!=JsonValueKind.Array || requiredFeatures.EnumerateArray().Any(f =>
+                    f.ValueKind!=JsonValueKind.String || !DeskCue.Services.WidgetFeatureRequirements.Supports(f.GetString()!))))
+            {
+                diagnostics.Add(new("$.requiredFeatures",DeskCue.Services.Localized.Format(
+                    "CustomWidget.ClientUpgrade.AppTooOld","requiredFeatures"), IsError:true,
+                    Code:CustomWidgetDiagnosticCodes.IncompatibleAppVersion));
+            }
+
             if (minSchemaVersion is { } reqSchema && reqSchema > CurrentSchemaVersion)
             {
                 diagnostics.Add(new(
@@ -257,8 +277,13 @@ public static partial class CustomWidgetManifestParser
                     Code: CustomWidgetDiagnosticCodes.IncompatibleAppVersion));
             }
 
-            CustomWidgetSizeSpec minSize = ParseSize(root, "minSize", 260, 220);
+            CustomWidgetSizeSpec minSize = ParseSize(
+                root,
+                "minSize",
+                (int)DeskCue.Services.SettingsService.MinWidgetWidth,
+                (int)DeskCue.Services.SettingsService.MinWidgetHeight);
             CustomWidgetSizeSpec defaultSize = ParseSize(root, "defaultSize", 360, 460);
+            CustomWidgetAutoSizeSpec autoSize = ParseAutoSize(root, diagnostics);
 
             if (root.TryGetProperty("i18n", out _))
             {
@@ -317,7 +342,7 @@ public static partial class CustomWidgetManifestParser
             bool hasElementsMap = root.TryGetProperty("elements", out JsonElement elementsMapEl) &&
                                   elementsMapEl.ValueKind == JsonValueKind.Object;
             FlatGraphParseContext? flatGraph = hasElementsMap
-                ? BuildFlatGraphContext(elementsMapEl, diagnostics)
+                ? BuildFlatGraphContext(elementsMapEl, diagnostics, collections)
                 : null;
 
             var popovers = ParseRootPopovers(root, diagnostics, settingOptionsByKey, flatGraph);
@@ -353,7 +378,7 @@ public static partial class CustomWidgetManifestParser
                         diagnostics,
                         depth: 0,
                         settingOptionsByKey);
-                    ValidateRootViewLayout(view, defaultSize, diagnostics);
+                    ValidateRootViewLayout(view, defaultSize, autoSize, diagnostics);
                 }
 
                 foreach (string declaredElemId in flatGraph.Elements.Keys)
@@ -416,10 +441,14 @@ public static partial class CustomWidgetManifestParser
                 Capabilities = capabilities,
                 MinSize = minSize,
                 DefaultSize = defaultSize,
+                Design = CustomWidgetDesign.Parse(root, diagnostics),
+                AutoSize = autoSize,
                 Settings = settings,
                 State = state,
                 StateJson = stateJson,
                 Collections = collections,
+                ComponentOrigins = componentOrigins,
+                FormulaPlan = DeskCue.Services.WidgetComputedPlan.Parse(root, script is not null, collections, diagnostics),
                 Sources = sources,
                 Script = script,
                 OnDrop = onDrop,
@@ -738,6 +767,8 @@ public static partial class CustomWidgetManifestParser
                 }
             }
 
+            if (node.BindEnd is { } secondary && secondary.StartsWith("state.", StringComparison.Ordinal))
+                knownStateKeys.Add(secondary[6..]);
             CollectWritersFromActions(node.OnClick);
             CollectWritersFromActions(node.OnSubmit);
             CollectWritersFromActions(node.OnChange);
@@ -1037,6 +1068,9 @@ public static partial class CustomWidgetManifestParser
                 InspectExpression(act.Volume, $"{actPath}.volume");
                 InspectExpression(act.DueIso, $"{actPath}.dueIso");
                 InspectExpression(act.Priority, $"{actPath}.priority");
+                InspectExpression(act.Width, $"{actPath}.width");
+                InspectExpression(act.Height, $"{actPath}.height");
+                InspectExpression(act.Fit, $"{actPath}.fit");
                 if (act.Headers is not null)
                 {
                     foreach ((string hk, string hv) in act.Headers)
@@ -1207,6 +1241,7 @@ public static partial class CustomWidgetManifestParser
             ScanDomainTokens(node.Collection, ref usesPomodoroTokens, ref usesCountdownTokens, ref usesAiMonitorTokens, ref usesProcessTokens);
 
             InspectExpression(node.When, $"{path}.when");
+            InspectExpression(node.EnabledWhen, $"{path}.enabled");
             InspectExpression(node.Text, $"{path}.text");
             InspectExpression(node.Title, $"{path}.title");
             InspectExpression(node.Subtitle, $"{path}.subtitle");
@@ -1235,6 +1270,8 @@ public static partial class CustomWidgetManifestParser
             InspectExpression(node.TextColor, $"{path}.textColor");
             InspectExpression(node.BorderColor, $"{path}.borderColor");
             InspectExpression(node.BorderWidth, $"{path}.borderWidth");
+            InspectExpression(node.FontSizeExpression, $"{path}.fontSize");
+            InspectExpression(node.LineHeightExpression, $"{path}.lineHeight");
             InspectExpression(node.FontWeight, $"{path}.fontWeight");
             InspectExpression(node.OpacityExpression, $"{path}.opacity");
             InspectExpression(node.CenterTitle, $"{path}.centerTitle");
@@ -1261,6 +1298,7 @@ public static partial class CustomWidgetManifestParser
                 CustomWidgetTextSpanSpec sp = node.Spans[i];
                 InspectExpression(sp.Text, $"{path}.spans[{i}].text");
                 InspectExpression(sp.Color, $"{path}.spans[{i}].color");
+                InspectExpression(sp.FontSizeExpression, $"{path}.spans[{i}].fontSize");
                 InspectExpression(sp.Href, $"{path}.spans[{i}].href");
             }
 
@@ -1290,6 +1328,8 @@ public static partial class CustomWidgetManifestParser
             for (int i = 0; i < node.TableColumns.Count; i++)
             {
                 InspectExpression(node.TableColumns[i].Header, $"{path}.columns[{i}].header");
+                InspectExpression(node.TableColumns[i].Format, $"{path}.columns[{i}].format");
+                InspectExpression(node.TableColumns[i].Color, $"{path}.columns[{i}].color");
             }
 
             for (int i = 0; i < node.Series.Count; i++)
@@ -1311,6 +1351,7 @@ public static partial class CustomWidgetManifestParser
 
             if ((string.Equals(node.Type, "List", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(node.Type, "ItemsGrid", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(node.Type, "ItemsWrap", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(node.Type, "FlipView", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(node.Type, "Table", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(node.Type, "BarList", StringComparison.OrdinalIgnoreCase) ||
@@ -1396,6 +1437,8 @@ public static partial class CustomWidgetManifestParser
             }
         }
 
+        foreach (var (key, formula) in manifest.FormulaPlan.Entries)
+            InspectExpression(formula, "$.computed." + key);
         InspectNode(manifest.View, !string.IsNullOrWhiteSpace(manifest.View.NodePath) ? manifest.View.NodePath : "$.root");
         for (int i = 0; i < manifest.Popovers.Count; i++)
         {
@@ -1442,6 +1485,22 @@ public static partial class CustomWidgetManifestParser
             }
         }
 
+        ValidateSettingReferences(manifest, diagnostics, referencedSettingsKeys, InspectExpression,
+            hasUninspectedScript, usesProcessTokens, usesPomodoroTokens, usesCountdownTokens, usesAiMonitorTokens);
+        return new(manifest, diagnostics);
+    }
+
+    private static void ValidateSettingReferences(
+        CustomWidgetManifest manifest,
+        List<CustomWidgetValidationDiagnostic> diagnostics,
+        HashSet<string> referencedSettingsKeys,
+        Action<string?, string> inspectExpression,
+        bool hasUninspectedScript,
+        bool usesProcessTokens,
+        bool usesPomodoroTokens,
+        bool usesCountdownTokens,
+        bool usesAiMonitorTokens)
+    {
         bool hasSystemMetrics = manifest.Sources.Any(static s =>
             string.Equals(s.Type, "systemMetrics", StringComparison.OrdinalIgnoreCase));
         if (hasSystemMetrics || usesProcessTokens)
@@ -1503,12 +1562,12 @@ public static partial class CustomWidgetManifestParser
         for (int i = 0; i < manifest.Settings.Count; i++)
         {
             CustomWidgetSettingDefinition setting = manifest.Settings[i];
-            InspectExpression(setting.Label, $"$.settings[{i}].label");
-            InspectExpression(setting.Description, $"$.settings[{i}].description");
-            InspectExpression(setting.Placeholder, $"$.settings[{i}].placeholder");
+            inspectExpression(setting.Label, $"$.settings[{i}].label");
+            inspectExpression(setting.Description, $"$.settings[{i}].description");
+            inspectExpression(setting.Placeholder, $"$.settings[{i}].placeholder");
             for (int j = 0; j < setting.Options.Count; j++)
             {
-                InspectExpression(setting.Options[j].Label, $"$.settings[{i}].options[{j}].label");
+                inspectExpression(setting.Options[j].Label, $"$.settings[{i}].options[{j}].label");
             }
 
             if (!hasUninspectedScript &&
@@ -1523,11 +1582,9 @@ public static partial class CustomWidgetManifestParser
                 diagnostics.Add(new(
                     $"$.settings[{i}].key",
                     $"Setting '{setting.Key}' is declared in root \"settings\" but never referenced in view, sources, capsule, or actions (expected '{expectedToken}'). Wire it up or remove the unused setting.",
-                    IsError: false));
+                    IsError: false, Code: "UnboundSetting"));
             }
         }
-
-        return new(manifest, diagnostics);
     }
 
     public static string NormalizeGlyph(string? raw)
@@ -1610,8 +1667,14 @@ public static partial class CustomWidgetManifestParser
             return new(defaultWidth, defaultHeight);
         }
 
-        int width = Math.Clamp(GetInt(sizeEl, "width", defaultWidth), 180, 1200);
-        int height = Math.Clamp(GetInt(sizeEl, "height", defaultHeight), 80, 1200);
+        int width = Math.Clamp(
+            GetInt(sizeEl, "width", defaultWidth),
+            (int)DeskCue.Services.SettingsService.MinWidgetWidth,
+            1200);
+        int height = Math.Clamp(
+            GetInt(sizeEl, "height", defaultHeight),
+            (int)DeskCue.Services.SettingsService.MinWidgetHeight,
+            1200);
         return new(width, height);
     }
 
@@ -1623,6 +1686,16 @@ public static partial class CustomWidgetManifestParser
             settingsEl.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
         {
             return [];
+        }
+
+        static CustomWidgetSettingDefinition WithRange(CustomWidgetSettingDefinition definition, JsonElement entry)
+        {
+            static double? Finite(double? n) => n is double value && double.IsFinite(value) ? value : null;
+            var min = Finite(TryGetDouble(entry, "min"));
+            var max = Finite(TryGetDouble(entry, "max"));
+            var step = Finite(TryGetDouble(entry, "step"));
+            if (min > max) min = max = null;
+            return definition with { Minimum = min, Maximum = max, Step = step > 0 ? step : null };
         }
 
         var list = new List<CustomWidgetSettingDefinition>();
@@ -1662,7 +1735,7 @@ public static partial class CustomWidgetManifestParser
                             }
                         }
 
-                        list.Add(new(key, type, label, defaultValue, options, accept, placeholder, description));
+                        list.Add(WithRange(new(key, type, label, defaultValue, options, accept, placeholder, description), item));
                     }
                 }
                 index++;
@@ -1733,7 +1806,7 @@ public static partial class CustomWidgetManifestParser
                     string? accept = TryGetString(prop.Value, "accept");
                     string? placeholder = TryGetString(prop.Value, "placeholder");
                     string description = GetString(prop.Value, "description", string.Empty);
-                    list.Add(new(key, type, label, defaultValue, options, accept, placeholder, description));
+                    list.Add(WithRange(new(key, type, label, defaultValue, options, accept, placeholder, description), prop.Value));
                 }
                 else if (prop.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
                 {
@@ -1990,6 +2063,26 @@ public static partial class CustomWidgetManifestParser
                     string.Equals(type, "httpJson", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(type, "rss", StringComparison.OrdinalIgnoreCase);
 
+                void AddLocalSource(CustomWidgetSourceSpec source)
+                {
+                    string? itemsPath = TryGetString(item, "itemsPath");
+                    var fieldMap = ParseStringDictionary(item, "fieldMap");
+                    if (string.IsNullOrWhiteSpace(source.TargetCollection) &&
+                        (!string.IsNullOrWhiteSpace(itemsPath) || fieldMap is { Count: > 0 }))
+                    {
+                        diagnostics.Add(new($"$.sources[{index}].targetCollection",
+                            "Local JSON row mappings require a target collection.", IsError: true));
+                        return;
+                    }
+
+                    list.Add(source with
+                    {
+                        ItemsPath = itemsPath,
+                        FieldMap = fieldMap,
+                        MaxItems = Math.Clamp(GetInt(item, "maxItems", 20), 1, 100)
+                    });
+                }
+
                 if (isNetworkSource)
                 {
                     int rawIntervalMs = CustomWidgetNetworkSecurity.DefaultNetworkSourceIntervalMs;
@@ -2082,7 +2175,7 @@ public static partial class CustomWidgetManifestParser
                     }
                     else
                     {
-                        list.Add(new CustomWidgetSourceSpec(
+                        AddLocalSource(new CustomWidgetSourceSpec(
                             Type: "fileText",
                             IntervalMs: intervalMs,
                             Id: sourceId,
@@ -2166,7 +2259,7 @@ public static partial class CustomWidgetManifestParser
                     }
                     else
                     {
-                        list.Add(new CustomWidgetSourceSpec(
+                        AddLocalSource(new CustomWidgetSourceSpec(
                             Type: "command",
                             IntervalMs: intervalMs,
                             Id: sourceId,
@@ -2306,6 +2399,7 @@ public static partial class CustomWidgetManifestParser
 
     private sealed class FlatGraphParseContext
     {
+        public required IReadOnlyDictionary<string, CustomWidgetCollectionSchema> Collections { get; init; }
         public Dictionary<string, JsonElement> Elements { get; } = new(StringComparer.Ordinal);
         public HashSet<string> VisitedIds { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ActiveStack { get; } = new(StringComparer.Ordinal);
@@ -2313,9 +2407,10 @@ public static partial class CustomWidgetManifestParser
 
     private static FlatGraphParseContext BuildFlatGraphContext(
         JsonElement elementsObj,
-        List<CustomWidgetValidationDiagnostic> diagnostics)
+        List<CustomWidgetValidationDiagnostic> diagnostics,
+        IReadOnlyDictionary<string, CustomWidgetCollectionSchema> collections)
     {
-        var ctx = new FlatGraphParseContext();
+        var ctx = new FlatGraphParseContext { Collections = collections };
         foreach (JsonProperty prop in elementsObj.EnumerateObject())
         {
             if (string.IsNullOrWhiteSpace(prop.Name))
@@ -2386,9 +2481,130 @@ public static partial class CustomWidgetManifestParser
         }
     }
 
+    private static CustomWidgetAutoSizeSpec ParseAutoSize(
+        JsonElement root,
+        List<CustomWidgetValidationDiagnostic> diagnostics)
+    {
+        string propName = "autoSize";
+        JsonElement autoSizeEl = default;
+        if (!root.TryGetProperty("autoSize", out autoSizeEl) &&
+            !root.TryGetProperty("sizeToContent", out autoSizeEl) &&
+            !root.TryGetProperty("fitToContent", out autoSizeEl))
+        {
+            return CustomWidgetAutoSizeSpec.None;
+        }
+
+        if (root.TryGetProperty("sizeToContent", out _) && !root.TryGetProperty("autoSize", out _))
+        {
+            propName = "sizeToContent";
+        }
+        else if (root.TryGetProperty("fitToContent", out _) && !root.TryGetProperty("autoSize", out _))
+        {
+            propName = "fitToContent";
+        }
+
+        static string? TryNormalizeAutoSizeMode(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return "none";
+            }
+
+            ReadOnlySpan<char> m = raw.AsSpan().Trim();
+            if (m.Equals("height", StringComparison.OrdinalIgnoreCase) ||
+                m.Equals("content", StringComparison.OrdinalIgnoreCase) ||
+                m.Equals("vertical", StringComparison.OrdinalIgnoreCase) ||
+                m.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+                m.Equals("true", StringComparison.OrdinalIgnoreCase))
+            {
+                return "height";
+            }
+
+            if (m.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+                m.Equals("fixed", StringComparison.OrdinalIgnoreCase) ||
+                m.Equals("false", StringComparison.OrdinalIgnoreCase))
+            {
+                return "none";
+            }
+
+            return null;
+        }
+
+        switch (autoSizeEl.ValueKind)
+        {
+            case JsonValueKind.True:
+                return new CustomWidgetAutoSizeSpec("height");
+
+            case JsonValueKind.False:
+            case JsonValueKind.Null:
+            case JsonValueKind.Undefined:
+                return CustomWidgetAutoSizeSpec.None;
+
+            case JsonValueKind.String:
+            {
+                string? rawStr = autoSizeEl.GetString();
+                string? normalized = TryNormalizeAutoSizeMode(rawStr);
+                if (normalized is null)
+                {
+                    diagnostics.Add(new(
+                        $"$.{propName}",
+                        $"Unsupported autoSize mode '{rawStr}'. Supported values: \"height\", \"none\", or {{ \"mode\": \"height\", \"minHeight\": 80, \"maxHeight\": 680 }}.",
+                        IsError: false));
+                    return CustomWidgetAutoSizeSpec.None;
+                }
+
+                return new CustomWidgetAutoSizeSpec(normalized);
+            }
+
+            case JsonValueKind.Object:
+            {
+                string? rawMode = TryGetScalarAsString(autoSizeEl, "mode") ??
+                                  TryGetScalarAsString(autoSizeEl, "axis");
+                if (string.IsNullOrWhiteSpace(rawMode))
+                {
+                    rawMode = GetBool(autoSizeEl, "enabled", GetBool(autoSizeEl, "height", true))
+                        ? "height"
+                        : "none";
+                }
+
+                string? normalized = TryNormalizeAutoSizeMode(rawMode);
+                if (normalized is null)
+                {
+                    diagnostics.Add(new(
+                        $"$.{propName}.mode",
+                        $"Unsupported autoSize mode '{rawMode}'. Supported values: \"height\" or \"none\".",
+                        IsError: false));
+                    normalized = "none";
+                }
+
+                int minLimit = (int)DeskCue.Services.SettingsService.MinWidgetHeight;
+                int? minH = autoSizeEl.TryGetProperty("minHeight", out _)
+                    ? Math.Clamp(GetInt(autoSizeEl, "minHeight", minLimit), minLimit, 1200)
+                    : null;
+                int? maxH = autoSizeEl.TryGetProperty("maxHeight", out _)
+                    ? Math.Clamp(GetInt(autoSizeEl, "maxHeight", 1200), minLimit, 1600)
+                    : null;
+                if (minH.HasValue && maxH.HasValue && maxH.Value < minH.Value)
+                {
+                    maxH = minH;
+                }
+
+                return new CustomWidgetAutoSizeSpec(normalized, minH, maxH);
+            }
+
+            default:
+                diagnostics.Add(new(
+                    $"$.{propName}",
+                    $"Property '{propName}' must be \"height\", \"none\", a boolean, or an object {{ \"mode\": \"height\", \"minHeight\"?, \"maxHeight\"? }}.",
+                    IsError: false));
+                return CustomWidgetAutoSizeSpec.None;
+        }
+    }
+
     private static void ValidateRootViewLayout(
         CustomWidgetNodeSpec view,
         CustomWidgetSizeSpec defaultSize,
+        CustomWidgetAutoSizeSpec autoSize,
         List<CustomWidgetValidationDiagnostic> diagnostics)
     {
         string rootDiagPath = !string.IsNullOrWhiteSpace(view.NodePath) ? view.NodePath : "$.root";
@@ -2401,7 +2617,8 @@ public static partial class CustomWidgetManifestParser
                 Code: CustomWidgetStrictAuthoringRules.RootViewConditionalWhen));
         }
 
-        if (string.Equals(view.Type, "Stack", StringComparison.OrdinalIgnoreCase) &&
+        if (!autoSize.IsHeightAuto &&
+            string.Equals(view.Type, "Stack", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(view.Orientation, "vertical", StringComparison.OrdinalIgnoreCase) &&
             view.Children.Count >= 2)
         {
@@ -2656,11 +2873,16 @@ public static partial class CustomWidgetManifestParser
                 IsError: true));
         }
 
+        bool visualTick = GetBool(scriptEl, "visualTick", false);
         int rawTickMs = GetInt(scriptEl, "tickIntervalMs", 0);
         int tickIntervalMs = rawTickMs <= 0
             ? 0
-            : Math.Clamp(rawTickMs, 1000, 3_600_000);
-        return new CustomWidgetScriptSpec("logic.js", tickIntervalMs);
+            : Math.Clamp(rawTickMs, visualTick ? 100 : 1000, 3_600_000);
+        return new CustomWidgetScriptSpec("logic.js", tickIntervalMs)
+        {
+            TypedEvents = GetBool(scriptEl, "typedEvents", false),
+            VisualTick = visualTick
+        };
     }
 
     private static CustomWidgetCapsuleSpec? ParseCapsule(

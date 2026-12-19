@@ -1,12 +1,80 @@
+using DeskCue.Helpers;
+using DeskCue.Models;
 using DeskCue.Platform;
 using DeskCue.Services;
 using DeskCue.Services.DragDrop;
+using DeskCue.ViewModels;
 using Windows.ApplicationModel.DataTransfer;
 
 namespace DeskCue.Controls.WidgetContents;
 
 public sealed partial class FileSurfaceContent
 {
+    // WinUI freezes DragStartingEventArgs.DragUI once the handler first yields,
+    // and SetContentFromDataPackage renders the package as it is at the call.
+    // A drag can therefore only show the Shell-generated item visual when its
+    // payload is built synchronously inside DragStarting. The source
+    // availability check runs at pointer-down so the common drag never yields.
+    private const long PressedDragAvailabilityTtlMs = 2_000;
+
+    private readonly record struct PressedDragAvailability(
+        string[] Paths,
+        long StartedAtTick64,
+        Task<bool> Check);
+
+    private PressedDragAvailability? _pressedDragAvailability;
+
+    private void StartPressedDragAvailabilityCheck(IReadOnlyList<WidgetItem> candidates)
+    {
+        string[] paths = candidates
+            .Where(static candidate =>
+                candidate is not WidgetStackItem &&
+                !string.IsNullOrWhiteSpace(candidate.Path))
+            .Select(static candidate => candidate.Path)
+            .ToArray();
+        _pressedDragAvailability = paths.Length == 0
+            ? null
+            : new PressedDragAvailability(
+                paths,
+                Environment.TickCount64,
+                DesktopOutboundDropCoordinator.AreAllSourcesAvailableAsync(paths));
+    }
+
+    private Task<bool> TakeDragAvailability(IReadOnlyList<string> paths)
+    {
+        var pressed = _pressedDragAvailability;
+        _pressedDragAvailability = null;
+        return pressed is { } press &&
+            Environment.TickCount64 - press.StartedAtTick64 < PressedDragAvailabilityTtlMs &&
+            IsSameDragPathSet(press.Paths, paths)
+            ? press.Check
+            : DesktopOutboundDropCoordinator.AreAllSourcesAvailableAsync(paths);
+    }
+
+    internal static bool IsSameDragPathSet(IReadOnlyList<string> pressed, IReadOnlyList<string> dragged)
+    {
+        if (pressed.Count == 0 || dragged.Count == 0)
+        {
+            return false;
+        }
+
+        var pressedSet = new HashSet<string>(pressed, StringComparer.OrdinalIgnoreCase);
+        return pressedSet.SetEquals(dragged);
+    }
+
+    internal static void TrySetFileDragPreview(Action setPreview)
+    {
+        try
+        {
+            setPreview();
+        }
+        catch (Exception ex)
+        {
+            // A rejected preview can use the platform default and still transfer the files.
+            App.Log($"[DragProtocol] stage=PreviewUnavailable hr=0x{ex.HResult:X8}: {ex.Message}");
+        }
+    }
+
     internal static DesktopToastRequest CreateDragOutModifierTipRequest(
         string message,
         string actionButtonText,

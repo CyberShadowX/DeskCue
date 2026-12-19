@@ -13,7 +13,8 @@ internal readonly record struct QuiescenceTrimActivitySnapshot(
     bool IsTransientUiOpen,
     bool IsDeskCueForeground,
     bool IsPointerOverDeskCue,
-    bool HasAmbientVisualWork = false);
+    bool HasAmbientVisualWork = false,
+    bool HasNativeVisibleWidgets = false);
 
 internal enum QuiescenceTrimTier
 {
@@ -53,6 +54,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
     internal static readonly TimeSpan VisibleBackgroundQuietDuration = TimeSpan.FromSeconds(30);
     internal static readonly TimeSpan VisibleForegroundQuietDuration = TimeSpan.FromSeconds(60);
     internal static readonly TimeSpan MinimumTrimInterval = TimeSpan.FromSeconds(20);
+    internal static readonly TimeSpan VisibleEpisodeRearmInterval = TimeSpan.FromMinutes(10);
     internal static readonly TimeSpan StaticBackgroundMinimumTrimInterval =
         TimeSpan.FromMinutes(5);
     internal const long MinimumWorkingSetGrowthBytes = 32L * 1024 * 1024;
@@ -66,13 +68,18 @@ internal sealed class QuiescenceWorkingSetTrimTracker
     internal static readonly TimeSpan SteadyStatePollInterval = TimeSpan.FromSeconds(60);
 
     private readonly object _gate = new();
+    // Null keeps the built-in 30 s / 30 s / 60 s quiet windows and the
+    // 10-minute visible re-arm (unit tests and pre-configuration startup).
+    private TimeSpan? _configuredQuietDuration;
     private DateTimeOffset? _quietSince;
     private QuiescenceTrimTier? _quietTier;
     private DateTimeOffset? _lastTrimAt;
     private long? _settledWorkingSetBaseline;
     private bool _episodeTrimAvailable = true;
+    private bool _episodeRearmedSinceLastTrim;
     private bool _trimmedInCurrentHiddenSession;
     private bool _lastObservedBelowEpisodeFloor;
+    private bool _lastObservedNativeVisibleWidgets;
 
     internal bool IsHiddenSessionSettled
     {
@@ -84,6 +91,27 @@ internal sealed class QuiescenceWorkingSetTrimTracker
             }
         }
     }
+
+    /// <summary>
+    /// Applies the user-selected idle delay: it replaces every tier's quiet
+    /// window and the visible re-arm cooldown (never below
+    /// <see cref="MinimumTrimInterval"/>). The 80 MB floor, the 20 s minimum
+    /// interval and the growth backstop are unchanged.
+    /// </summary>
+    internal void ConfigureQuietDuration(TimeSpan? quietDuration)
+    {
+        lock (_gate)
+        {
+            _configuredQuietDuration = quietDuration is { } value && value > TimeSpan.Zero
+                ? value
+                : null;
+        }
+    }
+
+    private TimeSpan RequiredEpisodeRearmInterval =>
+        _configuredQuietDuration is { } configured
+            ? (configured > MinimumTrimInterval ? configured : MinimumTrimInterval)
+            : VisibleEpisodeRearmInterval;
 
     internal void NoteActivity()
     {
@@ -99,6 +127,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
         _quietTier = null;
         _settledWorkingSetBaseline = null;
         _episodeTrimAvailable = true;
+        _episodeRearmedSinceLastTrim = _lastTrimAt is not null;
         _lastObservedBelowEpisodeFloor = false;
         if (rearmHiddenTrim)
         {
@@ -114,7 +143,9 @@ internal sealed class QuiescenceWorkingSetTrimTracker
         lock (_gate)
         {
             QuiescenceTrimTier tier = ResolveTier(activity);
-            if (tier != QuiescenceTrimTier.Hidden)
+            bool isTrulyHidden = !activity.HasVisibleWidgets && !activity.HasNativeVisibleWidgets;
+            _lastObservedNativeVisibleWidgets = activity.HasNativeVisibleWidgets;
+            if (!isTrulyHidden)
             {
                 _trimmedInCurrentHiddenSession = false;
             }
@@ -145,6 +176,8 @@ internal sealed class QuiescenceWorkingSetTrimTracker
                 if (crossesHiddenBoundary)
                 {
                     _episodeTrimAvailable = true;
+                    _episodeRearmedSinceLastTrim =
+                        tier != QuiescenceTrimTier.Hidden && _lastTrimAt is not null;
                     _settledWorkingSetBaseline = null;
                     _lastObservedBelowEpisodeFloor = false;
                 }
@@ -158,7 +191,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
                 _quietTier = tier;
             }
 
-            if (tier == QuiescenceTrimTier.Hidden && _trimmedInCurrentHiddenSession)
+            if (isTrulyHidden && _trimmedInCurrentHiddenSession)
             {
                 return QuiescenceTrimDecision.Skip(
                     QuiescenceTrimTier.Hidden,
@@ -186,8 +219,12 @@ internal sealed class QuiescenceWorkingSetTrimTracker
 
             if (_episodeTrimAvailable)
             {
+                TimeSpan requiredEpisodeCooldown =
+                    tier != QuiescenceTrimTier.Hidden && _episodeRearmedSinceLastTrim
+                        ? RequiredEpisodeRearmInterval
+                        : MinimumTrimInterval;
                 if (_lastTrimAt is DateTimeOffset lastEpisodeTrimAt &&
-                    now - lastEpisodeTrimAt < MinimumTrimInterval)
+                    now - lastEpisodeTrimAt < requiredEpisodeCooldown)
                 {
                     return QuiescenceTrimDecision.Skip(
                         tier,
@@ -199,7 +236,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
                 if (currentWorkingSet < EpisodeTrimMinimumWorkingSetBytes)
                 {
                     _lastObservedBelowEpisodeFloor = true;
-                    if (tier == QuiescenceTrimTier.Hidden)
+                    if (isTrulyHidden)
                     {
                         _trimmedInCurrentHiddenSession = true;
                     }
@@ -219,7 +256,7 @@ internal sealed class QuiescenceWorkingSetTrimTracker
                     EpisodeTrim: true);
             }
 
-            TimeSpan steadyStateCooldown = tier == QuiescenceTrimTier.Hidden
+            TimeSpan steadyStateCooldown = isTrulyHidden
                 ? MinimumTrimInterval
                 : StaticBackgroundMinimumTrimInterval;
             if (_lastTrimAt is DateTimeOffset lastSteadyTrimAt &&
@@ -240,7 +277,16 @@ internal sealed class QuiescenceWorkingSetTrimTracker
                     quiet);
             }
 
-            long growth = readWorkingSetBytes() - baseline;
+            long currentWs = readWorkingSetBytes();
+            if (tier == QuiescenceTrimTier.Hidden && currentWs < EpisodeTrimMinimumWorkingSetBytes)
+            {
+                return QuiescenceTrimDecision.Skip(
+                    tier,
+                    "below-episode-floor",
+                    quiet);
+            }
+
+            long growth = currentWs - baseline;
             long requiredGrowth = Math.Clamp(
                 (long)(baseline * MinimumWorkingSetGrowthRatio),
                 MinimumWorkingSetGrowthBytes,
@@ -268,7 +314,9 @@ internal sealed class QuiescenceWorkingSetTrimTracker
     {
         lock (_gate)
         {
-            if (!activity.HasVisibleWidgets && _trimmedInCurrentHiddenSession)
+            bool isTrulyHidden = !activity.HasVisibleWidgets && !activity.HasNativeVisibleWidgets;
+            bool isOccludedVisible = !activity.HasVisibleWidgets && activity.HasNativeVisibleWidgets;
+            if (isTrulyHidden && _trimmedInCurrentHiddenSession)
             {
                 return null;
             }
@@ -285,6 +333,11 @@ internal sealed class QuiescenceWorkingSetTrimTracker
             {
                 if (_lastObservedBelowEpisodeFloor)
                 {
+                    if (isOccludedVisible)
+                    {
+                        return StaticBackgroundMinimumTrimInterval;
+                    }
+
                     return tier == QuiescenceTrimTier.VisibleForeground
                         ? VisibleForegroundMonitorInterval
                         : BelowEpisodeFloorRetryInterval;
@@ -294,8 +347,12 @@ internal sealed class QuiescenceWorkingSetTrimTracker
                 TimeSpan remainingQuiet = _quietSince is DateTimeOffset quietSince
                     ? requiredQuiet - (now - quietSince)
                     : requiredQuiet;
+                TimeSpan requiredEpisodeCooldown =
+                    tier != QuiescenceTrimTier.Hidden && _episodeRearmedSinceLastTrim
+                        ? RequiredEpisodeRearmInterval
+                        : MinimumTrimInterval;
                 TimeSpan remainingCooldown = _lastTrimAt is DateTimeOffset lastTrimAt
-                    ? MinimumTrimInterval - (now - lastTrimAt)
+                    ? requiredEpisodeCooldown - (now - lastTrimAt)
                     : TimeSpan.Zero;
 
                 TimeSpan delay = remainingQuiet > remainingCooldown
@@ -323,13 +380,15 @@ internal sealed class QuiescenceWorkingSetTrimTracker
             {
                 TimeSpan untilBaseline = BaselineSettleDelay - (now - trimmedAt);
                 if (untilBaseline > TimeSpan.FromSeconds(1) &&
-                    untilBaseline < SteadyStatePollInterval)
+                    (isOccludedVisible || untilBaseline < SteadyStatePollInterval))
                 {
                     return untilBaseline;
                 }
             }
 
-            return SteadyStatePollInterval;
+            return isOccludedVisible
+                ? StaticBackgroundMinimumTrimInterval
+                : SteadyStatePollInterval;
         }
     }
 
@@ -344,10 +403,12 @@ internal sealed class QuiescenceWorkingSetTrimTracker
             _lastTrimAt = now;
             _settledWorkingSetBaseline = null;
             _episodeTrimAvailable = false;
+            _episodeRearmedSinceLastTrim = false;
             _lastObservedBelowEpisodeFloor = false;
             _quietSince = now;
             _trimmedInCurrentHiddenSession =
-                _quietTier is null or QuiescenceTrimTier.Hidden;
+                (_quietTier is null or QuiescenceTrimTier.Hidden) &&
+                !_lastObservedNativeVisibleWidgets;
         }
     }
 
@@ -370,12 +431,14 @@ internal sealed class QuiescenceWorkingSetTrimTracker
         _ => VisibleBackgroundQuietDuration
     };
 
-    private static TimeSpan GetEffectiveRequiredQuietDuration(
+    private TimeSpan GetEffectiveRequiredQuietDuration(
         QuiescenceTrimTier tier,
         QuiescenceTrimActivitySnapshot activity) =>
-        tier == QuiescenceTrimTier.VisibleBackground && activity.HasAmbientVisualWork
-            ? VisibleForegroundQuietDuration
-            : GetRequiredQuietDuration(tier);
+        _configuredQuietDuration is { } configured
+            ? configured
+            : tier == QuiescenceTrimTier.VisibleBackground && activity.HasAmbientVisualWork
+                ? VisibleForegroundQuietDuration
+                : GetRequiredQuietDuration(tier);
 
     private static QuiescenceTrimTier ResolveTier(QuiescenceTrimActivitySnapshot activity)
     {

@@ -59,12 +59,12 @@ public sealed partial class WidgetManager
     }
 
     private async Task<bool?> RaiseWidgetsFromTrayCoreAsync(
-        string source = "raise-from-tray")
+        string source = "raise-from-tray", CreationReveal? creation = null)
     {
         using var perfScope = PerformanceLogger.Measure("WidgetManager.RaiseWidgetsFromTray");
         // A user reveal ends any open removal grace (spec 5.6): the parked
         // topology restore applies before the widgets are shown.
-        EndRemovalGraceByUserAction?.Invoke();
+        if (creation is null) EndRemovalGraceByUserAction?.Invoke();
         if (WidgetLayerService.UsesDesktopPinnedMode())
         {
             App.LogVerbose("[TrayBatch] Raise redirected to desktop-pinned show");
@@ -95,12 +95,14 @@ public sealed partial class WidgetManager
             string.Equals(source, "tray-icon", StringComparison.Ordinal);
         // A tray raise (tray icon, hotkey, desktop double-click, Quick Reveal)
         // is the first explicit user reveal of a hidden startup session.
-        ClearStartupHiddenSession(source);
+        if (creation is null || creation.CoversAllDisplays)
+            ClearStartupHiddenSession(source);
         try
         {
             CancelActiveTrayAnimationsAndRestorePositions();
             var candidates = _settingsService.Settings.Widgets
                 .Where(IsSessionCandidate)
+                .Where(widget => creation is null || creation.Participants.Contains(widget.Id))
                 .ToList();
             App.LogVerbose($"[TrayBatch] Raise candidates={candidates.Count} widgets={FormatWidgetList(candidates)}");
 
@@ -135,7 +137,13 @@ public sealed partial class WidgetManager
             {
                 try
                 {
-                    if (window.Visible)
+                    if (creation is not null && !creation.Raise(window.Config.Id))
+                    {
+                        if (!window.Visible)
+                            window.ShowPreparedAtDesktopLayer(
+                                persistVisibility: false, deferRevealUntilAnimationReady: true);
+                    }
+                    else if (window.Visible)
                     {
                         window.EnsureRaisedFromTrayTopMost();
                     }
@@ -157,6 +165,10 @@ public sealed partial class WidgetManager
             }
 
             await CommitAndRevealPreparedTrayShowWindowsAsync(shownWindows);
+            // Single scope still restores the other windows on this display,
+            // but they must not join the foreground band or its delayed check.
+            if (creation is { RaiseOnlyRequested: true })
+                shownWindows.RemoveAll(window => !creation.Raise(window.Config.Id));
 
             // Keep the foreground that originated the request. Capturing after
             // showing the windows observes DeskCue's own temporary activation
@@ -164,12 +176,6 @@ public sealed partial class WidgetManager
             _foregroundAtRaiseTime = sourceForeground;
             _suppressTrayLayerRestoreUntilUtc = DateTime.UtcNow.AddMilliseconds(160);
             SetWidgetsRaisedFromTray(shownWindows.Count > 0);
-            // Release the raised group once the foreground leaves DeskCue (e.g. the
-            // user clicks another app window). Without the monitor the widgets stay
-            // topmost until the next toggle, covering whatever the user clicks.
-            StartTrayLayerRestoreMonitor(
-                shownWindows.Count > 0,
-                preserveSourceForeground);
             if (WidgetLayerService.UsesQuickRevealMode())
             {
                 // Activation pulses TOPMOST back into the normal band for the
@@ -197,7 +203,17 @@ public sealed partial class WidgetManager
                 QueueTrayRaiseTopMostConfirmation(shownWindows);
             }
             PlayPreparedTrayShowAnimations(windowsToAnimate);
+            // Release the raised group once the foreground leaves DeskCue (e.g. the
+            // user clicks another app window). Start monitoring after launching the
+            // show animation so the 2nd click's release bounce cannot cancel it mid-flight.
+            StartTrayLayerRestoreMonitor(
+                shownWindows.Count > 0,
+                preserveSourceForeground);
             await _trayBatchAnimationDriver.WaitForIdleAsync();
+            if (preserveSourceForeground && shownWindows.Count > 0)
+            {
+                _suppressTrayLayerRestoreUntilUtc = DateTime.UtcNow.AddMilliseconds(160);
+            }
             SaveBatchVisibilityState();
             if (!WidgetLayerService.UsesQuickRevealMode() &&
                 shownWindows.Count > 0)
@@ -707,39 +723,46 @@ public sealed partial class WidgetManager
 
         UiDispatch.RunOrDefer(async () =>
         {
-            await Task.Delay(TrayRaiseBandRecheckDelayMs);
-            if (generation != _trayRaiseBatchGeneration ||
-                !_widgetsRaisedFromTray ||
-                _isTogglingWidgetsDesktopLayer ||
-                IsWidgetInteractionActive ||
-                !IsForegroundDeskCueWindow())
+            try
             {
-                return;
-            }
+                await Task.Delay(TrayRaiseBandRecheckDelayMs);
+                if (generation != _trayRaiseBatchGeneration ||
+                    !_widgetsRaisedFromTray ||
+                    _isTogglingWidgetsDesktopLayer ||
+                    IsWidgetInteractionActive ||
+                    !IsForegroundDeskCueWindow())
+                {
+                    return;
+                }
 
-            if (windows.Any(window => window.IsTitleBarDragTransitionActive))
+                if (windows.Any(window => window.IsTitleBarDragTransitionActive))
+                {
+                    return;
+                }
+
+                List<IntPtr> handles = windows
+                    .Where(window => window.Visible && Win32Helper.IsWindow(window.WindowHandle))
+                    .Select(window => window.WindowHandle)
+                    .ToList();
+                if (handles.Count < 2 ||
+                    !WidgetLayerService.IsForeignWindowAboveRaisedPeers(
+                        handles,
+                        exemptShellDesktopWindows: true))
+                {
+                    return;
+                }
+
+                WidgetLayerService.BringGroupTemporarilyToFront(handles, handles[0]);
+                WidgetLayerService.ApplyPeerOrderHighestToLowest(handles);
+                App.Log(
+                    "[ZOrder] Raised band split repaired by delayed recheck " +
+                    $"generation={generation} count={handles.Count} " +
+                    $"active=0x{handles[0].ToInt64():X}");
+            }
+            catch (Exception ex)
             {
-                return;
+                App.Log($"[ZOrder] Delayed tray-raise band recheck failed: {ex.Message}");
             }
-
-            List<IntPtr> handles = windows
-                .Where(window => window.Visible && Win32Helper.IsWindow(window.WindowHandle))
-                .Select(window => window.WindowHandle)
-                .ToList();
-            if (handles.Count < 2 ||
-                !WidgetLayerService.IsForeignWindowAboveRaisedPeers(
-                    handles,
-                    exemptShellDesktopWindows: true))
-            {
-                return;
-            }
-
-            WidgetLayerService.BringGroupTemporarilyToFront(handles, handles[0]);
-            WidgetLayerService.ApplyPeerOrderHighestToLowest(handles);
-            App.Log(
-                "[ZOrder] Raised band split repaired by delayed recheck " +
-                $"generation={generation} count={handles.Count} " +
-                $"active=0x{handles[0].ToInt64():X}");
         });
     }
 

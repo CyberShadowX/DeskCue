@@ -213,7 +213,9 @@ public sealed class FileWidgetContentAdapter :
             content.OutboundDragCompleted -= Content_OutboundDragCompleted;
             content.DisposeLeafOnly();
             _rematerializeProgressively = true;
-            ViewModel.ReleaseAllItemIcons(resetRenderWindow: true);
+            ViewModel.ReleaseAllItemIcons(
+                resetRenderWindow: true,
+                preserveSharedTypeIcons: _isWindowVisible && !_isCompactCollapsed);
         }
     }
 
@@ -477,10 +479,16 @@ public sealed class FileWidgetContentAdapter :
             return false;
         }
 
-        return Win32Helper.ConfirmExtensionChange(
-            _hostWindowHandle,
-            _localizationService.T("Widget.Rename.ExtensionChangeWarning"),
-            _localizationService.T("Common.Rename"));
+        string message = _localizationService.T("Widget.Rename.ExtensionChangeWarning");
+        string caption = _localizationService.T("Common.Rename");
+        if (Surface is { } surface)
+        {
+            return surface.RunWithDialogOwner(
+                sourcePath,
+                ownerHwnd => Win32Helper.ConfirmExtensionChange(ownerHwnd, message, caption));
+        }
+
+        return Win32Helper.ConfirmExtensionChange(_hostWindowHandle, message, caption);
     }
 
     internal void RevealSavedItem(string itemPath)
@@ -638,6 +646,9 @@ public sealed class FileWidgetContentAdapter :
     internal bool HasActiveSystemContextMenu =>
         Surface?.HasActiveSystemContextMenu ?? false;
 
+    internal bool HasActiveInternalPointerInteraction =>
+        Surface?.IsBoxSelectingActive ?? false;
+
     internal IntPtr ActiveStackPopoverWindowHandle =>
         Surface?.ActiveStackPopoverWindowHandle ?? IntPtr.Zero;
 
@@ -741,61 +752,14 @@ public sealed class FileWidgetContentAdapter :
                 await ViewModel.InitializeAsync();
             }
 
-            DroppedFilePath[] droppedFiles = await Task.Run(() =>
+            using var batch = await Task.Run(() =>
+                DeskCueDragData.ResolveDropPaths(paths, containsTemporaryFiles, itemOrigins));
+            if (batch.Files.Count == 0)
             {
-                var resolved = new List<DroppedFilePath>(paths.Count);
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (int index = 0; index < paths.Count; index++)
-                {
-                    string rawPath = paths[index];
-                    if (string.IsNullOrWhiteSpace(rawPath))
-                    {
-                        continue;
-                    }
-
-                    string fullPath;
-                    try
-                    {
-                        fullPath = Path.GetFullPath(rawPath);
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-
-                    if ((!File.Exists(fullPath) && !Directory.Exists(fullPath)) ||
-                        !seen.Add(fullPath))
-                    {
-                        continue;
-                    }
-
-                    DroppedItemOriginKind originKind =
-                        itemOrigins is not null && index < itemOrigins.Count
-                            ? itemOrigins[index]
-                            : (containsTemporaryFiles ||
-                               NativeDropTarget.ContainsVirtualDropStagedPaths([fullPath])
-                                ? DroppedItemOriginKind.MaterializedVirtualStream
-                                : DroppedItemOriginKind.RealFileSystemPath);
-                    bool itemForceCopy = itemOrigins is not null && index < itemOrigins.Count
-                        ? originKind != DroppedItemOriginKind.RealFileSystemPath
-                        : (containsTemporaryFiles ||
-                           originKind != DroppedItemOriginKind.RealFileSystemPath);
-                    resolved.Add(new DroppedFilePath(
-                        fullPath,
-                        Path.GetFileName(
-                            fullPath.TrimEnd(
-                                Path.DirectorySeparatorChar,
-                                Path.AltDirectorySeparatorChar)),
-                        ForceManagedCopy: itemForceCopy,
-                        OriginKind: originKind));
-                }
-
-                return resolved.ToArray();
-            });
-            if (droppedFiles.Length == 0)
-            {
+                if (batch.SkippedCount > 0) NotifyUnavailableDrop();
                 return false;
             }
+            var droppedFiles = batch.Files;
 
             string destinationPath = TransferIntentEngine.ResolveProspectiveManagedDestination(
                 ViewModel.CurrentFolderPath,
@@ -863,12 +827,12 @@ public sealed class FileWidgetContentAdapter :
                 FileDropIntentPolicy.ResolveMappedTransfer(
                     hasMappedFolder: hasProspectiveFolder,
                     forceCopy: allProviderTemporary,
-                    controlDown: Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control),
-                    shiftDown: Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Shift),
+                    controlDown: false,
+                    shiftDown: false,
                     defaultMove: followWindows || defaultMove,
                     canCopy: sourceCanCopy,
                     canMove: sourceCanMove,
-                    altDown: Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Menu),
+                    altDown: false,
                     followWindows: followWindows,
                     sameVolume: sameVolume,
                     protectDefaultMoveAsCopy: protectDefaultMoveAsCopy,
@@ -1015,6 +979,10 @@ public sealed class FileWidgetContentAdapter :
         }
     }
 
+    internal void NotifyUnavailableDrop() =>
+        RaiseHibernatedFeedback(_localizationService.T("Widget.Error.DragSourcesUnavailable"),
+            WidgetFeedbackSeverity.Warning, "drag-source-unavailable");
+
     private void RaiseHibernatedFeedback(
         string message,
         WidgetFeedbackSeverity severity,
@@ -1126,9 +1094,10 @@ public sealed class FileWidgetContentAdapter :
             e.DataView,
             resolved,
             e.AllowedOperations);
-        e.DragUIOverride.IsContentVisible = isInternal;
-        e.DragUIOverride.IsGlyphVisible = isInternal && e.AcceptedOperation != DataPackageOperation.None;
-        e.DragUIOverride.IsCaptionVisible = isInternal && e.AcceptedOperation != DataPackageOperation.None;
+        bool showXamlVisual = isInternal || HostHasActiveShellDragWindowProbe?.Invoke() != true;
+        e.DragUIOverride.IsContentVisible = showXamlVisual;
+        e.DragUIOverride.IsGlyphVisible = showXamlVisual && e.AcceptedOperation != DataPackageOperation.None;
+        e.DragUIOverride.IsCaptionVisible = showXamlVisual && e.AcceptedOperation != DataPackageOperation.None;
         e.Handled = true;
     }
 
@@ -1182,6 +1151,7 @@ public sealed class FileWidgetContentAdapter :
             using DroppedFileBatch batch = await DeskCueDragData.TryGetDroppedFilesAsync(e.DataView);
             if (batch.Files.Count == 0)
             {
+                if (batch.SkippedCount > 0) NotifyUnavailableDrop();
                 e.AcceptedOperation = DataPackageOperation.None;
                 return;
             }

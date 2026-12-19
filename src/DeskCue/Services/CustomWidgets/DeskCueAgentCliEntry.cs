@@ -73,29 +73,40 @@ public static partial class DeskCueAgentCliEntry
 
         while (!cancellationToken.IsCancellationRequested)
         {
-            (string? messageJson, bool framedWithContentLength) = await ReadNextRpcMessageAsync(reader, cancellationToken);
+            (string? messageJson, bool framedWithContentLength, bool oversizedLine) = await ReadNextRpcMessageAsync(reader, cancellationToken);
             if (messageJson is null)
             {
                 break;
             }
 
-            if (string.IsNullOrWhiteSpace(messageJson))
-            {
-                continue;
-            }
-
             string? responseJson;
-            try
+            if (oversizedLine)
             {
-                responseJson = await HandleMcpRpcMessageAsync(messageJson, pipeNameOverride, cancellationToken);
+                // 超限的那一行已经整行丢弃、读位置回到下一个换行符：回一个错误后继续服务，
+                // 不能让一条畸形请求把整个 stdio 进程带崩。
+                framedWithContentLength = false;
+                responseJson = BuildJsonRpcError(null, -32600, "Invalid Request: message exceeds the 16 MB stdio limit.");
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            else
             {
-                responseJson = BuildJsonRpcError(null, -32603, $"Internal error: {ex.Message}");
-            }
-            if (string.IsNullOrEmpty(responseJson))
-            {
-                continue;
+                if (string.IsNullOrWhiteSpace(messageJson))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    responseJson = await HandleMcpRpcMessageAsync(messageJson, pipeNameOverride, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    responseJson = BuildJsonRpcError(null, -32603, $"Internal error: {ex.Message}");
+                }
+
+                if (string.IsNullOrEmpty(responseJson))
+                {
+                    continue;
+                }
             }
 
             byte[] payloadBytes = utf8.GetBytes(responseJson);
@@ -123,10 +134,16 @@ public static partial class DeskCueAgentCliEntry
         private readonly byte[] _buffer = new byte[32 * 1024];
         private int _pos;
         private int _len;
+        private bool _lastLineWasOversized;
 
+        /// <summary>
+        /// 读取一行。超过上限的行不抛异常：整行丢弃（读到下一个换行符为止）并返回空串，
+        /// 由 <see cref="ConsumeLastLineOversized"/> 告知调用方这一行是超限被丢的。
+        /// </summary>
         public async Task<string?> ReadLineUtf8Async(CancellationToken cancellationToken)
         {
             using var lineBytes = new MemoryStream(256);
+            bool oversized = false;
             while (true)
             {
                 if (_pos >= _len)
@@ -135,6 +152,12 @@ public static partial class DeskCueAgentCliEntry
                     _len = await stream.ReadAsync(_buffer.AsMemory(), cancellationToken);
                     if (_len <= 0)
                     {
+                        if (oversized)
+                        {
+                            _lastLineWasOversized = true;
+                            return string.Empty;
+                        }
+
                         if (lineBytes.Length == 0)
                         {
                             return null;
@@ -148,9 +171,11 @@ public static partial class DeskCueAgentCliEntry
                 if (newlineIndex >= 0)
                 {
                     int sliceLen = newlineIndex - _pos;
-                    if (lineBytes.Length + sliceLen > MaxStdioPayloadBytes)
+                    if (oversized || lineBytes.Length + sliceLen > MaxStdioPayloadBytes)
                     {
-                        throw new InvalidDataException("MCP stdio line exceeds the 16 MB limit.");
+                        oversized = true;
+                        _pos = newlineIndex + 1;
+                        break;
                     }
 
                     if (sliceLen > 0)
@@ -163,13 +188,21 @@ public static partial class DeskCueAgentCliEntry
                 }
 
                 int chunkLen = _len - _pos;
-                if (lineBytes.Length + chunkLen > MaxStdioPayloadBytes)
+                if (oversized || lineBytes.Length + chunkLen > MaxStdioPayloadBytes)
                 {
-                    throw new InvalidDataException("MCP stdio line exceeds the 16 MB limit.");
+                    oversized = true;
+                    _pos = _len;
+                    continue;
                 }
 
                 lineBytes.Write(_buffer, _pos, chunkLen);
                 _pos = _len;
+            }
+
+            if (oversized)
+            {
+                _lastLineWasOversized = true;
+                return string.Empty;
             }
 
             byte[] raw = lineBytes.GetBuffer();
@@ -180,6 +213,14 @@ public static partial class DeskCueAgentCliEntry
             }
 
             return length == 0 ? string.Empty : Encoding.UTF8.GetString(raw, 0, length);
+        }
+
+        /// <summary>取回并清除「上一行因超限被丢弃」标记。</summary>
+        public bool ConsumeLastLineOversized()
+        {
+            bool flag = _lastLineWasOversized;
+            _lastLineWasOversized = false;
+            return flag;
         }
 
         public async Task<string> ReadExactUtf8BytesAsync(int byteLength, CancellationToken cancellationToken)
@@ -223,14 +264,19 @@ public static partial class DeskCueAgentCliEntry
         }
     }
 
-    private static async Task<(string? Json, bool IsContentLengthFramed)> ReadNextRpcMessageAsync(
+    private static async Task<(string? Json, bool IsContentLengthFramed, bool WasOversized)> ReadNextRpcMessageAsync(
         BufferedMcpStdioReader reader,
         CancellationToken cancellationToken)
     {
         string? line = await reader.ReadLineUtf8Async(cancellationToken);
+        if (reader.ConsumeLastLineOversized())
+        {
+            return (string.Empty, false, true);
+        }
+
         if (line is null)
         {
-            return (null, false);
+            return (null, false, false);
         }
 
         if ((line = line.TrimStart('\uFEFF')).StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
@@ -238,12 +284,17 @@ public static partial class DeskCueAgentCliEntry
             string lenStr = line["Content-Length:".Length..].Trim();
             if (!int.TryParse(lenStr, out int byteLength) || byteLength < 0 || byteLength > 16 * 1024 * 1024)
             {
-                return (string.Empty, true);
+                return (string.Empty, true, false);
             }
 
             while (true)
             {
                 string? headerLine = await reader.ReadLineUtf8Async(cancellationToken);
+                if (reader.ConsumeLastLineOversized())
+                {
+                    return (string.Empty, true, true);
+                }
+
                 if (headerLine is null || headerLine.Length == 0)
                 {
                     break;
@@ -251,10 +302,10 @@ public static partial class DeskCueAgentCliEntry
             }
 
             string payloadJson = await reader.ReadExactUtf8BytesAsync(byteLength, cancellationToken);
-            return (payloadJson, true);
+            return (payloadJson, true, false);
         }
 
-        return (line, false);
+        return (line, false, false);
     }
 
     public sealed record McpToolSummary(string Name, string DescriptionKey, string FallbackDescription);
@@ -263,12 +314,14 @@ public static partial class DeskCueAgentCliEntry
     [
         new("deskcue_get_widget_spec", "CustomWidget.AgentHub.Tool.GetSpec", "Read SKILL.md specification & JSON Schema"),
         new("deskcue_get_capability_spec", "CustomWidget.AgentHub.Tool.GetCapabilitySpec", "Search or inspect atomic capability contracts & API Reference"),
-        new("deskcue_get_studio_context", "CustomWidget.AgentHub.Tool.GetStudioContext", "Read live Widget Workshop context, selected node & draft manifest"),
+        new("deskcue_get_studio_context", "CustomWidget.AgentHub.Tool.GetStudioContext", "Read live Widget Workshop context, selected node, referenceImages & draft manifest"),
         new("deskcue_list_widgets", "CustomWidget.AgentHub.Tool.ListWidgets", "List live desktop widgets & workspace directories"),
         new("deskcue_validate_manifest", "CustomWidget.AgentHub.Tool.Validate", "Validate manifest.json syntax, nodes & bindings"),
         new("deskcue_upsert_widget", "CustomWidget.AgentHub.Tool.Upsert", "Validate and stage a widget (desktop unchanged); commit only after user confirmation"),
         new("deskcue_capture_widget_preview", "CustomWidget.AgentHub.Tool.Capture", "Capture real WinUI 3 PNG screenshot (Dark/Light)"),
-        new("deskcue_push_widget_data", "CustomWidget.AgentHub.Tool.PushData", "Push real-time state & events to desktop widgets")
+        new("deskcue_push_widget_data", "CustomWidget.AgentHub.Tool.PushData", "Push real-time state & events to desktop widgets"),
+        .. PersonalTools.All.Select(tool => new McpToolSummary(tool.Name, tool.Key, tool.Description)),
+        new("deskcue_test_widget", "CustomWidget.AgentHub.Tool.TestWidget", "Inspect native layout and test isolated widget actions")
     ];
 
     public static async Task<string?> HandleMcpRpcMessageAsync(
@@ -496,10 +549,47 @@ public static partial class DeskCueAgentCliEntry
         writer.WriteString("type", "string");
         writer.WriteStartArray("enum");
         writer.WriteStringValue("compact");
+        writer.WriteStringValue("design");
+        writer.WriteStringValue("plan");
+        writer.WriteStringValue("composition");
+        writer.WriteStringValue("reference");
+        writer.WriteStringValue("market");
+        writer.WriteStringValue("remix");
         writer.WriteStringValue("full");
         writer.WriteEndArray();
-        writer.WriteString("description", "Optional verbosity: 'compact' (default) returns Tier-0 capability & component directory + capabilityId slugs (~2 KB); 'full' includes the complete SKILL.md.");
+        writer.WriteString("description", "Optional verbosity: 'compact' (default) returns Tier-0 capability & component directory + capabilityId slugs (~2 KB); 'design' returns WinUI tokens and an example; 'full' includes the complete SKILL.md.");
         writer.WriteEndObject();
+        foreach (string key in new[]{"templateId","category","query","widgetId","extraWidgetId","mergeUpdate"})
+        {
+            writer.WriteStartObject(key);
+            writer.WriteString("type",key=="mergeUpdate"?"boolean":"string");
+            writer.WriteString("description",key switch
+            {
+                "templateId"=>"market: template to fork, omit to browse. remix: optional template to combine with widgetId.",
+                "category" or "query"=>"market: filter by category or search term.",
+                "widgetId"=>"remix: existing widget to fork or update.",
+                "extraWidgetId"=>"remix: combine a second local declarative widget.",
+                _=>"remix: three-way merge the latest official release, preserving user edits."
+            });
+            writer.WriteEndObject();
+        }
+        foreach (string key in new[]{"referenceId","referenceBase64"})
+        {
+            writer.WriteStartObject(key);
+            writer.WriteString("type","string");
+            writer.WriteString("description","detail=reference: a Studio attachment ID or an encoded PNG/JPEG up to 800 KiB.");
+            writer.WriteEndObject();
+        }
+        writer.WriteStartObject("request");
+        writer.WriteString("type","string");
+        writer.WriteString("description","Task description for detail=plan. Use detail=composition for component, formula and event examples.");
+        writer.WriteEndObject();
+        foreach (string key in new[] {"width","height","editing"})
+        {
+            writer.WriteStartObject(key);
+            writer.WriteString("type",key == "editing" ? "boolean" : "integer");
+            writer.WriteEndObject();
+        }
         writer.WriteStartObject("includeSchema");
         writer.WriteString("type", "boolean");
         writer.WriteString("description", "Include full Draft 2020-12 JSON Schema in addition to the specification.");
@@ -549,15 +639,19 @@ public static partial class DeskCueAgentCliEntry
         // 1c. deskcue_get_studio_context
         writer.WriteStartObject();
         writer.WriteString("name", "deskcue_get_studio_context");
-        writer.WriteString("description", "Read live Widget Workshop (Studio) context when collaborating with the user: whether Workshop is open, active widgetId/name, user-selected target node path, capsule vs expanded viewport focus, pinned capabilities, design brief, active draft manifest.json, and pending stageIds.");
+        writer.WriteString("description", "Read live Widget Workshop (Studio) context when collaborating with the user: whether Workshop is open, active widgetId/name, user-selected target node path, capsule vs expanded viewport focus, pinned capabilities, workPlan (verifiedSteps, attempts and pending work), design brief and user locks (locked), pasted/recent referenceImages (id, path, mimeType, width, height, displayName), active draft manifest.json, and pending stageIds.");
         writer.WritePropertyName("inputSchema");
         writer.WriteStartObject();
         writer.WriteString("type", "object");
         writer.WriteBoolean("additionalProperties", false);
         writer.WriteStartObject("properties");
+        writer.WriteStartObject("stageId");
+        writer.WriteString("type", "string");
+        writer.WriteString("description", "Optional pending stage to inspect with its previewReview.");
+        writer.WriteEndObject();
         writer.WriteStartObject("includeManifest");
         writer.WriteString("type", "boolean");
-        writer.WriteString("description", "Defaults to true. Set false to inspect Workshop metadata, selectedNode, and pendingStages without the full draft manifestJson.");
+        writer.WriteString("description", "Defaults to true. Set false to inspect Workshop metadata, selectedNode, referenceImages, and pendingStages without the full draft manifestJson.");
         writer.WriteEndObject();
         writer.WriteEndObject();
         writer.WriteEndObject();
@@ -567,7 +661,7 @@ public static partial class DeskCueAgentCliEntry
         // 2. deskcue_list_widgets
         writer.WriteStartObject();
         writer.WriteString("name", "deskcue_list_widgets");
-        writer.WriteString("description", "List all Custom Widgets in DeskCue (widgetId, name, icon, workspace directory, manifest.json path), or pass 'widgetId' to inspect one widget's full manifest.json and live runtime state (including sourceStatus/sourceError, displayMode, collectionCounts, and sampleItems).");
+        writer.WriteString("description", "List all Custom Widgets in DeskCue (widgetId, name, icon, workspace directory, manifest.json path), or pass 'widgetId' to inspect one widget's full manifest.json and live runtime state (including sourceStatus/sourceError, displayMode, collectionCounts, and sampleItems). Read performance for script/timer/rebuild costs and process-wide CPU/memory deltas (repeat after 5-120s).");
         writer.WritePropertyName("inputSchema");
         writer.WriteStartObject();
         writer.WriteString("type", "object");
@@ -602,6 +696,18 @@ public static partial class DeskCueAgentCliEntry
         writer.WriteString("type", "string");
         writer.WriteString("description", "Optional ES2023 logic.js sidecar module to compile and dry-run in QuickJS along with manifestJson.");
         writer.WriteEndObject();
+        writer.WriteStartObject("requiredIds");
+        writer.WriteString("type", "array");
+        writer.WriteString("description", "Exact element IDs the user or a test expects to be reachable.");
+        writer.WriteNumber("maxItems",32);
+        writer.WriteStartObject("items");
+        writer.WriteString("type","string");
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+        writer.WriteStartObject("sampleData");
+        writer.WriteString("type", "object");
+        writer.WriteString("description", "Optional preview-only {collections:{rows:[...]},state:{...}} to diagnose incorrect table field bindings.");
+        writer.WriteEndObject();
         writer.WriteStartObject("locales");
         writer.WriteString("type", "object");
         writer.WriteString("description", "Optional per-locale dictionary map { 'en-US': { 'key': 'value' }, 'zh-CN': { ... } } to validate.");
@@ -615,7 +721,7 @@ public static partial class DeskCueAgentCliEntry
         writer.WriteStartObject();
         writer.WriteString("name", "deskcue_upsert_widget");
         writer.WriteString("description",
-            "Validate and STAGE a DeskCue Custom Widget. By default (commit=false) this requires manifestJson, creates a pending stage (desktop unchanged), and returns a stageId. " +
+            "Validate and STAGE a DeskCue Custom Widget. By default this stages a manifest or incremental edits and returns stageId. Use baseStageId to continue an uncommitted draft; use get_studio_context(stageId, includeManifest:false) for scoped preview evidence. " +
             "Ask the user to confirm, then call again with commit=true and the same stageId (manifestJson is optional on commit; when omitted, the staged bundle is committed directly). " +
             "Pass an explicit widgetId when updating an existing widget.");
         writer.WritePropertyName("inputSchema");
@@ -630,6 +736,11 @@ public static partial class DeskCueAgentCliEntry
         writer.WriteStartObject("manifestJson");
         writer.WriteString("type", "string");
         writer.WriteString("description", "Valid canonical schemaVersion 1 Flat Element Graph manifest.json ('root' + 'elements' + 'popovers[*].root', semantic icon names). Required when creating or staging without incremental edits; optional when patching an existing widget with upsertElements/removeElements/patchRoot/removeRootKeys/scriptHunks or committing an existing stageId.");
+        writer.WriteEndObject();
+        writer.WriteStartObject("request");
+        writer.WriteString("type", "string");
+        writer.WriteString("description", "Original user request on stage only. For appearance-only edits supply baseStageId or widgetId. DeskCue keeps data and behavior from that revision.");
+        writer.WriteNumber("maxLength",6000);
         writer.WriteEndObject();
         writer.WriteStartObject("upsertElements");
         writer.WriteString("type", "object");
@@ -690,6 +801,14 @@ public static partial class DeskCueAgentCliEntry
         writer.WriteEndArray();
         writer.WriteString("description", "Optional per-locale dictionary map { 'en-US': { 'key': 'value' } } written to locales/<culture>.json (omit to keep existing, pass object to create/replace, pass null to remove).");
         writer.WriteEndObject();
+        writer.WriteStartObject("baseStageId");
+        writer.WriteString("type", "string");
+        writer.WriteString("description", "Stage a successor to this pending draft, inheriting its manifest and sidecars. Use the returned new stageId afterward.");
+        writer.WriteEndObject();
+        writer.WriteStartObject("baseRevision");
+        writer.WriteString("type", "string");
+        writer.WriteString("description", "With baseStageId: fingerprint of the current Workshop revision to patch, including manual edits. Read from get_studio_context.");
+        writer.WriteEndObject();
         writer.WriteStartObject("stageId");
         writer.WriteString("type", "string");
         writer.WriteString("description", "Required when commit=true: the stageId returned by the preceding staged call. Reusing a committed stageId is idempotent.");
@@ -734,6 +853,19 @@ public static partial class DeskCueAgentCliEntry
         writer.WriteStringValue("light");
         writer.WriteEndArray();
         writer.WriteString("description", "Optional theme override ('dark' or 'light').");
+        writer.WriteEndObject();
+        foreach (var (axis, min, max) in new[] { ("width", 200, 640), ("height", 64, 900) })
+        {
+            writer.WriteStartObject(axis);
+            writer.WriteString("type", "integer");
+            writer.WriteNumber("minimum", min);
+            writer.WriteNumber("maximum", max);
+            writer.WriteString("description", "Override expanded stage preview size (DIP) only. Requires stageId. Does not resize the desktop widget.");
+            writer.WriteEndObject();
+        }
+        writer.WriteStartObject("sampleData");
+        writer.WriteString("type", "object");
+        writer.WriteString("description", "Optional stage-only preview state and collections. Never committed.");
         writer.WriteEndObject();
         writer.WriteStartObject("mode");
         writer.WriteString("type", "string");
@@ -791,6 +923,22 @@ public static partial class DeskCueAgentCliEntry
         WriteToolAnnotations(writer, readOnlyHint: false, destructiveHint: false, idempotentHint: false);
         writer.WriteEndObject();
 
+        WritePersonalTools(writer);
+        writer.WriteStartObject();
+        writer.WriteString("name", "deskcue_test_widget");
+        writer.WriteString("description", "Test an uncommitted stageId. " + WidgetPreviewPlan.Description);
+        writer.WriteStartObject("inputSchema");
+        writer.WriteString("type", "object");
+        writer.WriteBoolean("additionalProperties", false);
+        writer.WriteStartArray("required");
+        writer.WriteStringValue("stageId");
+        writer.WriteEndArray();
+        writer.WriteStartObject("properties");
+        WidgetPreviewPlan.WriteProperties(writer, mcp: true);
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+        WriteToolAnnotations(writer, readOnlyHint: true, destructiveHint: false, idempotentHint: true);
+        writer.WriteEndObject();
         writer.WriteEndArray();
     }
 
@@ -813,6 +961,27 @@ public static partial class DeskCueAgentCliEntry
             ? aEl
             : default;
 
+        if (PersonalTools.ByName(toolName) is { } tool)
+        {
+            if (p.EnumerateObject().Count(item => item.NameEquals("name")) != 1 ||
+                p.EnumerateObject().Count(item => item.NameEquals("arguments")) > 1 ||
+                (p.TryGetProperty("arguments", out var supplied) && supplied.ValueKind != JsonValueKind.Object))
+                return BuildMcpTextToolResult(idEl, "Unsupported tool arguments.", isError: true);
+            if (argsEl.ValueKind == JsonValueKind.Object)
+            {
+                try { PersonalTools.Validate(tool, argsEl); }
+                catch (ArgumentException error) { return BuildMcpTextToolResult(idEl, error.Message, isError: true); }
+            }
+            string? reply = await SendToBridgeEnsuringAppAsync(w =>
+            {
+                w.WriteString("op", tool.Op);
+                if (argsEl.ValueKind == JsonValueKind.Object)
+                    foreach (var arg in argsEl.EnumerateObject()) arg.WriteTo(w);
+            }, pipeNameOverride, false, cancellationToken, directBridgeSender);
+            return reply is null ? BuildMcpTextToolResult(idEl, "DeskCue desktop host is not running.", isError: true)
+                : BuildMcpBridgeResult(idEl, reply);
+        }
+
         switch (toolName)
         {
             case "deskcue_get_widget_spec":
@@ -826,26 +995,89 @@ public static partial class DeskCueAgentCliEntry
                                 !string.IsNullOrWhiteSpace(detEl.GetString())
                     ? detEl.GetString()!.Trim()
                     : "compact";
+                if (detail is "market" or "remix")
+                {
+                    string? response = await SendToBridgeEnsuringAppAsync(w =>
+                    {
+                        w.WriteString("op",detail);
+                        foreach (string key in new[]{"templateId","category","query","widgetId","extraWidgetId","mergeUpdate"})
+                            if (argsEl.TryGetProperty(key,out var field))
+                            {
+                                w.WritePropertyName(key);
+                                field.WriteTo(w);
+                            }
+                    },pipeNameOverride,false,cancellationToken,directBridgeSender);
+                    return response is null ? BuildMcpTextToolResult(idEl,"Desktop host unavailable.",true) : BuildMcpBridgeResult(idEl,response);
+                }
+                if (detail == "reference")
+                {
+                    string? reply = await SendToBridgeEnsuringAppAsync(w =>
+                    {
+                        w.WriteString("op","analyze_reference");
+                        foreach (string key in new[]{"referenceId","referenceBase64"})
+                            if (argsEl.TryGetProperty(key,out var value))
+                            {
+                                w.WritePropertyName(key);
+                                value.WriteTo(w);
+                            }
+                    },pipeNameOverride,false,cancellationToken,directBridgeSender);
+                    return reply is null ? BuildMcpTextToolResult(idEl,"Desktop host unavailable.",true) : BuildMcpBridgeResult(idEl,reply);
+                }
+                if (detail == "plan")
+                {
+                    int w = argsEl.TryGetProperty("width",out var wp) && wp.ValueKind == JsonValueKind.Number && wp.TryGetInt32(out var width) ? Math.Clamp(width,200,1200) : 280;
+                    int h = argsEl.TryGetProperty("height",out var hp) && hp.ValueKind == JsonValueKind.Number && hp.TryGetInt32(out var height) ? Math.Clamp(height,80,1200) : 400;
+                    string? request = argsEl.TryGetProperty("request",out var input) && input.ValueKind == JsonValueKind.String ? input.GetString() : null;
+                    return BuildMcpTextToolResult(idEl,WidgetVisualPlanner.Brief(request,w,h,
+                        argsEl.TryGetProperty("editing",out var editing) && editing.ValueKind == JsonValueKind.True).ToJsonString(),isError:false);
+                }
+                if (detail == "composition")
+                    return BuildMcpTextToolResult(idEl,WidgetCompositionGuide.Lookup(detail)! +
+                        (includeSchema ? "\n" + CustomWidgetTemplates.ManifestJsonSchema : ""),isError:false);
+                if (detail == "design")
+                    return BuildMcpTextToolResult(idEl, CustomWidgetDesign.Guide +
+                        (includeSchema ? "\n" + CustomWidgetTemplates.ManifestJsonSchema : ""), isError:false);
                 bool isCompact = !string.Equals(detail, "full", StringComparison.OrdinalIgnoreCase);
 
                 var sb = new StringBuilder();
-                sb.AppendLine($"DeskCue Version: {CustomWidgetAgentConnectorService.GetAppVersionString()} (Manifest Schema v1)");
+                string mcpVersion = CustomWidgetAgentConnectorService.GetAppVersionString();
+                string? ping = await SendToBridgeEnsuringAppAsync(w => w.WriteString("op", "ping"), pipeNameOverride,
+                    autoLaunchAppIfOffline: false, cancellationToken, directBridgeSender);
+                string? hostVersion = null;
+                int? hostContract = null;
+                if (ping is not null)
+                {
+                    using var response = JsonDocument.Parse(ping);
+                    if (response.RootElement.TryGetProperty("result", out var result))
+                    {
+                        if (result.TryGetProperty("appVersion", out var version)) hostVersion = version.GetString();
+                        if (result.TryGetProperty("mcpContractVersion", out var contract) && contract.TryGetInt32(out int value))
+                            hostContract = value;
+                    }
+                }
+                sb.AppendLine($"Specification source: local MCP {mcpVersion}; MCP contract {DeskCueAgentBridgeServer.McpContractVersion}; manifest schema 1.");
+                sb.AppendLine($"Desktop host: {hostVersion ?? "unavailable"}; host MCP contract: {hostContract?.ToString() ?? "unknown"}.");
+                if (hostVersion is not null && (hostVersion != mcpVersion || hostContract != DeskCueAgentBridgeServer.McpContractVersion))
+                    sb.AppendLine("Version mismatch or legacy host: validate against the running host; reconnect matching builds before using newer operations.");
                 sb.AppendLine($"Widgets Workspace Root: {CustomWidgetDataStore.GetWidgetsRootDirectory()}");
                 sb.AppendLine($"Active DeskCue UI Locale: {LocalizationService.ResolvePersistedOrAmbientCultureName()}");
                 sb.AppendLine();
-                sb.AppendLine(CustomWidgetCapabilityRegistry.BuildTier0DirectoryPromptBlock());
+                if (!isCompact) sb.AppendLine(CustomWidgetCapabilityRegistry.BuildTier0DirectoryPromptBlock());
                 sb.AppendLine();
                 if (isCompact)
                 {
+                    sb.AppendLine("Use schemaVersion 1. " + CustomWidgetDesign.Core);
+                    sb.AppendLine("Nodes: " + string.Join(" ", CustomWidgetManifestParser.AllSupportedNodeTypes.Order(StringComparer.Ordinal)));
+                    sb.AppendLine("Grid/Stack: collapseBelow DIP. deskcue_test_widget: tests, refine=true. Component, computed, events: detail=composition.");
+                    sb.AppendLine("Questions: answer in chat. Design options: compare in chat. Stage only requested edits.");
+                    sb.AppendLine("Refine via baseStageId. deskcue_get_studio_context(stageId): previewReview.");
                     sb.Append("- Available `capabilityId` slugs (")
                       .Append(CustomWidgetCapabilityRegistry.All.Count)
                       .Append("): ")
-                      .AppendLine(string.Join(", ", CustomWidgetCapabilityRegistry.All.Select(static c => $"`{c.Id}`")));
+                      .AppendLine(string.Join(", ", CustomWidgetCapabilityRegistry.All.Select(static c => c.Id)));
                     sb.AppendLine();
-                    sb.AppendLine("## Stage-by-Default & On-Demand Capabilities");
-                    sb.AppendLine("- Call `deskcue_get_capability_spec` (`capabilityId` or `query`) for Golden JSON snippets of any capability above, or call `deskcue_get_widget_spec` with `detail: \"full\"` for the complete SKILL.md.");
-                    sb.AppendLine("- Call `deskcue_get_studio_context` to inspect any open Widget Workshop draft, selected node path, or pending stages.");
-                    sb.AppendLine("- Validate via `deskcue_validate_manifest`, then call `deskcue_upsert_widget` (STAGE-BY-DEFAULT: returns `stageId`, desktop unchanged). Only pass `commit: true` with the same `stageId` (`manifestJson` optional) after explicit user confirmation.");
+                    sb.AppendLine("deskcue_get_capability_spec: query or capabilityId. Widget spec detail=plan/design/reference/full.");
+                    sb.AppendLine("deskcue_validate_manifest, then deskcue_upsert_widget (STAGE-BY-DEFAULT). Only commit: true with same stageId after explicit user confirmation.");
                 }
                 else
                 {
@@ -865,13 +1097,21 @@ public static partial class DeskCueAgentCliEntry
 
             case "deskcue_get_studio_context":
             {
+                string? requestedStage = null;
+                if (argsEl.ValueKind == JsonValueKind.Object && argsEl.TryGetProperty("stageId", out var sid))
+                {
+                    if (sid.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(sid.GetString()))
+                        return BuildMcpTextToolResult(idEl, "stageId must be a non-empty string.", isError: true);
+                    requestedStage = sid.GetString();
+                }
                 bool includeManifest = argsEl.ValueKind != JsonValueKind.Object ||
                                        !argsEl.TryGetProperty("includeManifest", out JsonElement incManifestEl) ||
                                        incManifestEl.ValueKind != JsonValueKind.False;
                 string? bridgeResp = await SendToBridgeEnsuringAppAsync(
                     w =>
                     {
-                        w.WriteString("op", "studio_context");
+                        w.WriteString("op", requestedStage is null ? "studio_context" : "stage_context");
+                        if (requestedStage is not null) w.WriteString("stageId", requestedStage);
                         w.WriteBoolean("includeManifest", includeManifest);
                     },
                     pipeNameOverride,
@@ -884,7 +1124,8 @@ public static partial class DeskCueAgentCliEntry
                     return BuildMcpBridgeResult(idEl, bridgeResp);
                 }
 
-                return BuildMcpTextToolResult(idEl, BuildOfflineStudioContextJson(), isError: false);
+                return requestedStage is null ? BuildMcpTextToolResult(idEl, BuildOfflineStudioContextJson(), isError: false)
+                    : BuildMcpTextToolResult(idEl, "Desktop host unavailable; stage review unavailable.", isError: true);
             }
 
             case "deskcue_get_capability_spec":
@@ -938,13 +1179,18 @@ public static partial class DeskCueAgentCliEntry
                     }
                 }
 
+                IReadOnlyList<string> requiredIds;
+                try { requiredIds = WidgetElementRequirements.ParseArgument(argsEl); }
+                catch (ArgumentException ex) { return BuildMcpTextToolResult(idEl, ex.Message, isError:true); }
                 string reportJson = DeskCueAgentBridgeServer.BuildValidationReportJson(
                     manifestJson,
                     logicJs,
                     locales,
                     extraDiagnostics: null,
                     indented: true,
-                    out bool isValid);
+                    out bool isValid,
+                    argsEl.ValueKind == JsonValueKind.Object && argsEl.TryGetProperty("sampleData", out var sample)
+                        ? sample.GetRawText() : null, requiredIds);
                 return BuildMcpTextToolResult(idEl, reportJson, isError: !isValid);
             }
 
@@ -1052,7 +1298,22 @@ public static partial class DeskCueAgentCliEntry
                                       shUp.ValueKind == JsonValueKind.Array &&
                                       shUp.GetArrayLength() > 0;
 
-                if (!commit && !hasManifestJson && !hasFlatManifestEdits && !hasScriptHunks)
+                if (argsEl.ValueKind == JsonValueKind.Object &&
+                    ((argsEl.TryGetProperty("baseStageId", out var stageArg) && (stageArg.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(stageArg.GetString()))) ||
+                     (argsEl.TryGetProperty("baseRevision", out var revisionArg) && (revisionArg.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(revisionArg.GetString())))))
+                    return BuildMcpTextToolResult(idEl, "Draft identifiers must be non-empty strings.", isError: true);
+                string? originalRequest=null;
+                if (argsEl.ValueKind==JsonValueKind.Object && argsEl.TryGetProperty("request",out var userRequest))
+                {
+                    if (commit || userRequest.ValueKind!=JsonValueKind.String || userRequest.GetString() is not { Length:>0 and <=6000 } words)
+                        return BuildMcpTextToolResult(idEl,"Pass request only while staging, as 1-6000 characters.",isError:true);
+                    originalRequest=words;
+                }
+                string? baseStageId = argsEl.ValueKind == JsonValueKind.Object && argsEl.TryGetProperty("baseStageId", out var bs) ? bs.GetString() : null;
+                string? baseRevision = argsEl.ValueKind == JsonValueKind.Object && argsEl.TryGetProperty("baseRevision", out var rv) ? rv.GetString() : null;
+                if ((baseStageId is not null && (commit || stageId is not null)) || (baseRevision is not null && baseStageId is null))
+                    return BuildMcpTextToolResult(idEl, "baseStageId is for staging only; baseRevision requires baseStageId.", isError: true);
+                if (!commit && !hasManifestJson && !hasFlatManifestEdits && !hasScriptHunks && !(baseStageId is not null && (argsEl.TryGetProperty("logicJs", out _) || argsEl.TryGetProperty("locales", out _))))
                 {
                     return BuildMcpTextToolResult(
                         idEl,
@@ -1080,7 +1341,10 @@ public static partial class DeskCueAgentCliEntry
                 string? bridgeResp = await SendToBridgeEnsuringAppAsync(
                     w =>
                     {
-                        w.WriteString("op", "upsert");
+                        w.WriteString("op", baseStageId is null ? "upsert" : "restage");
+                        if (originalRequest is not null) w.WriteString("request",originalRequest);
+                        if (baseStageId is not null) w.WriteString("baseStageId", baseStageId);
+                        if (baseRevision is not null) w.WriteString("baseRevision", baseRevision);
                         if (!string.IsNullOrWhiteSpace(widgetId))
                         {
                             w.WriteString("widgetId", widgetId);
@@ -1131,7 +1395,7 @@ public static partial class DeskCueAgentCliEntry
                                 locUp.WriteTo(w);
                             }
                         }
-                        if (hasResize || !commit)
+                        if (hasResize || (!commit && baseStageId is null))
                         {
                             w.WriteBoolean("resizeToDefault", resize);
                         }
@@ -1195,6 +1459,14 @@ public static partial class DeskCueAgentCliEntry
                     {
                         w.WriteString("op", "capture_preview");
                         w.WriteString("widgetId", widgetId);
+                        foreach (string key in new[] { "width", "height", "sampleData" })
+                        {
+                            if (argsEl.ValueKind == JsonValueKind.Object && argsEl.TryGetProperty(key, out var extra))
+                            {
+                                w.WritePropertyName(key);
+                                extra.WriteTo(w);
+                            }
+                        }
                         if (!string.IsNullOrWhiteSpace(stageId))
                         {
                             w.WriteString("stageId", stageId);
@@ -1267,6 +1539,24 @@ public static partial class DeskCueAgentCliEntry
                     writer.WriteEndObject();
                     writer.WriteEndArray();
                 });
+            }
+
+            case "deskcue_test_widget":
+            {
+                if (argsEl.ValueKind != JsonValueKind.Object ||
+                    !argsEl.TryGetProperty("stageId", out var stage) || stage.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(stage.GetString()))
+                    return BuildMcpTextToolResult(idEl, "A pending stageId is required.", isError: true);
+                if (argsEl.EnumerateObject().Any(p => p.Name is not ("stageId" or "width" or "height" or "theme" or
+                    "sampleData" or "focusId" or "repair" or "reviewMatrix" or "refine" or "revision" or "steps" or "autoTest" or "request" or "designs" or "editor" or "referenceId" or "referenceBase64")))
+                    return BuildMcpTextToolResult(idEl, "Unknown preview option.", isError: true);
+                string? reply = await SendToBridgeEnsuringAppAsync(w =>
+                {
+                    w.WriteString("op", "test_widget");
+                    foreach (var arg in argsEl.EnumerateObject()) arg.WriteTo(w);
+                }, pipeNameOverride, false, cancellationToken, directBridgeSender);
+                return reply is null ? BuildMcpTextToolResult(idEl, "The desktop host is unavailable.", isError: true)
+                    : BuildMcpBridgeResult(idEl, reply);
             }
 
             case "deskcue_push_widget_data":
@@ -1347,33 +1637,30 @@ public static partial class DeskCueAgentCliEntry
         {
             string? exePath = CustomWidgetAgentConnectorService.ResolveAutoLaunchExecutablePath();
             bool launched = false;
-            using (ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope())
+            if (!string.IsNullOrWhiteSpace(exePath))
             {
-                if (!string.IsNullOrWhiteSpace(exePath))
+                var psi = new ProcessStartInfo
                 {
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = exePath,
-                        Arguments = "--startup",
-                        WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
-                        UseShellExecute = false
-                    };
-                    psi.Environment.Remove("ELECTRON_RUN_AS_NODE");
-                    psi.Environment.Remove("__COMPAT_LAYER");
-                    Process.Start(psi);
-                    launched = true;
-                }
-                else if (AppDistributionService.Current.IsPackaged ||
-                         AppDistributionService.Current.IsMicrosoftStore)
+                    FileName = exePath,
+                    Arguments = "--startup",
+                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
+                    UseShellExecute = false
+                };
+                psi.Environment.Remove("ELECTRON_RUN_AS_NODE");
+                psi.Environment.Remove("__COMPAT_LAYER");
+                Process.Start(psi);
+                launched = true;
+            }
+            else if (AppDistributionService.Current.IsPackaged ||
+                     AppDistributionService.Current.IsMicrosoftStore)
+            {
+                // Fallback when Windows AppExecutionAlias is disabled: activate via registered protocol.
+                Process.Start(new ProcessStartInfo
                 {
-                    // Fallback when Windows AppExecutionAlias is disabled: activate via registered protocol.
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "deskcue://startup",
-                        UseShellExecute = true
-                    });
-                    launched = true;
-                }
+                    FileName = "deskcue://startup",
+                    UseShellExecute = true
+                });
+                launched = true;
             }
 
             if (launched)
@@ -1411,6 +1698,26 @@ public static partial class DeskCueAgentCliEntry
             w.WriteBoolean("ok", true);
             DeskCueAgentBridgeServer.WriteCommonStudioContextHeader(w, hostOnline: false, activeCulture: null);
             w.WriteBoolean("isOpen", false);
+
+            IReadOnlyList<StudioReferenceImageAttachment> offlineImages =
+                CustomWidgetAgentConnectorService.ReadPersistedDraftReferenceImages();
+            if (offlineImages.Count > 0)
+            {
+                w.WriteStartArray("referenceImages");
+                foreach (StudioReferenceImageAttachment img in offlineImages)
+                {
+                    w.WriteStartObject();
+                    w.WriteString("id", img.Id);
+                    w.WriteString("path", img.FullFilePath!);
+                    w.WriteString("mimeType", img.MimeType);
+                    w.WriteNumber("width", img.Width);
+                    w.WriteNumber("height", img.Height);
+                    w.WriteString("displayName", !string.IsNullOrWhiteSpace(img.DisplayName) ? img.DisplayName : img.FileName);
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
+            }
+
             w.WriteEndObject();
         }
 
@@ -1427,6 +1734,8 @@ public static partial class DeskCueAgentCliEntry
         isError = false;
         bool wantZh = !string.IsNullOrWhiteSpace(language) &&
                       CustomWidgetRemotePromptService.IsChineseCulture(language);
+        if (!fullRef && WidgetCompositionGuide.Lookup(query) is string composition) return composition;
+        if (!fullRef && CustomWidgetDesign.IsDesignQuery(query)) return CustomWidgetDesign.Guide;
         if (fullRef)
         {
             return CustomWidgetCapabilityRegistry.GenerateApiReferenceMarkdown(isChinese: wantZh);
@@ -1444,14 +1753,40 @@ public static partial class DeskCueAgentCliEntry
             }
 
             sb.AppendLine(CustomWidgetCapabilityRegistry.FormatSelectedCapsulesPromptBlock(expanded, []));
+            if (expanded.Any(x => x.Id == WidgetAuthoringRecipes.TableId))
+                sb.AppendLine("Runnable Table example:\n```json\n" + WidgetAuthoringRecipes.Get("project") + "\n```");
             return sb.ToString();
         }
 
         if (!string.IsNullOrWhiteSpace(query))
         {
+            var goal=WidgetCreationIntent.Read(query);
+            if (goal.Native.Keypad) return CustomWidgetScriptEngine.ActionContract+"\n"+WidgetKeypadLayout.Guide;
+            if (goal.AppearanceOnly) return goal.Guidance(editing:true);
+            if (goal.PreferLocalPrimitives(query) && WidgetAuthoringRecipes.NodeName(query) is null &&
+                (query.Length>12 || WidgetAuthoringRecipes.Choose(query) is null) && !goal.AppearanceOnly)
+                return goal.PrimitiveHint()+"\n"+goal.Guidance(editing:false);
+            string? recipe = WidgetAuthoringRecipes.Choose(query);
+            string? node = WidgetAuthoringRecipes.NodeName(query);
+            if (node is not null) sb.AppendLine(WidgetAuthoringRecipes.NodeHint(node));
+            if (recipe is not null)
+            {
+                sb.AppendLine(WidgetAuthoringRecipes.Guide(recipe));
+                if (recipe != "schedule")
+                {
+                    sb.AppendLine("Modules: data-charts-and-tables + collections-lists. Use maxItems to bound local storage. Keep preview-only samples out of seedItems.");
+                    return sb.ToString();
+                }
+            }
             IReadOnlyList<CustomWidgetCapabilitySpec> matches = CustomWidgetCapabilityRegistry.Search(query).Take(5).ToList();
             if (matches.Count == 0)
             {
+                if (sb.Length > 0) return sb.ToString();
+                if (query.Any(char.IsWhiteSpace) || query.Any(char.IsPunctuation))
+                {
+                    if (goal.SuggestByShape(query))
+                        return WidgetNativeAuthoring.ByShape;
+                }
                 sb.AppendLine($"No capability matched '{query}'. Showing Tier-0 capability directory:");
                 sb.AppendLine();
                 sb.AppendLine(CustomWidgetCapabilityRegistry.BuildTier0DirectoryPromptBlock());
@@ -1737,6 +2072,49 @@ public static partial class DeskCueAgentCliEntry
                 }
                 Console.WriteLine(resp);
                 return IsBridgeOk(resp) ? 0 : 1;
+            }
+
+            case "validate-market":
+            {
+                try
+                {
+                    string? file=GetFlagValue(args,"--file");
+                    if (file is null || new FileInfo(file).Length>WidgetMarketIndex.Limit)
+                        throw new InvalidDataException("Expected --file with a market index within 512 KiB.");
+                    string json=await File.ReadAllTextAsync(file);
+                    bool draft=args.Contains("--draft",StringComparer.Ordinal);
+                    using var document=JsonDocument.Parse(json,new JsonDocumentOptions { MaxDepth=12,AllowDuplicateProperties=false });
+                    var index=draft ? WidgetMarketIndex.ReadPayload(document.RootElement) : WidgetMarketIndex.Parse(json);
+                    string directory=Path.GetDirectoryName(Path.GetFullPath(file))!;
+                    foreach (var release in index.Releases)
+                    {
+                        string path=Path.Combine(directory,release.Path);
+                        if (new FileInfo(path).Length>4*1024*1024) throw new InvalidDataException("Package is too large.");
+                        await CustomWidgetRemoteCatalogService.ValidatePackageAsync(release,await File.ReadAllBytesAsync(path));
+                    }
+                    Console.WriteLine($"Validated {index.Releases.Count} packages, revision {index.Revision}. Mode: {(draft?"draft":"signed")}.");
+                    return 0;
+                }
+                catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
+            }
+
+            case "validate-catalog":
+            {
+                try
+                {
+                    string? file=GetFlagValue(args,"--file");
+                    if (file is null || !File.Exists(file) || new FileInfo(file).Length>512*1024)
+                        throw new InvalidDataException("Specify an existing --file no larger than 512 KiB.");
+                    bool draft=args.Contains("--draft",StringComparer.Ordinal);
+                    int count=CustomWidgetRemoteCatalogService.ValidatePublication(await File.ReadAllTextAsync(file),draft);
+                    Console.WriteLine($"Validated {count} entries. Mode: {(draft ? "draft" : "signed")}.");
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine(ex.Message);
+                    return 1;
+                }
             }
 
             case "validate":
@@ -2090,6 +2468,8 @@ Usage:
   DeskCue.exe widget schema                                Print manifest.schema.json
   DeskCue.exe widget list                                  List Custom Widgets
   DeskCue.exe widget get --id <id>                         Inspect widget manifest & state
+  DeskCue.exe widget validate-market --file <index.json> [--draft]   Verify local index and packages
+  DeskCue.exe widget validate-catalog --file <catalog.json> [--draft]   Check a local inline catalog
   DeskCue.exe widget validate --file <manifest.json>       Validate manifest with runtime hints
   DeskCue.exe widget create --file <manifest.json>         Validate and STAGE a widget (desktop unchanged, prints stageId)
   DeskCue.exe widget update --id <id> --file <manifest>    Validate and STAGE an update (desktop unchanged, prints stageId)

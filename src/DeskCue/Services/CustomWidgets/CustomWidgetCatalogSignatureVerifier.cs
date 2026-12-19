@@ -532,7 +532,7 @@ internal static class CustomWidgetCatalogSignatureVerifier
         }
     }
 
-    private static bool VerifyPreimageSignature(
+    internal static bool VerifyPreimageSignature(
         byte[] preimageBytes,
         string expectedSha256Hex,
         string signatureHex,

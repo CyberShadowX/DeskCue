@@ -151,6 +151,64 @@ internal sealed class AiProviderConfigFormController
         };
     }
 
+    public string TranslateWithFallback(string key, string zhFallback, string enFallback)
+    {
+        string value = _translate(key);
+        if (!string.IsNullOrWhiteSpace(value) && !string.Equals(value, key, StringComparison.Ordinal))
+        {
+            return value;
+        }
+
+        return DeskCueAiService.IsSimplifiedChineseRegion(_resolveCulture()) ? zhFallback : enFallback;
+    }
+
+    public string GetVisionSupportLabel() =>
+        TranslateWithFallback(
+            "CustomWidget.AiConfig.VisionSupportLabel",
+            "图片理解",
+            "Image Understanding");
+
+    public string GetVisionSupportDescription() =>
+        TranslateWithFallback(
+            "CustomWidget.AiConfig.VisionSupportDesc",
+            "保守白名单：仅内置视觉模型或接口声明支持看图的模型默认开启；自定义或新型号可在此手动开启。",
+            "Conservative whitelist: enabled by default only for built-in vision models or models advertising image input; manually enable here for custom or newer models.");
+
+    public void PopulateVisionSupportCombo(ComboBox visionCombo, AiVisionSupportMode mode)
+    {
+        visionCombo.Items.Clear();
+        visionCombo.Items.Add(new ComboBoxItem
+        {
+            Content = TranslateWithFallback(
+                "CustomWidget.AiConfig.VisionAuto",
+                "自动识别（白名单与接口探测）",
+                "Auto (Whitelist & API Detection)"),
+            Tag = "auto"
+        });
+        visionCombo.Items.Add(new ComboBoxItem
+        {
+            Content = TranslateWithFallback(
+                "CustomWidget.AiConfig.VisionSupported",
+                "支持图片理解（手动开启）",
+                "Supported (Force Enable)"),
+            Tag = "supported"
+        });
+        visionCombo.Items.Add(new ComboBoxItem
+        {
+            Content = TranslateWithFallback(
+                "CustomWidget.AiConfig.VisionUnsupported",
+                "不支持图片理解（手动关闭）",
+                "Unsupported (Force Disable)"),
+            Tag = "unsupported"
+        });
+        visionCombo.SelectedIndex = mode switch
+        {
+            AiVisionSupportMode.Supported => 1,
+            AiVisionSupportMode.Unsupported => 2,
+            _ => 0
+        };
+    }
+
     public string ResolveEndpointPlaceholder(CustomWidgetAiProviderPreset preset, AiProviderCredentialEntry? entry)
     {
         bool isGlobalDefault = string.Equals(entry?.Region, "global", StringComparison.OrdinalIgnoreCase) ||
@@ -186,14 +244,21 @@ internal sealed class AiProviderConfigFormController
     public static string ReadContextWindowWire(ComboBox contextCombo, string? fallbackWire = null) =>
         (contextCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? fallbackWire ?? "auto";
 
-    public AiProviderCredentialEntry SaveProviderSnapshot(
+    public static string ReadVisionSupportWire(ComboBox visionCombo, string? fallbackWire = null) =>
+        (visionCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? fallbackWire ?? "auto";
+
+    // Build a private draft. Listing models and testing the draft must not change the live route.
+    public AiProviderCredentialEntry BuildCandidate(
         string providerId,
         string rawApiKey,
         string rawEndpoint,
         string rawChosenModel,
         string rawThinkingWire,
         string rawContextWindowWire,
-        IReadOnlyList<string>? explicitFetchedModels = null)
+        IReadOnlyList<string>? explicitFetchedModels = null,
+        string? rawVisionSupportWire = null,
+        IReadOnlyList<string>? explicitDiscoveredVisionModels = null,
+        bool hasExplicitDiscoveredVisionModels = false)
     {
         CustomWidgetAiProviderPreset preset = DeskCueAiService.FindProviderPreset(providerId);
         AiProviderCredentialEntry? prev = CustomWidgetAiCredentialStore.Shared.Get(preset.Id);
@@ -211,9 +276,16 @@ internal sealed class AiProviderConfigFormController
         bool endpointChanged = prev is not null &&
                                !string.Equals(prevEffectiveUrl, nextEffectiveUrl, StringComparison.OrdinalIgnoreCase);
 
+        if (preset.RequiresApiKey && trimmedKey.Length == 0 && !string.IsNullOrEmpty(prev?.ApiKey) &&
+            CanReuseKey(prevEffectiveUrl, nextEffectiveUrl))
+            trimmedKey = prev.ApiKey;
+
         IReadOnlyList<string>? effectiveFetched = explicitFetchedModels is { Count: > 0 }
             ? CustomWidgetAiCredentialStore.NormalizeModelCatalog(explicitFetchedModels)
             : (endpointChanged ? null : prev?.FetchedModels);
+        IReadOnlyList<string>? effectiveDiscoveredVision = hasExplicitDiscoveredVisionModels || explicitDiscoveredVisionModels is not null
+            ? CustomWidgetAiCredentialStore.NormalizeModelCatalog(explicitDiscoveredVisionModels)
+            : (endpointChanged ? null : prev?.DiscoveredVisionModels);
 
         string fallbackModel = effectiveFetched is { Count: > 0 }
             ? effectiveFetched[0]
@@ -230,33 +302,51 @@ internal sealed class AiProviderConfigFormController
             newThinkingWire: rawThinkingWire,
             availableModels: effectiveFetched);
 
-        // Always enable when a non-empty API key is saved (or for keyless local providers),
-        // even if the provider entry was previously disabled.
-        bool enabledState = preset.RequiresApiKey
-            ? !string.IsNullOrWhiteSpace(trimmedKey)
-            : true;
-
-        var updated = new AiProviderCredentialEntry(
+        return new AiProviderCredentialEntry(
             ProviderId: preset.Id,
             ApiKey: trimmedKey,
             Region: prev?.Region ?? defaultRegion,
             PlanTier: prev?.PlanTier ?? "pro",
-            Enabled: enabledState,
+            Enabled: true,
             CustomEndpoint: customEndpoint,
             CustomModel: customModel,
             ThinkingMode: thinkingWire,
             FetchedModels: effectiveFetched,
             ContextWindowMode: DeskCueAiService.ToContextWindowWireValue(
-                DeskCueAiService.ParseContextWindowMode(rawContextWindowWire)));
-
-        CustomWidgetAiCredentialStore.Shared.Upsert(updated);
-        if (enabledState)
-        {
-            CustomWidgetStudioPreferencesStore.Shared.SetPreferredAiProviderId(preset.Id);
-        }
-
-        return updated;
+                DeskCueAiService.ParseContextWindowMode(rawContextWindowWire)),
+            VisionSupportMode: DeskCueAiService.ToVisionSupportWireValue(
+                DeskCueAiService.ParseVisionSupportMode(rawVisionSupportWire ?? prev?.VisionSupportMode)),
+            DiscoveredVisionModels: effectiveDiscoveredVision,
+            UserEnabledVisionModels: prev?.UserEnabledVisionModels);
     }
+
+    internal static bool SameInputs(AiProviderCredentialEntry left, AiProviderCredentialEntry right) =>
+        left.ProviderId == right.ProviderId && left.ApiKey == right.ApiKey && left.Region == right.Region &&
+        left.CustomEndpoint == right.CustomEndpoint && left.CustomModel == right.CustomModel &&
+        left.ThinkingMode == right.ThinkingMode && left.ContextWindowMode == right.ContextWindowMode &&
+        left.VisionSupportMode == right.VisionSupportMode;
+
+    internal static bool CanReuseKey(string previous, string next) =>
+        Uri.TryCreate(previous, UriKind.Absolute, out var saved) &&
+        Uri.TryCreate(next, UriKind.Absolute, out var proposed) &&
+        string.Equals(saved.GetLeftPart(UriPartial.Authority), proposed.GetLeftPart(UriPartial.Authority),
+            StringComparison.OrdinalIgnoreCase);
+
+    internal string? Validate(AiProviderCredentialEntry candidate)
+    {
+        var resolved = DeskCueAiService.ResolveCandidate(candidate);
+        if (string.IsNullOrEmpty(resolved.Endpoint))
+            return _translate("CustomWidget.AiHelp.Address");
+        if (resolved.Preset.RequiresApiKey && string.IsNullOrWhiteSpace(candidate.ApiKey))
+            return _translate(CustomWidgetAiCredentialStore.Shared.Get(candidate.ProviderId) is { ApiKey.Length: > 0 }
+                ? "CustomWidget.AiHelp.NewKey" : "CustomWidget.AiApi.Error.EnterApiKeyFirst");
+        return null;
+    }
+
+    internal static Task<AiModelListResult> FetchDraftModelsAsync(AiProviderCredentialEntry candidate, CancellationToken token) =>
+        DeskCueAiService.Shared.FetchAvailableModelsAsync(candidate.ProviderId,
+            endpointOverride: DeskCueAiService.ResolveCandidate(candidate).Endpoint,
+            apiKeyOverride: candidate.ApiKey, cancellationToken: token, persistDiscoveredModels: false);
 
     public static void ClearOrDisableProvider(string providerId)
     {
@@ -272,7 +362,8 @@ internal sealed class AiProviderConfigFormController
             {
                 Enabled = false,
                 ApiKey = string.Empty,
-                FetchedModels = null
+                FetchedModels = null,
+                DiscoveredVisionModels = null
             });
         }
     }
@@ -281,7 +372,7 @@ internal sealed class AiProviderConfigFormController
         _format("CustomWidget.AiConfig.TestSuccess", [result.LatencyMs, result.EffectiveModel]);
 
     public string FormatTestFailure(AiConnectionTestResult result) =>
-        result.ErrorMessage ?? _translate("CustomWidget.AiConfig.TestFailed");
+        $"{result.ErrorMessage ?? _translate("CustomWidget.AiConfig.TestFailed")} {_translate("CustomWidget.AiHelp.NotSaved")}";
 
     public string FormatFetchSuccess(int count) =>
         _format("CustomWidget.AiConfig.FetchModelsSuccess", [count]);

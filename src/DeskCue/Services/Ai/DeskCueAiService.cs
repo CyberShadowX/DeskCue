@@ -67,13 +67,262 @@ public sealed class DeskCueAiService
     public static string ToContextWindowWireValue(AiContextWindowMode mode) =>
         AiProviderCatalog.ToContextWindowWireValue(mode);
 
+    public static AiVisionSupportMode ParseVisionSupportMode(string? raw) =>
+        string.Equals(raw?.Trim(), "supported", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(raw?.Trim(), "enabled", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase)
+            ? AiVisionSupportMode.Supported
+            : (string.Equals(raw?.Trim(), "unsupported", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(raw?.Trim(), "disabled", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(raw?.Trim(), "false", StringComparison.OrdinalIgnoreCase)
+                ? AiVisionSupportMode.Unsupported
+                : AiVisionSupportMode.Auto);
+
+    public static string ToVisionSupportWireValue(AiVisionSupportMode mode) => mode switch
+    {
+        AiVisionSupportMode.Supported => "supported",
+        AiVisionSupportMode.Unsupported => "unsupported",
+        _ => "auto"
+    };
+
+    public static bool IsBuiltInVisionCapableModel(string? providerId, string? model) =>
+        AiProviderCatalog.IsBuiltInVisionCapableModel(providerId, model);
+
+    public AiVisionCapabilityResolution ResolveVisionCapability(
+        string providerId,
+        string? modelOverride = null,
+        string? endpointOverride = null)
+    {
+        CustomWidgetAiProviderPreset preset = AiProviderCatalog.FindProviderPreset(providerId);
+        AiProviderCredentialEntry? entry = _credentialStore.Get(preset.Id);
+
+        string storedEndpoint = AiProviderCatalog.ResolveConfiguredEndpointUrl(
+            preset,
+            entry?.Region,
+            entry?.CustomEndpoint);
+        string endpoint = string.IsNullOrWhiteSpace(endpointOverride)
+            ? storedEndpoint
+            : AiProviderCatalog.ResolveConfiguredEndpointUrl(preset, entry?.Region, endpointOverride);
+
+        string model = !string.IsNullOrWhiteSpace(modelOverride)
+            ? modelOverride.Trim()
+            : ResolveEffectiveSettings(preset.Id, endpointOverride: endpointOverride).Model;
+
+        AiVisionSupportMode mode = ParseVisionSupportMode(entry?.VisionSupportMode);
+        if (mode == AiVisionSupportMode.Unsupported)
+        {
+            return new AiVisionCapabilityResolution(false, AiVisionResolutionSource.UserOverrideUnsupported);
+        }
+
+        if (mode == AiVisionSupportMode.Supported)
+        {
+            return new AiVisionCapabilityResolution(true, AiVisionResolutionSource.UserOverrideSupported);
+        }
+
+        if (string.IsNullOrWhiteSpace(model))
+        {
+            return new AiVisionCapabilityResolution(false, AiVisionResolutionSource.DefaultConservativeDisabled);
+        }
+
+        if (entry?.UserEnabledVisionModels is { Count: > 0 } userEnabled &&
+            userEnabled.Contains(model, StringComparer.OrdinalIgnoreCase))
+        {
+            return new AiVisionCapabilityResolution(true, AiVisionResolutionSource.UserOverrideSupported);
+        }
+
+        if (IsDiscoveredVisionModel(endpoint, storedEndpoint, model, entry))
+        {
+            return new AiVisionCapabilityResolution(true, AiVisionResolutionSource.DiscoveredFromModelsApi);
+        }
+
+        if (AiProviderCatalog.IsBuiltInVisionCapableModel(preset.Id, model))
+        {
+            return new AiVisionCapabilityResolution(true, AiVisionResolutionSource.BuiltInWhitelist);
+        }
+
+        return new AiVisionCapabilityResolution(false, AiVisionResolutionSource.DefaultConservativeDisabled);
+    }
+
+    private bool IsDiscoveredVisionModel(
+        string effectiveEndpoint,
+        string storedEndpoint,
+        string model,
+        AiProviderCredentialEntry? entry)
+    {
+        if (!string.IsNullOrWhiteSpace(effectiveEndpoint) &&
+            _discoveredModelVisionSupport.TryGetValue($"{effectiveEndpoint}|{model}", out bool cachedVision) &&
+            cachedVision)
+        {
+            return true;
+        }
+
+        if (entry?.DiscoveredVisionModels is { Count: > 0 } persistedDiscovered &&
+            string.Equals(effectiveEndpoint, storedEndpoint, StringComparison.OrdinalIgnoreCase) &&
+            persistedDiscovered.Contains(model, StringComparer.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public IReadOnlyList<AiVisionCapableModelOption> GetConfiguredVisionCapableOptions()
+    {
+        IReadOnlyList<CustomWidgetAiProviderPreset> configured = GetConfiguredProviders();
+        if (configured.Count == 0)
+        {
+            return [];
+        }
+
+        string? activeProviderId = ResolveActiveProviderId();
+        var orderedProviders = new List<CustomWidgetAiProviderPreset>(configured.Count);
+        if (!string.IsNullOrWhiteSpace(activeProviderId))
+        {
+            CustomWidgetAiProviderPreset? activePreset = configured.FirstOrDefault(
+                p => string.Equals(p.Id, activeProviderId, StringComparison.OrdinalIgnoreCase));
+            if (activePreset is not null)
+            {
+                orderedProviders.Add(activePreset);
+            }
+        }
+
+        foreach (CustomWidgetAiProviderPreset preset in configured)
+        {
+            if (!orderedProviders.Any(p => string.Equals(p.Id, preset.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                orderedProviders.Add(preset);
+            }
+        }
+
+        var options = new List<AiVisionCapableModelOption>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (CustomWidgetAiProviderPreset preset in orderedProviders)
+        {
+            AiProviderCredentialEntry? entry = _credentialStore.Get(preset.Id);
+            string activeModel = ResolveEffectiveSettings(preset.Id).Model;
+            IReadOnlyList<string> selectableModels = GetSelectableModels(preset.Id);
+
+            void TryAddCandidate(string? candidateModel)
+            {
+                if (string.IsNullOrWhiteSpace(candidateModel))
+                {
+                    return;
+                }
+
+                string trimmed = candidateModel.Trim();
+                if (!seen.Add($"{preset.Id}|{trimmed}"))
+                {
+                    return;
+                }
+
+                AiVisionCapabilityResolution resolution = ResolveVisionCapability(preset.Id, trimmed);
+                if (resolution.SupportsVision)
+                {
+                    options.Add(new AiVisionCapableModelOption(
+                        preset.Id,
+                        preset.DisplayName,
+                        trimmed,
+                        resolution.Source));
+                }
+            }
+
+            TryAddCandidate(activeModel);
+            foreach (string selectable in selectableModels)
+            {
+                TryAddCandidate(selectable);
+            }
+
+            if (entry?.UserEnabledVisionModels is { Count: > 0 } userEnabled)
+            {
+                foreach (string enabledModel in userEnabled)
+                {
+                    TryAddCandidate(enabledModel);
+                }
+            }
+        }
+
+        return options;
+    }
+
+    public void SetModelVisionSupportOverride(string providerId, string model, bool supported)
+    {
+        if (string.IsNullOrWhiteSpace(providerId))
+        {
+            return;
+        }
+
+        CustomWidgetAiProviderPreset preset = FindProviderPreset(providerId);
+        AiProviderCredentialEntry existing = _credentialStore.Get(preset.Id)
+            ?? new AiProviderCredentialEntry(preset.Id, string.Empty, Enabled: false);
+
+        string trimmedModel = model?.Trim() ?? string.Empty;
+        var enabledModels = existing.UserEnabledVisionModels is { Count: > 0 }
+            ? new List<string>(existing.UserEnabledVisionModels)
+            : new List<string>();
+        AiVisionSupportMode currentMode = ParseVisionSupportMode(existing.VisionSupportMode);
+
+        if (supported)
+        {
+            if (string.IsNullOrWhiteSpace(trimmedModel))
+            {
+                currentMode = AiVisionSupportMode.Supported;
+            }
+            else
+            {
+                if (!enabledModels.Contains(trimmedModel, StringComparer.OrdinalIgnoreCase))
+                {
+                    enabledModels.Add(trimmedModel);
+                }
+
+                if (currentMode == AiVisionSupportMode.Unsupported)
+                {
+                    currentMode = AiVisionSupportMode.Auto;
+                }
+            }
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(trimmedModel))
+            {
+                currentMode = AiVisionSupportMode.Unsupported;
+            }
+            else
+            {
+                enabledModels.RemoveAll(m => string.Equals(m, trimmedModel, StringComparison.OrdinalIgnoreCase));
+                string storedEndpoint = AiProviderCatalog.ResolveConfiguredEndpointUrl(
+                    preset,
+                    existing.Region,
+                    existing.CustomEndpoint);
+                bool wouldAutoSupport =
+                    IsDiscoveredVisionModel(storedEndpoint, storedEndpoint, trimmedModel, existing) ||
+                    AiProviderCatalog.IsBuiltInVisionCapableModel(preset.Id, trimmedModel);
+
+                if (wouldAutoSupport)
+                {
+                    currentMode = AiVisionSupportMode.Unsupported;
+                }
+                else if (currentMode == AiVisionSupportMode.Supported)
+                {
+                    currentMode = AiVisionSupportMode.Auto;
+                }
+            }
+        }
+
+        _credentialStore.Upsert(existing with
+        {
+            VisionSupportMode = ToVisionSupportWireValue(currentMode),
+            UserEnabledVisionModels = CustomWidgetAiCredentialStore.NormalizeModelCatalog(enabledModels)
+        });
+    }
+
     private const string DefaultMicroTaskSystemPrompt =
         "You are a fast, precise structured JSON assistant inside DeskCue. " +
         "Respond ONLY with a single valid JSON object (or JSON array when explicitly requested). " +
         "Never include markdown explanations, code commentary, or surrounding prose.";
 
-    private static readonly Lazy<HttpClient> LazySharedHttpClient = new(
-        static () => new HttpClient(new SameOriginAuthSafeRedirectHandler(new SocketsHttpHandler
+    private static readonly Lazy<HttpClient> LazySharedHttpClient = new(CreateTransport);
+    internal static HttpClient CreateTransport() => new HttpClient(new SameOriginAuthSafeRedirectHandler(new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
             ConnectTimeout = TimeSpan.FromSeconds(10),
@@ -89,8 +338,7 @@ public sealed class DeskCueAiService
             // Streaming requests wait until the upstream gateway/model finishes, errors out,
             // TCP keep-alive detects a dead connection, or the user cancels.
             Timeout = Timeout.InfiniteTimeSpan
-        },
-        System.Threading.LazyThreadSafetyMode.ExecutionAndPublication);
+        };
 
     private readonly CustomWidgetAiCredentialStore _credentialStore;
     private readonly CustomWidgetStudioPreferencesStore _preferencesStore;
@@ -98,7 +346,9 @@ public sealed class DeskCueAiService
     private readonly ConcurrentDictionary<string, byte> _thinkingExhaustedRoutes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _thinkingParamsUnsupportedRoutes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _toolsUnsupportedRoutes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _reasoningHistoryRequiredRoutes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _discoveredModelContextTokens = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _discoveredModelVisionSupport = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _learnedRouteContextTokens = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _sessionAutoFetchedProviders = new(StringComparer.OrdinalIgnoreCase);
     private long _observedCredentialGeneration;
@@ -110,7 +360,9 @@ public sealed class DeskCueAiService
     private long _totalCompletionTokens;
     private long _lastCallLatencyMs;
 
-    public static DeskCueAiService Shared { get; } = new();
+    private static readonly Lazy<DeskCueAiService> SharedInstance = new(() => new());
+    public static DeskCueAiService Shared => SharedInstance.Value;
+    internal static bool IsSharedCreated => SharedInstance.IsValueCreated;
 
     public DeskCueAiService(
         CustomWidgetAiCredentialStore? credentialStore = null,
@@ -128,6 +380,7 @@ public sealed class DeskCueAiService
         _thinkingExhaustedRoutes.Clear();
         _thinkingParamsUnsupportedRoutes.Clear();
         _toolsUnsupportedRoutes.Clear();
+        _reasoningHistoryRequiredRoutes.Clear();
         _learnedRouteContextTokens.Clear();
     }
 
@@ -143,7 +396,11 @@ public sealed class DeskCueAiService
 
     internal CustomWidgetAiCredentialStore CredentialStore => _credentialStore;
 
-    internal HttpClient HttpClient => _httpClientOverride ?? LazySharedHttpClient.Value;
+    private Lazy<HttpClient>? WidgetTransport { get; init; }
+    internal static DeskCueAiService CreateWidgetRuntimeService(
+        CustomWidgetAiCredentialStore credentials, CustomWidgetStudioPreferencesStore preferences, Lazy<HttpClient> transport) =>
+        new(credentials, preferences) { WidgetTransport = transport };
+    internal HttpClient HttpClient => _httpClientOverride ?? (WidgetTransport ?? LazySharedHttpClient).Value;
 
     public AiCallTelemetrySnapshot GetTelemetrySnapshot()
     {
@@ -174,6 +431,37 @@ public sealed class DeskCueAiService
         Interlocked.Exchange(ref _lastCallLatencyMs, 0);
     }
 
+    // Each asynchronous invocation owns its counters. Other windows and background
+    // jobs can continue using the shared service without being billed to this message.
+    private readonly AsyncLocal<MessageUsage?> _messageUsage = new();
+    internal MessageUsage MeasureMessage() => new(_messageUsage);
+
+    internal sealed class MessageUsage : IDisposable
+    {
+        private readonly AsyncLocal<MessageUsage?> _slot;
+        private readonly MessageUsage? _previous;
+        private long _input, _cached, _output;
+        internal MessageUsage(AsyncLocal<MessageUsage?> slot)
+        {
+            _slot=slot;
+            _previous=slot.Value;
+            slot.Value=this;
+        }
+        internal void Add(int input,int cached,int output)
+        {
+            Interlocked.Add(ref _input, Math.Max(input,0));
+            Interlocked.Add(ref _cached, Math.Clamp(cached,0,Math.Max(input,0)));
+            Interlocked.Add(ref _output, Math.Max(output,0));
+        }
+        internal long Input => Interlocked.Read(ref _input);
+        internal long Cached => Interlocked.Read(ref _cached);
+        internal long Output => Interlocked.Read(ref _output);
+        public void Dispose()
+        {
+            if (ReferenceEquals(_slot.Value,this)) _slot.Value=_previous;
+        }
+    }
+
     public void RecordCallTelemetry(
         int promptTokens,
         int cachedPromptTokens,
@@ -181,6 +469,7 @@ public sealed class DeskCueAiService
         long latencyMs,
         bool isAutoRepair = false)
     {
+        _messageUsage.Value?.Add(promptTokens,cachedPromptTokens,completionTokens);
         Interlocked.Increment(ref _totalCalls);
         if (isAutoRepair)
         {
@@ -296,8 +585,15 @@ public sealed class DeskCueAiService
         AiThinkingMode? thinkingOverride = null)
     {
         CustomWidgetAiProviderPreset preset = AiProviderCatalog.FindProviderPreset(providerId);
-        AiProviderCredentialEntry? entry = _credentialStore.Get(preset.Id);
+        return ResolveSettings(preset, _credentialStore.Get(preset.Id), endpointOverride, modelOverride, apiKeyOverride, thinkingOverride);
+    }
 
+    internal static ResolvedAiInvocation ResolveCandidate(AiProviderCredentialEntry candidate) =>
+        ResolveSettings(FindProviderPreset(candidate.ProviderId), candidate, null, null, null, null);
+
+    private static ResolvedAiInvocation ResolveSettings(CustomWidgetAiProviderPreset preset, AiProviderCredentialEntry? entry,
+        string? endpointOverride, string? modelOverride, string? apiKeyOverride, AiThinkingMode? thinkingOverride)
+    {
         string apiKey = (apiKeyOverride ?? entry?.ApiKey)?.Trim() ?? string.Empty;
         AiThinkingMode thinkingMode = thinkingOverride ?? AiProviderCatalog.ParseThinkingMode(entry?.ThinkingMode);
 
@@ -394,6 +690,24 @@ public sealed class DeskCueAiService
 
         TrimCacheIfOverCapacity(_toolsUnsupportedRoutes);
         _toolsUnsupportedRoutes[$"{invocation.Endpoint}|{invocation.Model}"] = 1;
+    }
+
+    internal void MarkReasoningHistoryRequiredRoute(ResolvedAiInvocation invocation)
+    {
+        if (string.IsNullOrWhiteSpace(invocation.Model))
+        {
+            return;
+        }
+
+        TrimCacheIfOverCapacity(_reasoningHistoryRequiredRoutes);
+        _reasoningHistoryRequiredRoutes[$"{invocation.Endpoint}|{invocation.Model}"] = 1;
+    }
+
+    internal bool IsReasoningHistoryRequiredRoute(ResolvedAiInvocation invocation)
+    {
+        EnsureRouteCachesCurrent();
+        return !string.IsNullOrWhiteSpace(invocation.Model) &&
+               _reasoningHistoryRequiredRoutes.ContainsKey($"{invocation.Endpoint}|{invocation.Model}");
     }
 
     internal void RecordLearnedContextLimit(ResolvedAiInvocation invocation, int contextTokens)
@@ -565,10 +879,12 @@ public sealed class DeskCueAiService
             return new AiModelListResult(false, resolved.Preset.Models, Localized.T("CustomWidget.AiApi.Error.EnterApiKeyFirst"));
         }
 
+        if (string.IsNullOrWhiteSpace(resolved.Endpoint))
+            return new AiModelListResult(false, resolved.Preset.Models, AiServiceFeedback.Text("Address"));
         string modelsUrl = AiProviderCatalog.DeriveModelsEndpoint(resolved.Endpoint);
         if (string.IsNullOrWhiteSpace(modelsUrl))
         {
-            return new AiModelListResult(false, resolved.Preset.Models, "Invalid HTTP/HTTPS endpoint URL.");
+            return new AiModelListResult(false, resolved.Preset.Models, AiServiceFeedback.Text("Address"));
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -590,7 +906,9 @@ public sealed class DeskCueAiService
             List<string> discovered = AiChatTransportClient.ParseModelListJson(body);
             if (discovered.Count == 0)
             {
-                return new AiModelListResult(false, resolved.Preset.Models, Localized.T("CustomWidget.AiApi.Error.NoModelsReturned"));
+                var error = AiChatTransportClient.TryExtractStructuredJsonErrorMessage(body);
+                return new AiModelListResult(false, resolved.Preset.Models, error is not null
+                    ? AiServiceFeedback.FromResponse(resp.StatusCode, error) : AiServiceFeedback.Text("NoModels"));
             }
 
             Dictionary<string, int> parsedContextLengths = AiContextBudgetResolver.ParseModelContextLengthsFromModelsJson(body);
@@ -601,6 +919,24 @@ public sealed class DeskCueAiService
             foreach ((string modelId, int ctxLen) in parsedContextLengths)
             {
                 _discoveredModelContextTokens[$"{resolved.Endpoint}|{modelId}"] = ctxLen;
+            }
+
+            List<string> discoveredVision = AiChatTransportClient.ParseVisionCapableModelsFromModelsJson(body);
+            if (_discoveredModelVisionSupport.Count + discoveredVision.Count > 512)
+            {
+                _discoveredModelVisionSupport.Clear();
+            }
+            string endpointVisionPrefix = $"{resolved.Endpoint}|";
+            foreach (string existingKey in _discoveredModelVisionSupport.Keys)
+            {
+                if (existingKey.StartsWith(endpointVisionPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    _discoveredModelVisionSupport.TryRemove(existingKey, out _);
+                }
+            }
+            foreach (string visionModelId in discoveredVision)
+            {
+                _discoveredModelVisionSupport[$"{resolved.Endpoint}|{visionModelId}"] = true;
             }
 
             var ordered = new List<string>(discovered.Count + resolved.Preset.Models.Count);
@@ -629,14 +965,17 @@ public sealed class DeskCueAiService
                         AiProviderCatalog.ResolveConfiguredEndpointUrl(resolved.Preset, existingEntry?.Region, existingEntry?.CustomEndpoint),
                         resolved.Endpoint,
                         StringComparison.OrdinalIgnoreCase);
-                if (matchesStoredEndpoint &&
-                    (existingEntry is not null || !resolved.Preset.RequiresApiKey))
+                if (matchesStoredEndpoint && existingEntry is not null && IsProviderConfigured(resolved.Preset, existingEntry))
                 {
-                    _credentialStore.UpdateFetchedModels(resolved.Preset.Id, ordered);
+                    _credentialStore.UpdateFetchedModels(
+                        resolved.Preset.Id,
+                        ordered,
+                        discoveredVisionModels: discoveredVision,
+                        updateDiscoveredVisionModels: true);
                 }
             }
 
-            return new AiModelListResult(true, ordered, null);
+            return new AiModelListResult(true, ordered, null, discoveredVision);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -648,7 +987,7 @@ public sealed class DeskCueAiService
         }
         catch (Exception ex)
         {
-            return new AiModelListResult(false, resolved.Preset.Models, ex.Message);
+            return new AiModelListResult(false, resolved.Preset.Models, AiServiceFeedback.FromTransport(ex, resolved));
         }
     }
 
@@ -666,7 +1005,49 @@ public sealed class DeskCueAiService
             modelOverride: modelOverride,
             apiKeyOverride: apiKeyOverride,
             thinkingOverride: thinkingOverride);
+        return await ProbeAsync(resolved, cancellationToken);
+    }
 
+    internal async Task<AiConnectionTestResult> SwitchProviderAsync(string providerId, string? model,
+        string? thinking, Func<bool> stillCurrent, CancellationToken token)
+    {
+        var preset = FindProviderPreset(providerId);
+        var entry = _credentialStore.Get(preset.Id);
+        if (entry is null || !IsProviderConfigured(preset, entry))
+            return new(false, 0, "", "", null, AiServiceFeedback.Text("Missing"));
+
+        if (model is not null || thinking is not null)
+        {
+            var (choice, mode) = SynchronizeModelAndThinkingSelection(preset, entry.CustomModel,
+                entry.ThinkingMode, model, thinking, entry.FetchedModels);
+            entry = entry with { CustomModel = choice, ThinkingMode = mode };
+        }
+        var result = await TestAndSaveProviderAsync(entry, stillCurrent, token);
+        if (result.Success) _preferencesStore.SetPreferredStudioChannel(CustomWidgetStudioPreferencesStore.ChannelDirect);
+        return result;
+    }
+
+    internal async Task<AiConnectionTestResult> TestAndSaveProviderAsync(
+        AiProviderCredentialEntry candidate, Func<bool> stillCurrent, CancellationToken cancellationToken)
+    {
+        var resolved = ResolveCandidate(candidate);
+        long generation = _credentialStore.Generation;
+        string preferred = _preferencesStore.PreferredAiProviderId;
+        var result = await ProbeAsync(resolved, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!result.Success) return result;
+        if (!stillCurrent() || generation != _credentialStore.Generation || preferred != _preferencesStore.PreferredAiProviderId)
+            return result with { Success = false, ErrorMessage = AiServiceFeedback.Text("Changed") };
+
+        _credentialStore.Upsert(candidate);
+        _preferencesStore.SetPreferredAiProviderId(candidate.ProviderId);
+        return result;
+    }
+
+    private async Task<AiConnectionTestResult> ProbeAsync(ResolvedAiInvocation resolved, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(resolved.Endpoint))
+            return new AiConnectionTestResult(false, 0, resolved.Endpoint, resolved.Model, null, AiServiceFeedback.Text("Address"));
         if (resolved.Preset.RequiresApiKey && string.IsNullOrWhiteSpace(resolved.ApiKey))
         {
             return new AiConnectionTestResult(
@@ -740,7 +1121,7 @@ public sealed class DeskCueAiService
             return new AiStructuredCompletionResult(
                 false,
                 string.Empty,
-                Localized.T("CustomWidget.AiApi.Error.MissingConfiguredApiKey"),
+                AiServiceFeedback.Text("Missing"),
                 providerIdOverride?.Trim() ?? string.Empty,
                 string.Empty,
                 0);
@@ -756,7 +1137,7 @@ public sealed class DeskCueAiService
             return new AiStructuredCompletionResult(
                 false,
                 string.Empty,
-                Localized.T("CustomWidget.AiApi.Error.MissingConfiguredApiKey"),
+                AiServiceFeedback.Text("Missing"),
                 resolved.Preset.Id,
                 resolved.Model,
                 0);
@@ -852,6 +1233,8 @@ public sealed class DeskCueAiService
         int? maxOutputTokens = null)
     {
         bool includeThinkingParams = resolved.ThinkingMode != AiThinkingMode.Auto && !IsThinkingParamsUnsupportedRoute(resolved);
+        // Keep provider diagnostics private while preserving parameter negotiation and context retries.
+        string? rejection = null;
         (bool ok, int statusCode, string content, string? err) = await AiChatTransportClient.SendSingleNonStreamingCompletionAsync(
             this,
             resolved,
@@ -861,7 +1244,8 @@ public sealed class DeskCueAiService
             isProbe: false,
             requestToken,
             callerToken,
-            maxOutputTokens);
+            maxOutputTokens,
+            onParameterError: body => rejection = body);
 
         if (ok)
         {
@@ -869,7 +1253,7 @@ public sealed class DeskCueAiService
         }
 
         if (statusCode is 400 or 422 &&
-            AiContextBudgetResolver.ErrorLooksLikeContextOverflow(err, out int? parsedLimit))
+            AiContextBudgetResolver.ErrorLooksLikeContextOverflow(rejection, out int? parsedLimit))
         {
             int learnedLimit = parsedLimit ?? 16_384;
             RecordLearnedContextLimit(resolved, learnedLimit);
@@ -887,7 +1271,8 @@ public sealed class DeskCueAiService
                 requestToken,
                 callerToken,
                 compactMaxOut,
-                omitTemperature: true);
+                omitTemperature: true,
+                onParameterError: body => rejection = body);
             if (ctxOk)
             {
                 return (true, ctxContent, resolved.Model, null);
@@ -900,7 +1285,7 @@ public sealed class DeskCueAiService
         // Fallback 1: Strip vendor-specific thinking parameters & fixed temperature constraints if rejected with HTTP 400 / 422.
         if (statusCode is 400 or 422)
         {
-            if (includeThinkingParams && AiChatTransportClient.ErrorMentionsUnsupportedThinkingParams(err))
+            if (includeThinkingParams && AiChatTransportClient.ErrorMentionsUnsupportedThinkingParams(rejection))
             {
                 MarkThinkingParamsUnsupportedRoute(resolved);
             }

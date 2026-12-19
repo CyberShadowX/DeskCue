@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="../../src/DeskCue/Platform/Ole32NativeMethods.cs" Link="Ole32NativeMethods.cs" />
     <Compile Include="../../src/DeskCue/Services/AppExecutablePath.cs" Link="AppExecutablePath.cs" />
+    <Compile Include="../../src/DeskCue/Services/Startup/StartupTarget.cs" Link="StartupTarget.cs" />
     <Compile Include="../../src/DeskCue/Services/DirectStartupTaskBackend.cs" Link="DirectStartupTaskBackend.cs" />
     <Compile Include="../../src/DeskCue/Services/DirectStartupTaskXmlReader.cs" Link="DirectStartupTaskXmlReader.cs" />
   </ItemGroup>

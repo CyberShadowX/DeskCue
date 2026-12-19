@@ -9,24 +9,28 @@ namespace DeskCue.Services;
 /// </summary>
 public sealed class SearchResultActionService
 {
+    private static readonly Helpers.BoundedPathProbe<bool> FileChecks = new();
     private readonly SettingsService _settingsService;
     private readonly QuickCaptureService? _quickCaptureService;
     private readonly Func<string, Task>? _refreshTodoWidgetAsync;
+    private readonly Func<string, string, Task<string?>>? _attachLinkedFileToLiveTodoAsync;
 
     public SearchResultActionService(
         SettingsService settingsService,
         QuickCaptureService? quickCaptureService = null,
-        Func<string, Task>? refreshTodoWidgetAsync = null)
+        Func<string, Task>? refreshTodoWidgetAsync = null,
+        Func<string, string, Task<string?>>? attachLinkedFileToLiveTodoAsync = null)
     {
         _settingsService = settingsService;
         _quickCaptureService = quickCaptureService;
         _refreshTodoWidgetAsync = refreshTodoWidgetAsync;
+        _attachLinkedFileToLiveTodoAsync = attachLinkedFileToLiveTodoAsync;
     }
 
     public async Task<(bool Succeeded, string? WidgetId, string? ItemId, string FileName)> AttachFileToTodoWithResultAsync(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) ||
-            !File.Exists(path) ||
+            !await FileChecks.RunAsync(path, () => File.Exists(path), false, 3000) ||
             !SearchSettingsSlice.IsCategoryFeatureEnabled(_settingsService.Settings, SearchSettingsSlice.CategoryTodo))
         {
             return (false, null, null, string.Empty);
@@ -38,16 +42,25 @@ public sealed class SearchResultActionService
                 .FirstOrDefault(w => w.WidgetKind == WidgetKind.Todo && !w.IsDisabled);
 
             string targetWidgetId = todoWidget?.Id ?? CustomWidgetHostSnapshotService.FallbackTodoWidgetId;
+            string fileName = Path.GetFileName(path);
+            if (todoWidget is not null && _attachLinkedFileToLiveTodoAsync is not null)
+            {
+                string? liveItemId = await _attachLinkedFileToLiveTodoAsync(todoWidget.Id, path);
+                if (!string.IsNullOrEmpty(liveItemId))
+                {
+                    App.Log($"[SearchAction] Attached '{fileName}' to live todo widget '{targetWidgetId}'.");
+                    return (true, targetWidgetId, liveItemId, fileName);
+                }
+            }
+
             string todoWidgetsRoot = CustomWidgetHostSnapshotService.ResolveWidgetsRootForSettings(_settingsService);
             var store = new TodoWidgetStore(todoWidgetsRoot, targetWidgetId);
             var data = await store.LoadAsync();
 
-            string fileName = Path.GetFileName(path);
             var item = new TodoItem
             {
                 Text = fileName,
                 Notes = path,
-                SortOrder = data.Items.Count,
                 CreatedAt = DateTimeOffset.UtcNow,
                 UpdatedAt = DateTimeOffset.UtcNow
             };
@@ -60,7 +73,36 @@ public sealed class SearchResultActionService
                 AddedAt = DateTimeOffset.UtcNow
             });
 
-            data.Items.Add(item);
+            bool insertAtTop = string.Equals(
+                Contracts.TodoOptionKinds.NormalizeNewTaskPosition(_settingsService.Settings.Todo.TodoNewTaskPosition),
+                Contracts.TodoOptionKinds.NewTaskPositionTop,
+                StringComparison.Ordinal);
+            if (insertAtTop)
+            {
+                data.Items.Insert(0, item);
+            }
+            else
+            {
+                int firstCompletedIdx = data.Items.FindIndex(existing => !existing.IsDeleted && existing.IsCompleted);
+                if (firstCompletedIdx >= 0)
+                {
+                    data.Items.Insert(firstCompletedIdx, item);
+                }
+                else
+                {
+                    data.Items.Add(item);
+                }
+            }
+
+            int nextSortOrder = 0;
+            foreach (TodoItem entry in data.Items)
+            {
+                if (!entry.IsDeleted)
+                {
+                    entry.SortOrder = nextSortOrder++;
+                }
+            }
+
             await store.SaveAsync(data);
             if (_refreshTodoWidgetAsync is not null && todoWidget is not null)
             {
@@ -89,7 +131,7 @@ public sealed class SearchResultActionService
     public async Task<(bool Succeeded, string? ItemId, string FileName)> SaveFileToNoteWithResultAsync(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) ||
-            !File.Exists(path) ||
+            !await FileChecks.RunAsync(path, () => File.Exists(path), false, 3000) ||
             !SearchSettingsSlice.IsCategoryFeatureEnabled(_settingsService.Settings, SearchSettingsSlice.CategoryNote))
         {
             return (false, null, string.Empty);
@@ -131,6 +173,14 @@ public sealed class SearchResultActionService
                 StorageMode = TodoAttachment.LinkedStorageMode,
                 AddedAt = DateTimeOffset.UtcNow
             });
+
+            foreach (QuickCaptureItem existing in data.Items)
+            {
+                if (!existing.IsDeleted)
+                {
+                    existing.SortOrder++;
+                }
+            }
 
             data.Items.Insert(0, item);
             await store.SaveAsync(data);

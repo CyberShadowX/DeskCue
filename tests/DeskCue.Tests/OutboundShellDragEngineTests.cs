@@ -141,8 +141,7 @@ public sealed class OutboundShellDragEngineTests
             "Widget.DragOutTip.AfterCopy.NoModifiers",
             FileSurfaceContent.GetDragOutResultHintKey(DataPackageOperation.Copy, win10FollowAllowed));
 
-        // D3: Win10 mouse drag-out now uses native SHDoDragDrop (supporting all three
-        // modes silently without #32768) and never prompts a one-click switch to Move.
+        // The result hint must not change the user's drag preference.
         var desktopSnapshot = new DropReleaseSnapshot(
             DropTargetWindowKind.ExplorerFileView,
             EscapePressed: false,
@@ -201,7 +200,7 @@ public sealed class OutboundShellDragEngineTests
     {
         string stringsDir = TestPaths.FromRepository("src/DeskCue/Strings");
         string[] localeFiles = Directory.GetFiles(stringsDir, "*.json");
-        Assert.Equal(13, localeFiles.Length);
+        Assert.Equal(14, localeFiles.Length);
 
         foreach (string file in localeFiles)
         {
@@ -666,7 +665,7 @@ public sealed class OutboundShellDragEngineTests
     }
 
     [Fact]
-    public void FileItemDragPackage_TryPreparePaths_DropsMissingOnlineNetworkMemberAndKeepsExistingLocalFile()
+    public void FileItemDragPackage_TryPreparePaths_RejectsMixedSelectionWithMissingNetworkMember()
     {
         string tempDir = CreateTempTestDir();
         string localFile = Path.Combine(tempDir, "keep-me.txt");
@@ -691,15 +690,8 @@ public sealed class OutboundShellDragEngineTests
                 out FileItemDragPackageResult result,
                 allowNativeShellDataObject: true);
 
-            // Only assert survivor filtering when localhost SMB rejected within the
-            // 650ms window (as standard Windows SMB loopback does in ~2ms); if a
-            // firewall silently blackholes TCP 445 past 650ms, TimedOut cancels cleanly.
-            if (prepared)
-            {
-                Assert.Equal([localFile], result.SourcePaths);
-                Assert.True(result.UsesNativeShellDataObject);
-            }
-
+            Assert.False(prepared);
+            Assert.False(result.HasStorageItems);
             Assert.Equal(0, brokerCalls);
         }
         finally

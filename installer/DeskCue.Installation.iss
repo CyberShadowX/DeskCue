@@ -5,6 +5,8 @@ const
   DeskCueUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{F90973DE-39B2-508A-8DEC-088C53758F37}_is1';
   DeskCueWowUninstallKey = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{F90973DE-39B2-508A-8DEC-088C53758F37}_is1';
   DeskCueInstallStateKey = 'Software\DeskCue\DirectInstall';
+  DeskCueSharedWidgetExtension = 'Software\Classes\.dbxwidget';
+  DeskCueWidgetProgId = 'DeskCue.WidgetPackage';
   DeskCueInstallStartupRunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   DeskCueInstallWowStartupRunKey = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run';
   DeskCueInstallStartupTaskPrefix = 'DeskCue User Startup';
@@ -21,11 +23,17 @@ type
   end;
 
 var
+  InstalledProxyCheckFailed: Boolean;
+  InstalledProxyFailure: string;
   DirectInstallUpgrade: Boolean;
+  AutomaticUpdate: Boolean;
   ExistingInstallPath: string;
   ExistingInstallCount: Integer;
   ExistingInstallCandidates: string;
   RunningUnregisteredProcessPaths: TArrayOfString;
+  PendingPerUserMigrationSourcePath: string;
+  PendingPerUserMigrationAutoStart: Boolean;
+  PendingPerUserMigrationOptOut: Boolean;
 
 function K32EnumProcesses(var lpidProcess: TDeskCuePidBuffer; cb: Cardinal; var lpcbNeeded: Cardinal): Cardinal;
   external 'K32EnumProcesses@kernel32.dll stdcall';
@@ -210,6 +218,7 @@ begin
     (CompareText(FileName, DeskCueLegacyExeName) = 0) or
     (CompareText(FileName, 'DeskCue.Settings.exe') = 0) or
     (CompareText(FileName, 'DeskCue.ThumbnailProxy.exe') = 0) or
+    (CompareText(FileName, 'DeskCue.UIAccess.exe') = 0) or
     (CompareText(FileName, 'RestartAgent.exe') = 0);
 end;
 
@@ -1014,6 +1023,420 @@ begin
   end;
 end;
 
+function HasInstallerCmdArg(ArgName: string): Boolean;
+var
+  Index: Integer;
+begin
+  Result := False;
+  for Index := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(Index), ArgName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function IsSilentInstallerRun: Boolean;
+begin
+  Result :=
+    ShouldSuppressDirectInstallMessages or
+    HasInstallerCmdArg('/SILENT');
+end;
+
+function CanSetWidgetPackageDefault: Boolean;
+begin
+  Result :=
+    not RegValueExists(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, '') and
+    not RegValueExists(HKEY_LOCAL_MACHINE, DeskCueSharedWidgetExtension, '') and
+    not RegKeyExists(HKEY_CURRENT_USER,
+      'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.dbxwidget\UserChoice');
+end;
+
+// A pre-1.6.3.7 uninstaller may remove the entire shared extension. If other
+// registrations are present, update in place first to replace that old log.
+function LegacyMigrationWouldRemoveOtherHandlers(InstallPath: string): Boolean;
+var
+  Names: TArrayOfString;
+  Mode, Value: string;
+  I: Integer;
+begin
+  Result := False;
+  if not RegKeyExists(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension) then Exit;
+  if RegistryKeyMatchesInstallPath(HKEY_CURRENT_USER, DeskCueInstallStateKey, InstallPath) and
+     RegQueryStringValue(HKEY_CURRENT_USER, DeskCueInstallStateKey, 'WidgetAssociationMode', Mode) and
+     (Mode = 'OpenWith-v1') then Exit;
+  Result := True;
+  if not RegGetSubkeyNames(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, Names) then Exit;
+  if GetArrayLength(Names) > 0 then Exit;
+  if not RegGetValueNames(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, Names) then Exit;
+  for I := 0 to GetArrayLength(Names) - 1 do
+    if (Names[I] <> '') or
+       not RegQueryStringValue(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, '', Value) or
+       (CompareText(Value, DeskCueWidgetProgId) <> 0) then Exit;
+  Result := False;
+end;
+
+function CanMigrateCurrentUserInstallPath(CandidatePath: string): Boolean;
+begin
+  Result :=
+    (NormalizeDirPath(CandidatePath) <> '') and
+    (not HasMachineRegistrationForPath(CandidatePath)) and
+    (HasCurrentUserRegistrationForPath(CandidatePath) or
+     (IsPerUserProfileInstallPath(CandidatePath) and
+      (not IsOtherUserProfileInstallPath(CandidatePath))));
+end;
+
+function IsPerUserMigrationTargetCompatible(ExplicitDirectory: string; CandidatePath: string): Boolean;
+begin
+  if Trim(ExplicitDirectory) = '' then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  Result :=
+    (not SameInstallPath(ExplicitDirectory, CandidatePath)) and
+    (not IsPerUserProfileInstallPath(ExplicitDirectory));
+end;
+
+function BuildPerUserMigrateAllUsersParams: string;
+begin
+  Result := '/ALLUSERS /MIGRATEPERUSER /LANG=' + ActiveLanguage;
+end;
+
+function ResolvePerUserUninstallerPath(InstallPath: string; var UninstallerPath: string): Boolean;
+var
+  UninstallCommand: string;
+  CandidatePath: string;
+begin
+  Result := False;
+  UninstallerPath := '';
+  InstallPath := NormalizeDirPath(InstallPath);
+  if InstallPath = '' then
+    Exit;
+
+  if RegQueryStringValue(HKEY_CURRENT_USER, DeskCueUninstallKey, 'UninstallString', UninstallCommand) then
+  begin
+    CandidatePath := UnquoteExecutablePath(UninstallCommand);
+    if (CandidatePath <> '') and
+       SameInstallPath(ExtractFileDir(CandidatePath), InstallPath) and
+       FileExists(CandidatePath) then
+    begin
+      UninstallerPath := CandidatePath;
+      Result := True;
+      Exit;
+    end;
+  end;
+
+  if RegQueryStringValue(HKEY_CURRENT_USER, DeskCueWowUninstallKey, 'UninstallString', UninstallCommand) then
+  begin
+    CandidatePath := UnquoteExecutablePath(UninstallCommand);
+    if (CandidatePath <> '') and
+       SameInstallPath(ExtractFileDir(CandidatePath), InstallPath) and
+       FileExists(CandidatePath) then
+    begin
+      UninstallerPath := CandidatePath;
+      Result := True;
+      Exit;
+    end;
+  end;
+
+  CandidatePath := AddBackslash(InstallPath) + 'unins000.exe';
+  if FileExists(CandidatePath) then
+  begin
+    UninstallerPath := CandidatePath;
+    Result := True;
+  end;
+end;
+
+function StartupCommandTargetsInstallPath(CommandValue: string; InstallPath: string): Boolean;
+var
+  ExecutablePath: string;
+begin
+  ExecutablePath := ExtractExecutablePath(CommandValue);
+  Result :=
+    (ExecutablePath <> '') and
+    (CompareText(ExtractFileName(ExecutablePath), DeskCueLegacyExeName) = 0) and
+    SameInstallPath(ExtractFileDir(ExecutablePath), InstallPath);
+end;
+
+function StartupApprovalDisabled(KeyName, ValueName: string): Boolean;
+var
+  Approval: AnsiString;
+begin
+  Result := False;
+  if not RegValueExists(HKEY_CURRENT_USER, KeyName, ValueName) then Exit;
+  // A present but unreadable approval must not turn into an opt-in.
+  Result := True;
+  if RegQueryBinaryValue(HKEY_CURRENT_USER, KeyName, ValueName, Approval) then
+    Result := (Length(Approval) > 0) and ((Ord(Approval[1]) and 1) <> 0);
+end;
+
+function StartupAccountMatches(UserId: string): Boolean;
+var
+  ProfilePath: string;
+begin
+  Result := (CompareText(UserId, GetUserNameString) = 0) or
+    (CompareText(UserId, GetEnv('USERDOMAIN') + '\' + GetUserNameString) = 0);
+  if (not Result) and IsLoadedUserAccountSid(UserId) then
+    if RegQueryStringValue(HKEY_LOCAL_MACHINE,
+         'Software\Microsoft\Windows NT\CurrentVersion\ProfileList\' + UserId,
+         'ProfileImagePath', ProfilePath) then
+      Result := SameInstallPath(ProfilePath, GetEnv('USERPROFILE'));
+end;
+
+function DetectPerUserAutoStartForPath(InstallPath: string): Boolean;
+var
+  CommandValue: string;
+  TaskEnabled: Boolean;
+  Triggers, Trigger: Variant;
+  ScheduleService: Variant;
+  RootFolder: Variant;
+  RegisteredTasks: Variant;
+  RegisteredTask: Variant;
+  TaskDefinition: Variant;
+  Actions: Variant;
+  Action: Variant;
+  ActionPath: string;
+  ExecutablePath: string;
+  TaskName: string;
+  TaskIndex: Integer;
+  ActionIndex: Integer;
+begin
+  Result := False;
+  PendingPerUserMigrationOptOut := False;
+  InstallPath := NormalizeDirPath(InstallPath);
+  if (InstallPath = '') or IsOtherUserProfileInstallPath(InstallPath) then Exit;
+
+  if RegQueryStringValue(HKEY_CURRENT_USER, DeskCueInstallStartupRunKey, 'DeskCue', CommandValue) and
+     StartupCommandTargetsInstallPath(CommandValue, InstallPath) then
+  begin
+    PendingPerUserMigrationOptOut := StartupApprovalDisabled(
+      'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'DeskCue');
+    if PendingPerUserMigrationOptOut then Exit;
+    Result := True;
+  end;
+
+  if ShortcutTargetsInstall(ExpandConstant('{userstartup}\DeskCue.lnk'), InstallPath) then
+  begin
+    PendingPerUserMigrationOptOut := StartupApprovalDisabled(
+      'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder', 'DeskCue.lnk');
+    if PendingPerUserMigrationOptOut then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Result := True;
+  end;
+
+  try
+    ScheduleService := CreateOleObject('Schedule.Service');
+    ScheduleService.Connect;
+    RootFolder := ScheduleService.GetFolder('\');
+    RegisteredTasks := RootFolder.GetTasks(1);
+    for TaskIndex := 1 to RegisteredTasks.Count do
+    begin
+      try
+        RegisteredTask := RegisteredTasks.Item(TaskIndex);
+        TaskName := RegisteredTask.Name;
+        if IsInstallStartupTaskName(TaskName) then
+        begin
+          TaskDefinition := RegisteredTask.Definition;
+          if not StartupAccountMatches(TaskDefinition.Principal.UserId) then Continue;
+          Actions := TaskDefinition.Actions;
+          for ActionIndex := 1 to Actions.Count do
+          begin
+            ActionPath := '';
+            try
+              Action := Actions.Item(ActionIndex);
+              ActionPath := Action.Path;
+            except
+              ActionPath := '';
+            end;
+
+            ExecutablePath := UnquoteExecutablePath(ActionPath);
+            if (ExecutablePath <> '') and
+               (CompareText(ExtractFileName(ExecutablePath), DeskCueLegacyExeName) = 0) and
+               SameInstallPath(ExtractFileDir(ExecutablePath), InstallPath) then
+            begin
+              // Disabled tasks and logon triggers veto any other active entry.
+              TaskEnabled := RegisteredTask.Enabled;
+              Triggers := TaskDefinition.Triggers;
+              if TaskEnabled and (Triggers.Count = 1) then
+              begin
+                Trigger := Triggers.Item(1);
+                TaskEnabled := Trigger.Enabled;
+              end;
+              if not TaskEnabled then
+              begin
+                PendingPerUserMigrationOptOut := True;
+                Result := False;
+                Exit;
+              end;
+              Result := True;
+            end;
+          end;
+        end;
+      except
+      end;
+    end;
+  except
+  end;
+end;
+
+procedure ClearOwnerCheckedCurrentUserRegistry(InstallPath: string);
+var
+  CommandValue: string;
+begin
+  InstallPath := NormalizeDirPath(InstallPath);
+  if InstallPath = '' then
+    Exit;
+
+  if RegistryKeyMatchesInstallPath(HKEY_CURRENT_USER, DeskCueUninstallKey, InstallPath) then
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, DeskCueUninstallKey);
+  if RegistryKeyMatchesInstallPath(HKEY_CURRENT_USER, DeskCueWowUninstallKey, InstallPath) then
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, DeskCueWowUninstallKey);
+  if RegistryKeyMatchesInstallPath(HKEY_CURRENT_USER, DeskCueInstallStateKey, InstallPath) then
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, DeskCueInstallStateKey);
+
+  if RegQueryStringValue(HKEY_CURRENT_USER, DeskCueInstallStartupRunKey, 'DeskCue', CommandValue) and
+     StartupCommandTargetsInstallPath(CommandValue, InstallPath) then
+    RegDeleteValue(HKEY_CURRENT_USER, DeskCueInstallStartupRunKey, 'DeskCue');
+end;
+
+procedure RemoveOwnerCheckedPerUserShortcuts(InstallPath: string);
+var
+  ShortcutPath: string;
+begin
+  InstallPath := NormalizeDirPath(InstallPath);
+  if InstallPath = '' then
+    Exit;
+
+  ShortcutPath := ExpandConstant('{userdesktop}\DeskCue.lnk');
+  if ShortcutTargetsInstall(ShortcutPath, InstallPath) then
+    DeleteFile(ShortcutPath);
+
+  ShortcutPath := ExpandConstant('{userprograms}\DeskCue.lnk');
+  if ShortcutTargetsInstall(ShortcutPath, InstallPath) then
+    DeleteFile(ShortcutPath);
+
+  ShortcutPath := ExpandConstant('{userstartup}\DeskCue.lnk');
+  if ShortcutTargetsInstall(ShortcutPath, InstallPath) then
+    DeleteFile(ShortcutPath);
+end;
+
+function MigrateOutOldPerUserInstallation(InstallPath: string; var ErrorText: string): Boolean;
+var
+  UninstallerPath: string;
+  OldExePath: string;
+  ResultCode: Integer;
+  PollAttempt: Integer;
+begin
+  Result := False;
+  ErrorText := '';
+  InstallPath := NormalizeDirPath(InstallPath);
+  if InstallPath = '' then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  OldExePath := AddBackslash(InstallPath) + DeskCueLegacyExeName;
+  if ResolvePerUserUninstallerPath(InstallPath, UninstallerPath) then
+  begin
+    if LegacyMigrationWouldRemoveOtherHandlers(InstallPath) then
+    begin
+      ErrorText := ExpandConstant('{cm:PerUserUpdateFirst}');
+      Exit;
+    end;
+    Log('DeskCue migrating out per-user installation using uninstaller: ' + UninstallerPath);
+    ResultCode := 0;
+    if Exec(UninstallerPath, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', InstallPath, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      Log('DeskCue per-user uninstaller phase 1 completed with exitCode=' + IntToStr(ResultCode) + '.');
+      // Inno Setup uninstallers hand off final file/registry cleanup to a
+      // temporary second-phase helper process before self-deleting. Wait up
+      // to 15 seconds for the old executable and uninstaller to finish vanishing.
+      for PollAttempt := 1 to 75 do
+      begin
+        if (not FileExists(UninstallerPath)) and
+           (not FileExists(OldExePath)) and
+           (not HasCurrentUserRegistrationForPath(InstallPath)) then
+          Break;
+        Sleep(200);
+      end;
+    end
+    else
+      Log('DeskCue per-user uninstaller launch failed with errorCode=' + IntToStr(ResultCode) + '.');
+  end;
+
+  ClearOwnerCheckedCurrentUserRegistry(InstallPath);
+  RemoveOwnerCheckedPerUserShortcuts(InstallPath);
+
+  // If the legacy directory had no unins000.exe (or phase 2 left DeskCue.exe
+  // behind), remove the executable binary so future upgrades never see two
+  // Side-by-Side DeskCue.exe copies, and remove the directory only if empty.
+  if FileExists(OldExePath) then
+    DeleteFile(OldExePath);
+  RemoveDir(InstallPath);
+
+  if FileExists(OldExePath) or HasCurrentUserRegistrationForPath(InstallPath) then
+  begin
+    ErrorText := FmtMessage(ExpandConstant('{cm:PerUserMigrateCleanupFailed}'), [InstallPath]);
+    Log('DeskCue per-user migration failed: previous installation still present at ' + InstallPath);
+    Exit;
+  end;
+
+  Log('DeskCue per-user migration cleanup succeeded for: ' + InstallPath);
+  Result := True;
+end;
+
+procedure RestoreMigratedStartupFromState(TargetDir, StateKey, RunKey: string; AllUsers: Boolean);
+var
+  ExePath, PendingDir, ExistingRun: string;
+begin
+  if InstalledProxyCheckFailed or not AllUsers or PendingPerUserMigrationOptOut then Exit;
+  if not PendingPerUserMigrationAutoStart then
+    if not RegQueryStringValue(HKEY_CURRENT_USER, StateKey, 'PendingStartupRepairDir', PendingDir)
+       or not SameInstallPath(PendingDir, TargetDir) then Exit;
+  if (PendingPerUserMigrationSourcePath <> '') and
+     IsOtherUserProfileInstallPath(PendingPerUserMigrationSourcePath) then
+    Exit;
+
+  TargetDir := NormalizeDirPath(TargetDir);
+  ExePath := AddBackslash(TargetDir) + DeskCueLegacyExeName;
+  if not FileExists(ExePath) then
+    Exit;
+
+  // A repair can be much later. Never overwrite a new owner's startup command.
+  if RegValueExists(HKEY_CURRENT_USER, RunKey, 'DeskCue') then
+    if (not RegQueryStringValue(HKEY_CURRENT_USER, RunKey, 'DeskCue', ExistingRun)) or
+       (not StartupCommandTargetsInstallPath(ExistingRun, TargetDir)) then
+    begin
+      Log('DeskCue preserved a different startup target during migration repair.');
+      Exit;
+    end;
+
+  if RegWriteStringValue(
+       HKEY_CURRENT_USER,
+       RunKey,
+       'DeskCue',
+       '"' + ExePath + '" --startup') then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, StateKey, 'PendingStartupRepairDir');
+    Log('DeskCue restored autostart Run entry after per-user migration: ' + ExePath);
+  end
+  else
+    Log('DeskCue could not write autostart Run entry after per-user migration.');
+end;
+
+procedure RestoreMigratedPerUserAutoStart(TargetDir: string);
+begin
+  RestoreMigratedStartupFromState(TargetDir, DeskCueInstallStateKey, DeskCueInstallStartupRunKey, IsAdminInstallMode);
+end;
+
 const
   // PE machine field (IMAGE_FILE_HEADER.Machine) of an ARM64 image. The
   // guard below only blocks this one direction: the x64 installer is the
@@ -1026,15 +1449,12 @@ begin
   Result := {#DeskCueInstallerPeMachineHex};
 end;
 
-// Reads the PE machine field of an executable. Returns False when the file
-// is missing, too short, or not a PE image — callers treat that as
-// "unknown" and never block on it. TFileStream.Read stores each byte in the
-// corresponding character of the string, so high bytes survive as chars
-// U+0080..U+00FF and Ord() recovers the exact byte value.
+// Read the binary PE fields into preallocated byte strings. A zero-length
+// buffer cannot receive a TStream.Read, even for a healthy executable.
 function TryReadPeMachine(FileName: string; var Machine: Integer): Boolean;
 var
   Stream: TFileStream;
-  S: string;
+  S: AnsiString;
   PeOffset: Integer;
 begin
   Result := False;
@@ -1047,7 +1467,7 @@ begin
       if Stream.Size < $40 then
         Exit;
       Stream.Seek($3C, soFromBeginning);
-      S := '';
+      SetLength(S, 4);
       if Stream.Read(S, 4) <> 4 then
         Exit;
       PeOffset := Ord(S[1]) or (Ord(S[2]) shl 8) or (Ord(S[3]) shl 16) or
@@ -1055,7 +1475,7 @@ begin
       if (PeOffset < 0) or (PeOffset + 6 > Stream.Size) then
         Exit;
       Stream.Seek(PeOffset, soFromBeginning);
-      S := '';
+      SetLength(S, 6);
       if Stream.Read(S, 6) <> 6 then
         Exit;
       if (S[1] <> 'P') or (S[2] <> 'E') or (S[3] <> #0) or (S[4] <> #0) then
@@ -1069,6 +1489,48 @@ begin
     Result := False;
     Machine := 0;
   end;
+end;
+
+#include "DeskCue.ProxySelfTest.iss"
+
+procedure VerifyInstalledThumbnailProxy;
+var
+  ProxyPath, Failure: string;
+  Machine: Integer;
+begin
+  InstalledProxyCheckFailed := True;
+  ProxyPath := ExpandConstant('{app}\DeskCue.ThumbnailProxy.exe');
+  if not TryReadPeMachine(ProxyPath, Machine) or (Machine <> ExpectedInstallerPeMachine) then
+    Failure := 'Missing or incompatible thumbnail proxy'
+  else
+    Failure := RunDeskCueProxySelfTest(ProxyPath, 15000);
+  if Failure <> '' then
+  begin
+    Log('Post-install verification failed: ' + Failure + '. Repair by rerunning Setup in the same directory: ' + WizardDirValue);
+    InstalledProxyFailure := Failure + '. ' + ExpandConstant('{cm:ProxyRepairHint}');
+    if not WizardSilent then SuppressibleMsgBox(InstalledProxyFailure, mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  InstalledProxyCheckFailed := False;
+end;
+
+function CanLaunchVerifiedDeskCue: Boolean;
+begin
+  Result := not InstalledProxyCheckFailed;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and InstalledProxyCheckFailed then
+  begin
+    WizardForm.FinishedHeadingLabel.Caption := SetupMessage(msgErrorTitle);
+    WizardForm.FinishedLabel.Caption := InstalledProxyFailure;
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if InstalledProxyCheckFailed then Result := 12 else Result := 0;
 end;
 
 function HasStoreDeskCueUnderRegistryRoot(RootKey: Integer; SubKeyPath: string; SourceLabel: string): Boolean;
@@ -1128,18 +1590,45 @@ begin
   end;
 end;
 
+#include "DeskCue.Update.iss"
+
 function PrepareDirectInstallPlan: Boolean;
 var
   ExplicitDirectory: string;
   MessageText: string;
   ExistingMachine: Integer;
+  MigrationApproved: Boolean;
+  MigrationChoice: Integer;
+  MigrationButtons: TArrayOfString;
+  RelaunchErrorCode: Integer;
 begin
   Result := False;
   DirectInstallUpgrade := False;
+  AutomaticUpdate := False;
+  PendingPerUserMigrationSourcePath := '';
+  PendingPerUserMigrationAutoStart := False;
   CollectDirectInstallCandidates;
 
+  ExplicitDirectory := '';
   if TryReadExplicitDirectory(ExplicitDirectory) and IsDeskCueInstallPath(ExplicitDirectory) then
     AddInstallCandidate(ExplicitDirectory, 'explicit /DIR path', True);
+
+  // x64 Setup can start on ARM64 to guide old clients that picked the
+  // primary feed URL. Block an incompatible payload before ANY install.
+  if (ExpectedInstallerPeMachine <> DESKCUE_PE_MACHINE_ARM64) and (not IsX64Compatible) then
+  begin
+    Log('DeskCue update rejected: system cannot run x64.');
+    ExplainUpdateRejection(ExplicitDirectory, True);
+    Exit;
+  end;
+
+  if IsDeskCueUpdateRun then
+  begin
+    Result := PrepareAutomaticUpdate(ExplicitDirectory);
+    if not Result then
+      ExplainUpdateRejection(ExplicitDirectory, False);
+    Exit;
+  end;
 
   if ExistingInstallCount > 1 then
   begin
@@ -1155,13 +1644,17 @@ begin
 
   if ExistingInstallCount = 1 then
   begin
-    DirectInstallUpgrade := True;
-    if TryReadExplicitDirectory(ExplicitDirectory) and
-       (ExplicitDirectory <> '') and
-       (not SameInstallPath(ExplicitDirectory, ExistingInstallPath)) then
+    // Architecture guard: silently replacing a native ARM64 install with
+    // the emulated x64 build strands every future update on the x64 channel
+    // (the running x64 process always selects x64 assets). The deliberate
+    // conversion direction — the ARM64 installer over an x64 install —
+    // stays allowed.
+    if (ExpectedInstallerPeMachine <> DESKCUE_PE_MACHINE_ARM64) and
+       TryReadPeMachine(AddBackslash(ExistingInstallPath) + '{#MyAppExeName}', ExistingMachine) and
+       (ExistingMachine = DESKCUE_PE_MACHINE_ARM64) then
     begin
-      MessageText := FmtMessage(ExpandConstant('{cm:UpgradeDirectoryMismatch}'), [ExistingInstallPath, ExplicitDirectory]);
-      Log('DeskCue installation blocked because /DIR does not match the existing install: ' + ExplicitDirectory);
+      MessageText := FmtMessage(ExpandConstant('{cm:ArchitectureMismatchBody}'), [ExistingInstallPath]);
+      Log('DeskCue installation blocked: the existing DeskCue.exe is the native ARM64 build; this installer is x64.');
       if not ShouldSuppressDirectInstallMessages then
         MsgBox(MessageText, mbError, MB_OK);
       DirectInstallUpgrade := False;
@@ -1174,6 +1667,45 @@ begin
         HasLoadedUserHiveRegistrationForPath(ExistingInstallPath) or
         IsPerUserProfileInstallPath(ExistingInstallPath)) then
     begin
+      if CanMigrateCurrentUserInstallPath(ExistingInstallPath) and
+         IsPerUserMigrationTargetCompatible(ExplicitDirectory, ExistingInstallPath) and
+         (HasInstallerCmdArg('/MIGRATEPERUSER') or
+          (not IsSilentInstallerRun) or
+          HasInstallerCmdArg('/ALLUSERS')) then
+      begin
+        if LegacyMigrationWouldRemoveOtherHandlers(ExistingInstallPath) then
+        begin
+          MessageText := ExpandConstant('{cm:PerUserUpdateFirst}');
+          if not ShouldSuppressDirectInstallMessages then
+            MsgBox(MessageText, mbInformation, MB_OK);
+          DirectInstallUpgrade := False;
+          Exit;
+        end;
+        MigrationApproved :=
+          HasInstallerCmdArg('/MIGRATEPERUSER') or
+          ShouldSuppressDirectInstallMessages or
+          (IsSilentInstallerRun and HasInstallerCmdArg('/ALLUSERS'));
+        if not MigrationApproved then
+        begin
+          MessageText := FmtMessage(ExpandConstant('{cm:PerUserMigrateConfirmBody}'), [ExistingInstallPath]);
+          MigrationApproved :=
+            MsgBox(MessageText, mbConfirmation, MB_YESNO or MB_DEFBUTTON1) = IDYES;
+        end;
+
+        if not MigrationApproved then
+        begin
+          Log('DeskCue setup cancelled by user at per-user to all-users migration confirmation.');
+          DirectInstallUpgrade := False;
+          Exit;
+        end;
+
+        PendingPerUserMigrationSourcePath := ExistingInstallPath;
+        DirectInstallUpgrade := False;
+        Log('DeskCue will migrate per-user installation from "' + ExistingInstallPath + '" to all-users mode.');
+        Result := True;
+        Exit;
+      end;
+
       MessageText := FmtMessage(ExpandConstant('{cm:PerUserUpgradeScopeMismatch}'), [ExistingInstallPath]);
       Log('DeskCue installation blocked: existing per-user installation cannot be upgraded in all-users mode: ' + ExistingInstallPath);
       if not ShouldSuppressDirectInstallMessages then
@@ -1193,21 +1725,74 @@ begin
       Exit;
     end;
 
-    // Architecture guard: silently replacing a native ARM64 install with
-    // the emulated x64 build strands every future update on the x64 channel
-    // (the running x64 process always selects x64 assets). The deliberate
-    // conversion direction — the ARM64 installer over an x64 install —
-    // stays allowed.
-    if (ExpectedInstallerPeMachine <> DESKCUE_PE_MACHINE_ARM64) and
-       TryReadPeMachine(AddBackslash(ExistingInstallPath) + '{#MyAppExeName}', ExistingMachine) and
-       (ExistingMachine = DESKCUE_PE_MACHINE_ARM64) then
+    DirectInstallUpgrade := True;
+    if (ExplicitDirectory <> '') and
+       (not SameInstallPath(ExplicitDirectory, ExistingInstallPath)) then
     begin
-      MessageText := FmtMessage(ExpandConstant('{cm:ArchitectureMismatchBody}'), [ExistingInstallPath]);
-      Log('DeskCue installation blocked: the existing DeskCue.exe is the native ARM64 build; this installer is x64.');
+      MessageText := FmtMessage(ExpandConstant('{cm:UpgradeDirectoryMismatch}'), [ExistingInstallPath, ExplicitDirectory]);
+      Log('DeskCue installation blocked because /DIR does not match the existing install: ' + ExplicitDirectory);
       if not ShouldSuppressDirectInstallMessages then
         MsgBox(MessageText, mbError, MB_OK);
       DirectInstallUpgrade := False;
       Exit;
+    end;
+
+    // Interactive upgrade of a per-user install: because UsePreviousPrivileges=yes
+    // locks normal double-clicks into per-user mode without showing the Inno scope
+    // dialog, offer the option to change installation scope where safe.
+    // A location change alone cannot enable UIAccess in unsigned builds.
+    // Never trigger on DeskCue.Updater (/CURRENTUSER) or silent runs.
+    if (not IsAdminInstallMode) and
+       (not HasInstallerCmdArg('/CURRENTUSER')) and
+       (not HasInstallerCmdArg('/MIGRATEPERUSER')) and
+       (not IsSilentInstallerRun) and
+       (ExplicitDirectory = '') and
+       CanMigrateCurrentUserInstallPath(ExistingInstallPath) and
+       not LegacyMigrationWouldRemoveOtherHandlers(ExistingInstallPath) then
+    begin
+      MigrationButtons := [
+        ExpandConstant('{cm:PerUserMigrateToAllUsersButton}'),
+        ExpandConstant('{cm:PerUserKeepInPlaceButton}')];
+      MigrationChoice := SuppressibleTaskDialogMsgBox(
+        ExpandConstant('{cm:PerUserMigrateTitle}'),
+        FmtMessage(ExpandConstant('{cm:PerUserMigratePrompt}'), [ExistingInstallPath]),
+        mbConfirmation,
+        MB_YESNOCANCEL,
+        MigrationButtons,
+        0,
+        IDNO);
+
+      if MigrationChoice = IDCANCEL then
+      begin
+        Log('DeskCue setup cancelled by user at per-user migration prompt.');
+        DirectInstallUpgrade := False;
+        Exit;
+      end;
+
+      if MigrationChoice = IDYES then
+      begin
+        RelaunchErrorCode := 0;
+        if ShellExec(
+             'runas',
+             ExpandConstant('{srcexe}'),
+             BuildPerUserMigrateAllUsersParams,
+             '',
+             SW_SHOWNORMAL,
+             ewNoWait,
+             RelaunchErrorCode) then
+        begin
+          Log('DeskCue launched elevated all-users setup to migrate per-user installation: ' + ExistingInstallPath);
+          DirectInstallUpgrade := False;
+          Exit;
+        end;
+
+        Log('DeskCue elevated migration relaunch declined or failed (errorCode=' + IntToStr(RelaunchErrorCode) + ').');
+        MsgBox(ExpandConstant('{cm:PerUserMigrateElevationCancelled}'), mbInformation, MB_OK);
+        DirectInstallUpgrade := False;
+        Exit;
+      end;
+
+      Log('User chose in-place per-user upgrade at: ' + ExistingInstallPath);
     end;
 
     Log('DeskCue upgrade locked to existing install directory: ' + ExistingInstallPath);

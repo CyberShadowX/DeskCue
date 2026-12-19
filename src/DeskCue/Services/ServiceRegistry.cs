@@ -97,7 +97,7 @@ public sealed class DeskCueServiceContainer : IDisposable
     public IAppUpdateService AppUpdateService =>
         GetOrCreate(
             ref _appUpdateService,
-            static _ => AppUpdateServiceFactory.Create(AppDistributionService.Current));
+            static c => AppUpdateServiceFactory.Create(AppDistributionService.Current, () => c.SettingsService.Settings.Core.AutoSwitchUpdateRoute));
 
     private T GetOrCreate<T>(ref T? slot, Func<DeskCueServiceContainer, T> factory)
         where T : class

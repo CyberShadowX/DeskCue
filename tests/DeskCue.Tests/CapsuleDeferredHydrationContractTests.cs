@@ -174,11 +174,14 @@ public sealed class CapsuleDeferredHydrationContractTests
         Assert.DoesNotContain("x:Key=\"PerformanceSettingsSectionTemplate\"", xaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"CapsuleModeSection\"", xaml, StringComparison.Ordinal);
 
+        Assert.Contains("x:Name=\"PerformanceInlineCard\"", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Settings.Capsule.KeepWarm.Title", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("KeepCapsuleContentWarm, Mode=TwoWay", xaml, StringComparison.Ordinal);
+
         string capsuleSectionXaml = File.ReadAllText(TestPaths.FromRepository(
             "src/DeskCue/Views/SettingsSections/CapsuleModeSettingsSection.xaml"));
-        Assert.Contains("svc:Localized.HeaderKey=\"Settings.Capsule.KeepWarm.Title\"", capsuleSectionXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Settings.Capsule.KeepWarm", capsuleSectionXaml, StringComparison.Ordinal);
         Assert.Contains("IsEnabled=\"{Binding IsCapsuleActive}\"", capsuleSectionXaml, StringComparison.Ordinal);
-        Assert.Contains("IsOn=\"{x:Bind Performance.KeepCapsuleContentWarm, Mode=TwoWay}\"", capsuleSectionXaml, StringComparison.Ordinal);
 
         string collapseSource = File.ReadAllText(TestPaths.FromRepository(
             "src/DeskCue/Views/WidgetWindowBase.Collapse.cs"));
@@ -224,5 +227,16 @@ public sealed class CapsuleDeferredHydrationContractTests
         Assert.True(start >= 0, $"Missing start marker: {startMarker}");
         Assert.True(end > start, $"Missing end marker: {endMarker}");
         return source[start..end];
+    }
+
+    private static void AssertAscending(string source, string context, params string[] markers)
+    {
+        int previous = -1;
+        foreach (string marker in markers)
+        {
+            int index = source.IndexOf(marker, previous + 1, StringComparison.Ordinal);
+            Assert.True(index > previous, $"{context}: expected \"{marker}\" after the previous marker");
+            previous = index;
+        }
     }
 }

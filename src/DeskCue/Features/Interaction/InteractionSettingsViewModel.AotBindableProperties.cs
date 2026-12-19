@@ -21,9 +21,13 @@ namespace DeskCue.Features.Interaction;
     nameof(HotkeyWarningText),
     nameof(IsDynamicLayerMode),
     nameof(LayerMode),
+    nameof(ShellContextMenuAvailable),
+    nameof(ShellContextMenuDescription),
+    nameof(ShellContextMenuEnabled),
     nameof(ShowDesktopBehavior),
     nameof(SnapEnabled),
     nameof(SnapSpacing),
+    nameof(GridSnap),
     nameof(SnapSpacingText)
 ], [])]
 public sealed partial class InteractionSettingsViewModel

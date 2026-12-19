@@ -9,7 +9,7 @@ namespace DeskCue.Services.Lyrics;
 public sealed class LrclibLyricsProvider
 {
     private const string SearchEndpoint = "https://lrclib.net/api/search";
-    private const string ClientUserAgent = "DeskCue/1.6.2 (https://github.com/CyberShadowX/DeskCue)";
+    private const string ClientUserAgent = "DeskCue/1.6.3 (https://github.com/CyberShadowX/DeskCue)";
     private static readonly HttpClient SharedHttpClient = CreateHttpClient();
 
     private readonly HttpClient _httpClient;

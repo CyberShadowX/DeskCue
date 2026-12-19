@@ -10,6 +10,7 @@ namespace DeskCue.Features.FileDisplay;
     nameof(HideShortcutExtensionWhenShowingFileExtensions),
     nameof(ShowFileExtensions),
     nameof(ShowFileItemPathTooltips),
+    nameof(ShowFileWidgetScrollBar),
     nameof(ShowImageFilesAsIcons),
     nameof(ShowImageThumbnails),
     nameof(ShowListItemDetails)

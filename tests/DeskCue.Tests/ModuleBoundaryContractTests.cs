@@ -506,6 +506,10 @@ public sealed class ModuleBoundaryContractTests
         // a primary the same commit created — composite-save rollback inside
         // the store's owned surface.
         ["src/DeskCue/Services/ResilientJsonStore.cs"] = 9,
+        // AppData root bootstrap & relocation service: atomic tmp+move on the
+        // bootstrap pointer plus staging/empty-legacy directory cleanup.
+        ["src/DeskCue/Services/Storage/AppDataRootBootstrapStore.cs"] = 4,
+        ["src/DeskCue/Services/Storage/AppDataRootMigrationService.cs"] = 3,
         ["src/DeskCue/Services/TodoWidgetStore.cs"] = 5,
         ["src/DeskCue/Services/VirtualDropFileNameResolver.cs"] = 1,
         ["src/DeskCue/Services/WidgetManager.FeatureWidgets.cs"] = 1,

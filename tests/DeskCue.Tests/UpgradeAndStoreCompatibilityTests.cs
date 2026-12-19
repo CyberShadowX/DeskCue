@@ -334,37 +334,26 @@ public sealed class UpgradeAndStoreCompatibilityTests : IDisposable
     }
 
     [Theory]
-    [InlineData("--await-parent-exit {0}", true)]
-    [InlineData("  --AWAIT-PARENT-EXIT\t{0}  ", false)]
-    [InlineData("--await-parent-exit={0}", false)]
-    public void StoreAppsFolderRelaunch_PreservesParentForEitherActivation(string template, bool firstSucceeds)
+    [InlineData("--await-parent-exit {0}")]
+    [InlineData("  --AWAIT-PARENT-EXIT\t{0}  ")]
+    [InlineData("--await-parent-exit={0}")]
+    public void StoreAppsFolderRelaunch_PreservesParentForDesktopActivation(string template)
     {
         string markerRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "ParentMarker")).FullName;
         int syntheticParentPid = Environment.ProcessId + 1000;
-        int firstCalls = 0;
-        int fallbackCalls = 0;
+        int calls = 0;
 
         bool started = DragDropPermissionService.TryActivateAppsFolder(
             string.Format(System.Globalization.CultureInfo.InvariantCulture, template, syntheticParentPid),
             () =>
             {
-                firstCalls++;
-                if (firstSucceeds)
-                {
-                    Assert.Equal(syntheticParentPid, DragDropPermissionService.TryConsumeAwaitParentExitFallbackMarker(markerRoot));
-                }
-                return firstSucceeds;
-            },
-            () =>
-            {
-                fallbackCalls++;
+                calls++;
                 Assert.Equal(syntheticParentPid, DragDropPermissionService.TryConsumeAwaitParentExitFallbackMarker(markerRoot));
                 return true;
             }, markerRoot);
 
         Assert.True(started);
-        Assert.Equal(1, firstCalls);
-        Assert.Equal(firstSucceeds ? 0 : 1, fallbackCalls);
+        Assert.Equal(1, calls);
         Assert.Null(DragDropPermissionService.TryConsumeAwaitParentExitFallbackMarker(markerRoot));
     }
 
@@ -384,7 +373,7 @@ public sealed class UpgradeAndStoreCompatibilityTests : IDisposable
         int activationCalls = 0;
         bool Activate() { activationCalls++; return true; }
 
-        Assert.False(DragDropPermissionService.TryActivateAppsFolder(arguments, Activate, Activate, _tempRoot));
+        Assert.False(DragDropPermissionService.TryActivateAppsFolder(arguments, Activate, _tempRoot));
         Assert.Equal(0, activationCalls);
         Assert.Empty(Directory.EnumerateFileSystemEntries(_tempRoot));
     }
@@ -395,7 +384,7 @@ public sealed class UpgradeAndStoreCompatibilityTests : IDisposable
         string unavailableRoot = Path.Combine(_tempRoot, "file");
         File.WriteAllText(unavailableRoot, "existing");
 
-        Assert.True(DragDropPermissionService.TryActivateAppsFolder(" \t", () => false, () => true, unavailableRoot));
+        Assert.True(DragDropPermissionService.TryActivateAppsFolder(" \t", () => true, unavailableRoot));
         Assert.Equal("existing", File.ReadAllText(unavailableRoot));
     }
 
@@ -406,14 +395,14 @@ public sealed class UpgradeAndStoreCompatibilityTests : IDisposable
         File.WriteAllText(unavailableRoot, "existing");
         bool Activate() => throw new InvalidOperationException("Parent PID must be saved before activation.");
 
-        Assert.False(DragDropPermissionService.TryActivateAppsFolder("--await-parent-exit 123", Activate, Activate, unavailableRoot));
+        Assert.False(DragDropPermissionService.TryActivateAppsFolder("--await-parent-exit 123", Activate, unavailableRoot));
         Assert.Equal("existing", File.ReadAllText(unavailableRoot));
     }
 
     [Fact]
-    public void StoreAppsFolderRelaunch_ClearsParentWhenBothActivationsFail()
+    public void StoreAppsFolderRelaunch_ClearsParentWhenActivationFails()
     {
-        Assert.False(DragDropPermissionService.TryActivateAppsFolder("--await-parent-exit 123", () => false, () => false, _tempRoot));
+        Assert.False(DragDropPermissionService.TryActivateAppsFolder("--await-parent-exit 123", () => false, _tempRoot));
         Assert.Empty(Directory.EnumerateFileSystemEntries(_tempRoot));
     }
 

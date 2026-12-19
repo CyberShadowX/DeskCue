@@ -3,6 +3,8 @@ members = [
     "deskcue-native",
     "deskcue-audio-session-fixture",
     "deskcue-thumbnail-proxy",
+    "deskcue-shell-ext",
+    "deskcue-uiaccess",
 ]
 resolver = "3"
 

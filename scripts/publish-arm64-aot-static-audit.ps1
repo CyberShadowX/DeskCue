@@ -361,6 +361,9 @@ $requiredFiles = @(
     "DeskCue.exe",
     "DeskCue.Updater.exe",
     "DeskCue.ThumbnailProxy.exe",
+    "DeskCue.UIAccess.exe",
+    "deskcue_shell_ext.dll",
+    "DeskCue.Shell.msix",
     "DeskCue.pri",
     "deskcue_native.dll",
     "deskcue_qjs.dll"
@@ -373,6 +376,9 @@ foreach ($requiredFile in $requiredFiles) {
 
 foreach ($moduleName in @(
         "DeskCue.ThumbnailProxy.exe",
+        "DeskCue.UIAccess.exe",
+        "deskcue_shell_ext.dll",
+        "DeskCue.Shell.msix",
         "deskcue_native.dll",
         "deskcue_qjs.dll")) {
     $matches = @(Get-ChildItem -LiteralPath $publishDir -Filter $moduleName -File -Recurse)
@@ -420,6 +426,8 @@ foreach ($requiredSymbol in @(
         "DeskCue.pdb",
         "DeskCue.Updater.pdb",
         "DeskCue.ThumbnailProxy.pdb",
+        "DeskCue.UIAccess.pdb",
+        "deskcue_shell_ext.pdb",
         "deskcue_native.pdb",
         "deskcue_qjs.pdb")) {
     if (-not ($symbolFiles | Where-Object Name -eq $requiredSymbol)) {
@@ -454,6 +462,8 @@ $peResults = @(
             "DeskCue.exe",
             "DeskCue.Updater.exe",
             "DeskCue.ThumbnailProxy.exe",
+            "DeskCue.UIAccess.exe",
+            "deskcue_shell_ext.dll",
             "deskcue_native.dll",
             "deskcue_qjs.dll")) {
         $path = Join-Path $publishDir $fileName

@@ -20,5 +20,6 @@ internal static class TestEnvironment
         DeskCueDataPathService.InitializeForTests(ApplicationRoot);
         DeviceIdentity.DataRootOverride = DeskCueDataPathService.Current.DataDirectory;
         DeskCue.App.TestLogFilePathOverride = DeskCueDataPathService.Current.LogFilePath;
+        DeskCue.Updater.Program.TestLogPath = DeskCueDataPathService.Current.UpdaterLogFilePath;
     }
 }

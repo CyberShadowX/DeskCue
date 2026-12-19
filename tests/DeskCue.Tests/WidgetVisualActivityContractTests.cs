@@ -505,7 +505,7 @@ public sealed class WidgetVisualActivityContractTests
 
     [Theory]
     [InlineData(
-        "src/DeskCue/Views/ContentWidgetWindow.TrayAnimations.cs",
+        "src/DeskCue/Views/ContentWidgetWindow.xaml.cs",
         "AppWindow.Hide();")]
     public void VisualActivity_SuspendsOnlyAfterNativeWindowHide(
         string relativePath,

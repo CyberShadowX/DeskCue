@@ -16,6 +16,7 @@ public sealed class DeskCueUpdaterTests
         Assert.Contains("/CURRENTUSER", arguments);
         Assert.DoesNotContain("/ALLUSERS", arguments);
         Assert.Contains("/SILENT", arguments);
+        Assert.Contains("/DESKCUEUPDATE", arguments);
         Assert.Contains("/SP-", arguments);
         Assert.Contains("/NORESTART", arguments);
         Assert.Contains("/FORCECLOSEAPPLICATIONS", arguments);
@@ -75,6 +76,7 @@ public sealed class DeskCueUpdaterTests
             installerLanguage: "english");
 
         Assert.DoesNotContain("/SILENT", arguments);
+        Assert.DoesNotContain("/DESKCUEUPDATE", arguments);
         Assert.DoesNotContain(arguments, argument =>
             argument.StartsWith("/LANG=", StringComparison.OrdinalIgnoreCase));
     }
@@ -93,6 +95,8 @@ public sealed class DeskCueUpdaterTests
     [InlineData("arabic", "arabic")]
     [InlineData("bengali", "bengali")]
     [InlineData("russian", "russian")]
+    [InlineData("korean", "korean")]
+    [InlineData("turkish", "turkish")]
     [InlineData("", "")]
     [InlineData(null, "")]
     [InlineData("zh-CN", "")]
@@ -167,15 +171,24 @@ public sealed class DeskCueUpdaterTests
     }
 
     [Theory]
-    [InlineData(1, true, false, true, "failed")]
-    [InlineData(1, true, false, false, "cancelled")]
-    [InlineData(1, true, true, true, "failed")]
-    [InlineData(2, true, false, true, "cancelled")]
-    public void ElevationSignaturePolicyBlock_MapsToFailedInsteadOfCancelled(
+    // Unsigned installer under ValidateAdminCodeSignatures=1 -> blocked-by-policy:
+    [InlineData(1, true, false, true, false, "blocked-by-policy")]
+    // Signed 1.6.3+ installer under ValidateAdminCodeSignatures=1 -> genuine UAC cancellation:
+    [InlineData(1, true, false, true, true, "cancelled")]
+    // ValidateAdminCodeSignatures=0 -> UAC cancellation regardless of signature:
+    [InlineData(1, true, false, false, false, "cancelled")]
+    [InlineData(1, true, false, false, true, "cancelled")]
+    // Inner installer already opened log and then exited 1 -> real install failure:
+    [InlineData(1, true, true, true, true, "failed")]
+    [InlineData(1, true, true, true, false, "failed")]
+    // Explicit cancellation code:
+    [InlineData(2, true, false, true, false, "cancelled")]
+    public void ElevationSignaturePolicyAndSignedUacCancellation_ClassifyAccurately(
         int exitCode,
         bool elevationRequired,
         bool installerLogWritten,
         bool validateAdminCodeSignatures,
+        bool installerHasValidSignature,
         string expected)
     {
         Assert.Equal(
@@ -184,7 +197,8 @@ public sealed class DeskCueUpdaterTests
                 exitCode,
                 elevationRequired,
                 installerLogWritten,
-                validateAdminCodeSignatures));
+                validateAdminCodeSignatures,
+                installerHasValidSignature));
     }
 
     [Theory]
@@ -252,27 +266,31 @@ public sealed class DeskCueUpdaterTests
     }
 
     [Fact]
-    public void ResolveUpdateInstallResultDialog_RoutesBlockedByPolicyToDedicatedCopyAndStoreAction()
+    public void ResolveUpdateInstallResultDialog_RoutesBlockedByPolicyToBothManualDownloadAndStoreAction()
     {
         var policySpec = DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog("blocked-by-policy");
         Assert.Equal("Settings.Update.InstallBlockedByPolicyTitle", policySpec.TitleKey);
         Assert.Equal("Settings.Update.InstallBlockedByPolicyBody", policySpec.BodyKey);
-        Assert.True(policySpec.OfferMicrosoftStoreInsteadOfManualDownload);
+        Assert.True(policySpec.OfferManualDownload);
+        Assert.True(policySpec.OfferSigningHelp);
 
         var cancelledSpec = DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog("cancelled");
         Assert.Equal("Settings.Update.InstallCancelledTitle", cancelledSpec.TitleKey);
         Assert.Equal("Settings.Update.InstallCancelledBody", cancelledSpec.BodyKey);
-        Assert.False(cancelledSpec.OfferMicrosoftStoreInsteadOfManualDownload);
+        Assert.True(cancelledSpec.OfferManualDownload);
+        Assert.False(cancelledSpec.OfferSigningHelp);
 
         var mismatchSpec = DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog("path-mismatch");
         Assert.Equal("Settings.Update.InstallFailedTitle", mismatchSpec.TitleKey);
         Assert.Equal("Settings.Update.InstallPathMismatchBody", mismatchSpec.BodyKey);
-        Assert.False(mismatchSpec.OfferMicrosoftStoreInsteadOfManualDownload);
+        Assert.True(mismatchSpec.OfferManualDownload);
+        Assert.False(mismatchSpec.OfferSigningHelp);
 
         var failedSpec = DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog("failed");
         Assert.Equal("Settings.Update.InstallFailedTitle", failedSpec.TitleKey);
         Assert.Equal("Settings.Update.InstallFailedBody", failedSpec.BodyKey);
-        Assert.False(failedSpec.OfferMicrosoftStoreInsteadOfManualDownload);
+        Assert.True(failedSpec.OfferManualDownload);
+        Assert.False(failedSpec.OfferSigningHelp);
     }
 
     [Fact]
@@ -290,5 +308,180 @@ public sealed class DeskCueUpdaterTests
         Assert.False(decoded.Success);
         Assert.True(decoded.BlockedByPolicy);
         Assert.Equal("Blocked by Smart App Control", decoded.ErrorMessage);
+    }
+
+    [Fact]
+    public void VerifyInstallerIntegrityBeforeLaunch_EnforcesNonEmptySha256SignatureAndMissingFileGuards()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"DeskCue_UpdaterIntegrity_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string installerPath = Path.Combine(tempDir, "DeskCueSetup.exe");
+            byte[] payload = "DeskCue-Test-Installer-Payload-v1"u8.ToArray();
+            File.WriteAllBytes(installerPath, payload);
+            string expectedHex = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload));
+
+            static DeskCue.UpdaterPlatform.AuthenticodeVerificationResult TrustedStub(string _) =>
+                new(
+                    IsTrustedOfficialRelease: true,
+                    HasAnyValidAuthenticodeSignature: true,
+                    WinTrustStatus: 0,
+                    SignerCommonName: "CyberShadowX",
+                    RootThumbprint: "D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092",
+                    FailureReason: string.Empty);
+
+            static DeskCue.UpdaterPlatform.AuthenticodeVerificationResult UntrustedStub(string _) =>
+                new(
+                    IsTrustedOfficialRelease: false,
+                    HasAnyValidAuthenticodeSignature: false,
+                    WinTrustStatus: DeskCue.UpdaterPlatform.AuthenticodeTrustVerifier.TrustENoSignature,
+                    SignerCommonName: null,
+                    RootThumbprint: null,
+                    FailureReason: "Unsigned");
+
+            // Valid SHA-256 + trusted official signature passes:
+            Assert.True(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(installerPath, expectedHex, TrustedStub));
+            Assert.True(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(
+                installerPath,
+                $"sha256:{expectedHex.ToLowerInvariant()}",
+                TrustedStub));
+
+            // Empty or whitespace SHA-256 bypass is strictly rejected:
+            Assert.False(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(installerPath, string.Empty, TrustedStub));
+            Assert.False(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(installerPath, "   ", TrustedStub));
+
+            // Untrusted signature is rejected even when SHA-256 matches:
+            Assert.False(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(installerPath, expectedHex, UntrustedStub));
+            // Production overload invokes real WinVerifyTrust and rejects unsigned payload:
+            Assert.False(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(installerPath, expectedHex));
+
+            // Mismatched SHA-256 or missing file is rejected:
+            Assert.False(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(
+                installerPath,
+                new string('0', 64),
+                TrustedStub));
+            Assert.False(DeskCue.Updater.Program.VerifyInstallerIntegrityBeforeLaunch(
+                Path.Combine(tempDir, "missing.exe"),
+                expectedHex,
+                TrustedStub));
+
+            // VerifyAndLockInstallerBeforeLaunch keeps a FileShare.Read handle open to block TOCTOU writes
+            // while still permitting concurrent read/execute opens by Windows CreateProcess/SetupLdr:
+            bool lockedOk = DeskCue.Updater.Program.VerifyAndLockInstallerBeforeLaunch(
+                installerPath,
+                expectedHex,
+                static (path, handle) =>
+                {
+                    Assert.NotNull(handle);
+                    Assert.False(handle.IsInvalid);
+                    Assert.False(handle.IsClosed);
+                    return TrustedStub(path);
+                },
+                out _,
+                out FileStream? heldReadLock);
+            Assert.True(lockedOk);
+            Assert.NotNull(heldReadLock);
+            using (heldReadLock)
+            {
+                Assert.Throws<IOException>(() =>
+                    new FileStream(installerPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite));
+                using var concurrentReader = new FileStream(installerPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                Assert.Equal(payload.Length, concurrentReader.Length);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Theory]
+    [InlineData(null, "1.6.4", false)] // check-only button or external activation
+    [InlineData("", "", false)]
+    [InlineData("1.6.4", null, false)]
+    [InlineData("1.6.4", "1.6.5", false)]
+    [InlineData("1.6.4", "1.6.4", true)]
+    public void RestartConsentAppliesOnlyToTheSelectedVersion(string? approved, string? offered, bool expected)
+    {
+        Assert.Equal(expected, DeskCue.Views.SettingsWindow.HasUpdateRestartConsent(approved, offered));
+    }
+
+    [Theory]
+    [InlineData(5, "access-denied", "Settings.Update.InstallAccessDeniedBody")]
+    [InlineData(740, "access-denied", "Settings.Update.InstallAccessDeniedBody")]
+    [InlineData(32, "files-in-use", "Settings.Update.InstallFilesInUseBody")]
+    [InlineData(33, "files-in-use", "Settings.Update.InstallFilesInUseBody")]
+    public void LaunchErrorsRemainDistinctFromSetupCancellation(int win32, string expected, string key)
+    {
+        int code = DeskCue.Updater.Program.GetLaunchFailureExitCode(win32);
+        string outcome = DeskCue.Updater.Program.GetIncompleteUpdateOutcome(code);
+        Assert.Equal(expected, DeskCue.App.NormalizeUpdateInstallOutcome(outcome));
+        Assert.Equal(key, DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog(outcome).BodyKey);
+        Assert.Equal("cancelled", DeskCue.Updater.Program.GetIncompleteUpdateOutcome(5));
+    }
+
+    [Theory]
+    [InlineData(12)]
+    [InlineData(DeskCue.Updater.Program.VersionMismatchExitCode)]
+    public void VerificationFailuresSurviveSettingsHostRelaunch(int code)
+    {
+        string outcome = DeskCue.Updater.Program.GetIncompleteUpdateOutcome(code);
+        Assert.Equal("verification-failed", DeskCue.App.SettingsHostLaunch.TryGetInstallResultArgument(
+            ["DeskCue.exe", "--settings", "1234", "--settings-install-result", outcome]));
+        Assert.Equal("Settings.Update.InstallVerificationFailedBody",
+            DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog(outcome).BodyKey);
+    }
+
+    [Fact]
+    public void AppToHelperPinsTargetAndRetainsLegacySilentFlag()
+    {
+        var request = new DeskCue.Services.SettingsIpcStartInstaller(@"D:\My Downloads\setup.exe", true, "zh-CN");
+        var info = DeskCue.Services.SettingsIpcJsonContext.Default.SettingsIpcStartInstaller;
+        string? payload = DeskCue.Services.SettingsIpcPayload.Encode(request, info);
+        var command = DeskCue.Services.SettingsIpcPayload.Decode(payload, info);
+        Assert.NotNull(command);
+        Assert.True(command.Silent);
+        var start = new System.Diagnostics.ProcessStartInfo();
+        DeskCue.Services.AppUpdateService.AddAutomaticInstallArguments(start, "v1.6.4", command.AppCultureName);
+        Assert.Contains("--silent", start.ArgumentList);
+        var parsed = DeskCue.Updater.Program.UpdateOptions.Parse(start.ArgumentList);
+        Assert.True(parsed.Silent);
+        Assert.Equal("1.6.4", parsed.TargetVersion);
+        Assert.Equal("chinesesimplified", parsed.InstallerLanguage);
+        var legacy = DeskCue.Updater.Program.UpdateOptions.Parse(["--silent"]);
+        Assert.True(legacy.Silent);
+        Assert.Null(legacy.TargetVersion);
+        Assert.True(DeskCue.Updater.Program.UpdateOptions.Parse(["--target-version", "1.6.4"]).Silent);
+    }
+
+    [Fact]
+    public void UpdateOptionsParse_ParsesFlagsValuesAndHandlesMalformedTail()
+    {
+        DeskCue.Updater.Program.UpdateOptions parsed = DeskCue.Updater.Program.UpdateOptions.Parse(
+        [
+            "--pid", "4242",
+            "--installer", @"C:\Temp\DeskCueSetup.exe",
+            "--sha256", "ABCDEF",
+            "--app", @"C:\Apps\DeskCue\DeskCue.exe",
+            "--install-dir", @"C:\Apps\DeskCue",
+            "--installer-lang", "chinesesimplified",
+            "--silent",
+            "--restart-only",
+            "--installer" // dangling value-less flag at tail must not throw
+        ]);
+
+        Assert.Equal(4242, parsed.ParentProcessId);
+        Assert.Equal(@"C:\Temp\DeskCueSetup.exe", parsed.InstallerPath);
+        Assert.Equal("ABCDEF", parsed.ExpectedSha256);
+        Assert.Equal(@"C:\Apps\DeskCue\DeskCue.exe", parsed.AppPath);
+        Assert.Equal(@"C:\Apps\DeskCue", parsed.InstallDirectory);
+        Assert.Equal("chinesesimplified", parsed.InstallerLanguage);
+        Assert.True(parsed.Silent);
+        Assert.True(parsed.RestartOnly);
+
+        DeskCue.Updater.Program.UpdateOptions badPid = DeskCue.Updater.Program.UpdateOptions.Parse(
+            ["--pid", "not-a-number"]);
+        Assert.Equal(0, badPid.ParentProcessId);
     }
 }

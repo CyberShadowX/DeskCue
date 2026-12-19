@@ -432,11 +432,11 @@ public sealed class FileSurfaceParityContractTests
             externalFeedback,
             StringComparison.Ordinal);
         Assert.Contains(
-            "SuppressExternalDragOperationBadge(e);",
+            "SuppressExternalDragOperationBadge(e, HasActiveHostShellDragWindow());",
             externalFeedback,
             StringComparison.Ordinal);
         Assert.Contains(
-            "private static void SuppressExternalDragOperationBadge(DragEventArgs e)",
+            "private static void SuppressExternalDragOperationBadge(DragEventArgs e, bool hasShellVisual)",
             surface,
             StringComparison.Ordinal);
         Assert.Contains(
@@ -448,7 +448,7 @@ public sealed class FileSurfaceParityContractTests
             surface,
             StringComparison.Ordinal);
         Assert.Contains(
-            "e.DragUIOverride.IsContentVisible = false;",
+            "e.DragUIOverride.IsContentVisible = !hasShellVisual;",
             surface,
             StringComparison.Ordinal);
         Assert.DoesNotContain("GetSurfaceDropCaption", surface, StringComparison.Ordinal);
@@ -462,7 +462,7 @@ public sealed class FileSurfaceParityContractTests
             itemVisuals,
             StringComparison.Ordinal);
         Assert.Contains(
-            "SuppressExternalDragOperationBadge(e);",
+            "SuppressExternalDragOperationBadge(e, ",
             itemVisuals,
             StringComparison.Ordinal);
         Assert.DoesNotContain(
@@ -521,9 +521,9 @@ public sealed class FileSurfaceParityContractTests
         string source = File.ReadAllText(Path.Combine(
             FindRepositoryRoot(),
             "src/DeskCue/Controls/WidgetContents/FileSurfaceContent.xaml.cs"));
-        string paste = ReadPrivateMethod(
-            source,
-            "private async Task PasteDataPackageAsync");
+        string tracked = ReadPrivateMethod(source, "private async Task ImportPathsWithTrackedProgressAsync");
+        Assert.Contains("PastePreparedFilesAsync(", tracked, StringComparison.Ordinal);
+        string paste = ReadPrivateMethod(source, "private async Task PastePreparedFilesAsync");
 
         // Paste used to skip the drop channels' three guards entirely: a
         // source mid-transfer, an all-sources-already-in-destination no-op
@@ -1304,19 +1304,12 @@ public sealed class FileSurfaceParityContractTests
             root,
             "src/DeskCue/ViewModels/WidgetStackItem.AotBindableProperties.cs"));
 
-        int stackTemplatesStart = xaml.IndexOf(
-            "<DataTemplate x:Key=\"SurfaceFileStackIconTemplate\">",
-            StringComparison.Ordinal);
-        int stackTemplatesEnd = xaml.IndexOf(
-            "<controls:WidgetItemTemplateSelector",
-            stackTemplatesStart,
-            StringComparison.Ordinal);
-        Assert.True(stackTemplatesStart >= 0);
-        Assert.True(stackTemplatesEnd > stackTemplatesStart);
-
-        string stackTemplates = xaml.Substring(
-            stackTemplatesStart,
-            stackTemplatesEnd - stackTemplatesStart);
+        XNamespace xamlNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var templates = XDocument.Parse(xaml).Descendants()
+            .Where(element => element.Name.LocalName == "DataTemplate").ToList();
+        var icon = Assert.Single(templates, element => (string?)element.Attribute(xamlNs + "Key") == "SurfaceFileStackIconTemplate");
+        var list = Assert.Single(templates, element => (string?)element.Attribute(xamlNs + "Key") == "SurfaceFileStackListTemplate");
+        string stackTemplates = icon.ToString() + list;
         string[] rootBindingPaths = Regex.Matches(
                 stackTemplates,
                 @"\{Binding\s+([A-Za-z_][A-Za-z0-9_.]*)(?<options>[^}]*)\}")
@@ -1644,11 +1637,10 @@ public sealed class FileSurfaceParityContractTests
             "src/DeskCue/Views/ContentWidgetWindow.Commands.cs"));
 
         Assert.Contains("HostContextMenuOpening?.Invoke", surface, StringComparison.Ordinal);
-        Assert.Contains("WidgetChromeMenuBuilder.Create", host, StringComparison.Ordinal);
-        Assert.Contains(
-            "WidgetDangerActionStyle.Apply(closeWidget)",
-            host,
-            StringComparison.Ordinal);
+        Assert.Contains("e.OpenFileOptions =", host, StringComparison.Ordinal);
+        Assert.Contains("e.OpenWidgetActions =", host, StringComparison.Ordinal);
+        Assert.Contains("ContentWidgetShell.IsOverlayChromeMode", host, StringComparison.Ordinal);
+        Assert.Contains("WidgetDangerActionStyle.Apply(disableWidget)", host, StringComparison.Ordinal);
         Assert.Contains(
             "ShowCloseWidgetFlyout(ContentWidgetShell)",
             host,
@@ -1656,26 +1648,43 @@ public sealed class FileSurfaceParityContractTests
     }
 
     [Fact]
+    public void ExplorerTiles_KeepThePanelTemplateInXamlForNativeAot()
+    {
+        string folder = Path.Combine(FindRepositoryRoot(), "src/DeskCue/Controls/WidgetContents");
+        var xaml = XDocument.Load(Path.Combine(folder, "FileSurfaceContent.xaml"));
+        XNamespace ui = xaml.Root!.Name.Namespace;
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var tiles = xaml.Descendants(ui + "VisualState").Single(s => (string?)s.Attribute(x + "Name") == "ExplorerTiles");
+        var setter = tiles.Descendants(ui + "Setter").Single(s => (string?)s.Attribute("Target") == "ItemsList.ItemsPanel");
+        Assert.Equal("{StaticResource ExplorerTilesPanel}", (string?)setter.Attribute("Value"));
+        var template = xaml.Descendants(ui + "ItemsPanelTemplate")
+            .Single(t => (string?)t.Attribute(x + "Key") == "ExplorerTilesPanel");
+        Assert.NotNull(template.Element(ui + "ItemsWrapGrid"));
+        Assert.DoesNotContain("(ItemsPanelTemplate)Resources", File.ReadAllText(
+            Path.Combine(folder, "FileSurfaceContent.ExplorerView.cs")));
+    }
+
+    [Fact]
     public void FileBackgroundMenu_UsesTheRequestedActionOrder()
     {
         string source = File.ReadAllText(Path.Combine(
             FindRepositoryRoot(),
-            "src/DeskCue/Controls/WidgetContents/FileSurfaceContent.SelectionAndMenus.cs"));
-
-        // Windows 11 background layout: View / Sort by / Refresh /
-        // Paste / New / widget-specific tail. Updated with the context
-        // menu v3 batch (Win11 alignment).
+            "src/DeskCue/Controls/WidgetContents/FileSurfaceContent.ExplorerMenu.cs"));
+        Assert.DoesNotContain("CloseWidgetItem", source);
+        Assert.DoesNotContain("TitleStyleItem", source);
         string[] markers =
         [
-            "var view = new MenuFlyoutSubItem",
-            "var sortBy = new MenuFlyoutSubItem",
-            "CreateMenuItem(\"Common.Refresh\"",
-            "CreateMenuItem(\"Common.Paste\"",
-            "flyout.Items.Add(CreateNewSubMenu(hasMappedFolder))",
-            "flyout.Items.Add(hostItems.TitleStyleItem)",
-            "flyout.Items.Add(CreateStackSettingsMenu())",
-            "\"Widget.OpenStorageFolder\"",
-            "flyout.Items.Add(hostItems.CloseWidgetItem)"
+            "menu.Items.Add(view)",
+            "menu.Items.Add(sort)",
+            "menu.Items.Add(groups)",
+            "Command(\"Common.Paste\"",
+            "AddHistoryCommands(menu)",
+            "menu.Items.Add(CreateNewSubMenu(hasPath))",
+            "Command(\"Common.Properties\"",
+            "menu.Items.Add(deskCue)",
+            "Command(\"Settings.ManagedStorage.OpenTooltip\"",
+            "Command(\"ExplorerMenu.Terminal\"",
+            "Command(\"Widget.MoreSystemOperations\""
         ];
 
         int previousIndex = -1;
@@ -1956,30 +1965,14 @@ public sealed class FileSurfaceParityContractTests
     [Fact]
     public void LargeSurfaceDrop_ProbesCopiedPathsOffTheUiThread()
     {
-        string surface = File.ReadAllText(Path.Combine(
-            FindRepositoryRoot(),
+        string surface = File.ReadAllText(Path.Combine(FindRepositoryRoot(),
             "src/DeskCue/Controls/WidgetContents/FileSurfaceContent.xaml.cs"));
-        int methodStart = surface.IndexOf(
-            "private static async Task<DroppedFileBatch> GetSurfaceDropFilesAsync(",
-            StringComparison.Ordinal);
-        int methodEnd = surface.IndexOf(
-            "private async Task<IReadOnlyList<string>> ImportDroppedFilesAsync(",
-            methodStart,
-            StringComparison.Ordinal);
-        Assert.True(methodStart >= 0);
-        Assert.True(methodEnd > methodStart);
-        string method = surface[methodStart..methodEnd];
-
-        int copiedPaths = method.IndexOf(
-            "string[] paths = GetPackagePaths(dataView);",
-            StringComparison.Ordinal);
-        int offload = method.IndexOf("Task.Run(() => paths", StringComparison.Ordinal);
-        int filesystemProbe = method.IndexOf(
-            "File.Exists(path) || Directory.Exists(path)",
-            StringComparison.Ordinal);
-        Assert.True(copiedPaths >= 0);
-        Assert.True(offload > copiedPaths);
-        Assert.True(filesystemProbe > offload);
+        string shared = File.ReadAllText(Path.Combine(FindRepositoryRoot(),
+            "src/DeskCue/Services/DeskCueDragData.cs"));
+        Assert.Contains("DeskCueDragData.TryGetDroppedFilesAsync(dataView)", surface);
+        int copied = shared.IndexOf("string[] paths = GetRawInternalSourcePaths(dataView).ToArray();", StringComparison.Ordinal);
+        int offload = shared.IndexOf("Task.Run(() => ResolveDropPaths(paths))", StringComparison.Ordinal);
+        Assert.True(copied >= 0 && offload > copied);
     }
 
     [Fact]

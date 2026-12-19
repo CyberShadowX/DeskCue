@@ -24,7 +24,8 @@ public sealed class TodoWidgetStore
     private sealed record CachedTodoStoreSnapshot(
         DateTime LastWriteTimeUtc,
         long FileLength,
-        TodoWidgetData Snapshot);
+        TodoWidgetData Snapshot,
+        bool HasUnparseableFutureSchema);
 
     private static readonly object s_snapshotCacheLock = new();
     private static readonly Dictionary<string, CachedTodoStoreSnapshot> s_snapshotCache =
@@ -88,11 +89,17 @@ public sealed class TodoWidgetStore
                     cached.LastWriteTimeUtc == primaryInfo.LastWriteTimeUtc &&
                     cached.FileLength == primaryInfo.Length)
                 {
+                    // The write guard is a per-instance field while this cache is
+                    // static: a later store for the same path must inherit the
+                    // read-only state here, or its SaveAsync would overwrite the
+                    // newer-schema document the cached snapshot stands in for.
+                    _hasUnparseableFutureSchema = cached.HasUnparseableFutureSchema;
                     return cached.Snapshot;
                 }
             }
         }
 
+        string? inferredDataDirectory = TryInferDataDirectoryFromStorePath(_storePath);
         bool unparseableFuture = false;
         TodoWidgetData loaded = await ResilientJsonStore.LoadAsync(
             _storePath,
@@ -104,18 +111,20 @@ public sealed class TodoWidgetStore
                 static d => d.Version,
                 parsed => Normalize(
                     parsed,
-                    forceDowngradeDueTimeRecovery: parsed is { Version: >= 4 } && !HasPersistedHasDueTimeProperty(json)),
+                    forceDowngradeDueTimeRecovery: parsed is { Version: >= 4 } && !HasPersistedHasDueTimeProperty(json),
+                    currentDataDirectory: inferredDataDirectory),
                 static ver => new TodoWidgetData { Version = ver },
                 out unparseableFuture),
-            () => Normalize(new TodoWidgetData()),
+            () => Normalize(new TodoWidgetData(), currentDataDirectory: inferredDataDirectory),
             nameof(TodoWidgetStore)).ConfigureAwait(false);
         _hasUnparseableFutureSchema = unparseableFuture;
 
-        UpdateSnapshotCacheAfterLoad(_storePath, loaded);
+        UpdateSnapshotCacheAfterLoad(_storePath, loaded, unparseableFuture);
         return loaded;
     }
 
     private bool _hasUnparseableFutureSchema;
+    internal bool IsReadOnly => _hasUnparseableFutureSchema;
 
     public async Task SaveAsync(TodoWidgetData data)
     {
@@ -125,7 +134,7 @@ public sealed class TodoWidgetStore
             return;
         }
 
-        data = Normalize(data);
+        data = Normalize(data, currentDataDirectory: TryInferDataDirectoryFromStorePath(_storePath));
         data.Version = 4;
         // Stream the UTF-8 directly into the temp file instead of paying the
         // transient whole-document string on every save.
@@ -188,7 +197,10 @@ public sealed class TodoWidgetStore
         }
     }
 
-    private static TodoWidgetData Normalize(TodoWidgetData? data, bool forceDowngradeDueTimeRecovery = false)
+    private static TodoWidgetData Normalize(
+        TodoWidgetData? data,
+        bool forceDowngradeDueTimeRecovery = false,
+        string? currentDataDirectory = null)
     {
         bool migrateLegacyDueTime = (data is not null && data.Version < 4) || forceDowngradeDueTimeRecovery;
         bool treatMidnightAsAllDay = forceDowngradeDueTimeRecovery && data is { Version: >= 4 };
@@ -246,7 +258,7 @@ public sealed class TodoWidgetStore
             item.Steps ??= [];
             item.Attachments ??= [];
             NormalizeSteps(item.Steps);
-            NormalizeAttachments(item.Attachments);
+            AttachmentStorageService.NormalizeAttachments(item.Attachments, currentDataDirectory);
             item.ReminderOffsetMinutes = TodoReminderOptions.NormalizeOffsetMinutes(item.ReminderOffsetMinutes);
             item.GeneratedNextItemId = string.IsNullOrWhiteSpace(item.GeneratedNextItemId)
                 ? null
@@ -482,23 +494,23 @@ public sealed class TodoWidgetStore
         }
     }
 
-    private static void NormalizeAttachments(List<TodoAttachment> attachments)
+    private static string? TryInferDataDirectoryFromStorePath(string storePath)
     {
-        foreach (TodoAttachment attachment in attachments.Where(attachment => attachment is not null))
+        try
         {
-            attachment.Id = string.IsNullOrWhiteSpace(attachment.Id)
-                ? Guid.NewGuid().ToString("N")
-                : attachment.Id.Trim();
-            attachment.FilePath = attachment.FilePath?.Trim() ?? string.Empty;
-            attachment.DisplayName = string.IsNullOrWhiteSpace(attachment.DisplayName)
-                ? Path.GetFileName(attachment.FilePath)
-                : attachment.DisplayName.Trim();
-            attachment.Type = string.IsNullOrWhiteSpace(attachment.Type) ? "file" : attachment.Type.Trim();
-            attachment.StorageMode = TodoAttachment.NormalizeStorageMode(attachment.StorageMode);
-            attachment.AddedAt = attachment.AddedAt == default ? DateTimeOffset.UtcNow : attachment.AddedAt;
+            string? widgetDir = Path.GetDirectoryName(Path.GetFullPath(storePath));
+            string? widgetsRoot = string.IsNullOrWhiteSpace(widgetDir) ? null : Path.GetDirectoryName(widgetDir);
+            if (!string.IsNullOrWhiteSpace(widgetsRoot) &&
+                string.Equals(Path.GetFileName(widgetsRoot), "widgets", StringComparison.OrdinalIgnoreCase))
+            {
+                return Path.GetDirectoryName(widgetsRoot);
+            }
+        }
+        catch
+        {
         }
 
-        attachments.RemoveAll(attachment => attachment is null || string.IsNullOrWhiteSpace(attachment.FilePath));
+        return null;
     }
 
     private static void BackfillGeneratedOccurrenceFlags(List<TodoItem> items)
@@ -599,7 +611,11 @@ public sealed class TodoWidgetStore
         char[] invalidChars = Path.GetInvalidFileNameChars();
         var safeChars = trimmed.Select(ch => invalidChars.Contains(ch) ? '_' : ch).ToArray();
         string safe = new(safeChars);
-        return string.IsNullOrWhiteSpace(safe) ? Guid.NewGuid().ToString("N") : safe;
+        // "." and ".." survive the invalid-character sweep but still resolve to
+        // the widget directory's parent, so they are no safer than an empty id.
+        return string.IsNullOrWhiteSpace(safe) || safe is "." or ".."
+            ? Guid.NewGuid().ToString("N")
+            : safe;
     }
 
     /// <summary>
@@ -775,6 +791,7 @@ public sealed class TodoWidgetStore
         item.IsGeneratedOccurrence = false;
         item.Steps = [];
         item.Notes = null;
+        item.LinkedNoteIds = null;
         item.Attachments = [];
         item.CompletedAt = null;
         item.ReminderOffsetMinutes = null;
@@ -798,6 +815,8 @@ public sealed class TodoWidgetStore
         return new TodoItem
         {
             Id = item.Id,
+            ExternalId = item.ExternalId,
+            ExternalSource = item.ExternalSource,
             Text = item.Text,
             IsCompleted = item.IsCompleted,
             IsImportant = item.IsImportant,
@@ -813,6 +832,7 @@ public sealed class TodoWidgetStore
                 SortOrder = step.SortOrder
             }).ToList(),
             Notes = item.Notes,
+            LinkedNoteIds = item.LinkedNoteIds?.ToList(),
             Attachments = (item.Attachments ?? []).Select(attachment => attachment.Clone()).ToList(),
             CompletedAt = item.CompletedAt,
             ReminderLastNotifiedAt = item.ReminderLastNotifiedAt,
@@ -834,7 +854,10 @@ public sealed class TodoWidgetStore
     private static string NormalizeStoreCacheKey(string storePath) =>
         Path.GetFullPath(storePath);
 
-    private static void UpdateSnapshotCacheAfterLoad(string storePath, TodoWidgetData immutableSnapshot)
+    private static void UpdateSnapshotCacheAfterLoad(
+        string storePath,
+        TodoWidgetData immutableSnapshot,
+        bool hasUnparseableFutureSchema = false)
     {
         string cacheKey = NormalizeStoreCacheKey(storePath);
         var info = new FileInfo(storePath);
@@ -845,7 +868,8 @@ public sealed class TodoWidgetStore
                 s_snapshotCache[cacheKey] = new CachedTodoStoreSnapshot(
                     info.LastWriteTimeUtc,
                     info.Length,
-                    immutableSnapshot);
+                    immutableSnapshot,
+                    hasUnparseableFutureSchema);
             }
             else
             {

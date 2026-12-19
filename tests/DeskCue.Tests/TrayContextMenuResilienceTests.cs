@@ -195,7 +195,7 @@ public sealed class TrayContextMenuResilienceTests
     }
 
     [Fact]
-    public void BuildTrayMenuEntriesCore_IncludesAllFixedActionsWidgetDescriptorsAndConditionalUpdate()
+    public async Task BuildTrayMenuEntriesCore_IncludesAllFixedActionsWidgetDescriptorsAndConditionalUpdate()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"deskcue-tray-test-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -249,7 +249,7 @@ public sealed class TrayContextMenuResilienceTests
 
             NativeTrayMenuEntry fileCreateEntry = nonSeparatorItems.First(
                 entry => entry.CommandId >= 100 && entry.Text == localization.T("Common.NewWidget"));
-            fileCreateEntry.Action!().GetAwaiter().GetResult();
+            await fileCreateEntry.Action!();
             Assert.Equal(WidgetKind.File, invokedKind);
 
             // When WidgetManager is unavailable, widget-mutating items disable cleanly

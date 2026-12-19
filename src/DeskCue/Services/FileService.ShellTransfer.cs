@@ -19,6 +19,8 @@ public sealed partial class FileService
         (showElevationPrompt ? ShellFileOperationShowElevationPrompt : 0u);
     private const uint ClsContextInProcessServer = 0x1;
     private const uint CoInitApartmentThreaded = 0x2;
+    private const uint CoInitDisableOle1Dde = 0x4;
+    private const uint ShellStaCoInitFlags = CoInitApartmentThreaded | CoInitDisableOle1Dde;
     private const uint ShellDisplayNameFileSystemPath = 0x80058000;
     private const uint TransferSourceDeleteRecycleIfPossible = 0x0080;
     private const int ErrorCancelledHResult = unchecked((int)0x800704C7);
@@ -35,30 +37,42 @@ public sealed partial class FileService
     private static readonly Guid s_shellItemInterfaceId =
         new("43826D1E-E718-42EE-BC55-A1E261C37BFE");
 
-    // Feedback 455: a wedged IFileOperation used to hang its dedicated STA
+    // Feedback 455 / 1443: a wedged IFileOperation used to hang its dedicated STA
     // thread forever — the import card stayed pending and only killing the
-    // process recovered. The watchdog below declares the transfer dead only
-    // after no Shell progress for the whole inactivity window (every progress
-    // sink callback renews it), then abandons the unabortable thread and
-    // returns a retryable failure. Bounded admission also stops repeated
-    // wedged imports from piling up zombie threads without any backpressure.
+    // process recovered. Use COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+    // so ole32 never creates a hidden OleMainThreadWndClass DDE window on a
+    // non-pumping worker thread, and disable idle thread pooling (TimeSpan.Zero)
+    // so each IFileOperation runs in a clean STA apartment that tears down COM
+    // and ExplorerFrame hidden singletons immediately upon completion.
     private static readonly BoundedStaOperationRunner s_shellTransferRunner =
         new(
             maxConcurrency: 4,
             maxQueued: 8,
             queueTimeout: TimeSpan.FromSeconds(10),
             threadName: "DeskCue Windows File Operation",
-            coInitializationFlags: (int)CoInitApartmentThreaded);
+            coInitializationFlags: BoundedStaOperationRunner.DefaultCoInitializationFlags,
+            idleKeepAlive: TimeSpan.Zero);
+
+    /// <summary>
+    /// Pre-start liveness budget before <c>IFileOperation</c> delivers its first
+    /// progress-sink callback (<c>StartOperations</c>, <c>Pre*Item</c>, or
+    /// <c>PauseTimer</c>). Healthy Shell item binding and operation startup
+    /// finish in well under a second; failing fast at 10s avoids freezing the
+    /// user for 45s when Win10 Shell extensions or broken link resolution wedge
+    /// before any item transfer starts (#1443).
+    /// </summary>
+    private static readonly TimeSpan InteractiveShellStartupTimeout =
+        TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Inactivity budget for user-driven shell transfers (drag-in import,
-    /// elevated drop). A healthy interactive transfer finishes in ~300ms; a
-    /// legitimate large one keeps the sink talking, so prolonged total
-    /// silence is the verdict "wedged", not "slow". The budget stays well
-    /// above the documented UpdateProgress cadence for an actively copying
-    /// item so slow media (single large file on a lagging disk) is never
-    /// falsely abandoned — a wrong abandonment risks a duplicate file once
-    /// the zombie transfer still completes and the user retries.
+    /// elevated drop) once the operation has started. A healthy interactive
+    /// transfer finishes in ~300ms; a legitimate large one keeps the sink
+    /// talking, so prolonged total silence is the verdict "wedged", not "slow".
+    /// The budget stays well above the documented UpdateProgress cadence for an
+    /// actively copying item so slow media (single large file on a lagging disk)
+    /// is never falsely abandoned — a wrong abandonment risks a duplicate file
+    /// once the zombie transfer still completes and the user retries.
     /// </summary>
     private static readonly TimeSpan InteractiveShellTransferInactivityTimeout =
         TimeSpan.FromSeconds(45);
@@ -469,7 +483,8 @@ public sealed partial class FileService
         // Interactive by construction: every caller of the modern Shell
         // engine is a user-driven transfer with an owner window.
         var watchdog = new StaOperationWatchdog(
-            InteractiveShellTransferInactivityTimeout);
+            InteractiveShellTransferInactivityTimeout,
+            startupTimeout: InteractiveShellStartupTimeout);
         StaOperationResult<ShellTransferOutcome> result =
             await RunStaTransferWithLeaseRetentionAsync(
                 s_shellTransferRunner,
@@ -547,6 +562,71 @@ public sealed partial class FileService
         }
     }
 
+    internal static bool ShouldAllowShellOwnerWindow(
+        bool isWindow,
+        bool isVisible,
+        bool isCloaked,
+        int extendedStyle,
+        bool ownedByDesktopIconLayer,
+        IntPtr ownerParent) =>
+        isWindow &&
+        isVisible &&
+        !isCloaked &&
+        (extendedStyle & Win32Helper.WS_EX_NOACTIVATE) == 0 &&
+        !ownedByDesktopIconLayer &&
+        ownerParent == IntPtr.Zero;
+
+    /// <summary>
+    /// Validates whether a candidate HWND can safely parent cross-thread
+    /// <c>IFileOperation</c> UI from a background STA thread (#1443).
+    /// DeskCue widget hosts rest with <c>WS_EX_NOACTIVATE</c> and attach their
+    /// <c>GWLP_HWNDPARENT</c> to Explorer's <c>SHELLDLL_DefView</c> (and can be
+    /// hidden mid-operation by desktop double-click). Passing such a handle to
+    /// <c>SetOwnerWindow</c> creates a 3-thread cross-process owner chain that
+    /// can wedge Win10 CopyEngine dialog parenting; downgrading to
+    /// <see cref="IntPtr.Zero"/> lets CopyEngine present top-level dialogs safely.
+    /// </summary>
+    internal static IntPtr SanitizeShellOwnerWindow(IntPtr candidateOwner)
+    {
+        if (candidateOwner == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+
+        try
+        {
+            bool isWindow = Win32Helper.IsWindow(candidateOwner);
+            if (!isWindow)
+            {
+                return IntPtr.Zero;
+            }
+
+            bool isVisible = Win32Helper.IsWindowVisible(candidateOwner);
+            bool isCloaked = Win32Helper.IsWindowCloaked(candidateOwner);
+            int extendedStyle = Win32Helper.GetWindowLong(
+                candidateOwner,
+                Win32Helper.GWL_EXSTYLE);
+            bool ownedByDesktopIconLayer =
+                WidgetLayerService.IsWindowOwnedByDesktopIconLayer(candidateOwner);
+            IntPtr ownerParent = Win32Helper.GetWindowLongPtr(
+                candidateOwner,
+                Win32Helper.GWLP_HWNDPARENT);
+            return ShouldAllowShellOwnerWindow(
+                    isWindow,
+                    isVisible,
+                    isCloaked,
+                    extendedStyle,
+                    ownedByDesktopIconLayer,
+                    ownerParent)
+                ? candidateOwner
+                : IntPtr.Zero;
+        }
+        catch
+        {
+            return IntPtr.Zero;
+        }
+    }
+
     private static ShellTransferOutcome ExecuteShellTransferOnCurrentThread(
         IReadOnlyList<TransferOperation> operations,
         bool move,
@@ -560,7 +640,7 @@ public sealed partial class FileService
         cancellationToken.ThrowIfCancellationRequested();
         int initializeResult = FileOperationNativeMethods.CoInitializeEx(
             IntPtr.Zero,
-            CoInitApartmentThreaded);
+            ShellStaCoInitFlags);
         ThrowForShellHResult(initializeResult, cancellationToken);
         bool uninitialize = initializeResult >= 0;
         IFileOperationNative? fileOperation = null;
@@ -600,6 +680,7 @@ public sealed partial class FileService
                 fileOperation.SetOperationFlags(
                     ResolveShellTransferFlags(keepBoth, showElevationPrompt)),
                 cancellationToken);
+            ownerWindowHandle = SanitizeShellOwnerWindow(ownerWindowHandle);
             if (ownerWindowHandle != IntPtr.Zero)
             {
                 ThrowForShellHResult(
@@ -786,19 +867,27 @@ public sealed partial class FileService
         IReadOnlySet<string> PermanentlyDeletedPaths,
         IReadOnlyList<ShellDeleteItemFailure> Failures,
         bool Canceled,
-        int PerformHResult);
+        int PerformHResult)
+    {
+        internal IReadOnlyDictionary<string, string> RecycleLocations { get; init; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
 
     private static ShellDeleteOutcome ExecuteShellDeleteOnStaThread(
         IReadOnlyList<string> existingPaths,
         IntPtr ownerWindowHandle,
         uint operationFlags,
-        bool allowUndo)
+        bool allowUndo,
+        ManagedFolderCloseTarget? managedFolder, Func<string, bool>? verifyBeforeRecycle)
     {
         bool interactive = ownerWindowHandle != IntPtr.Zero;
         var watchdog = new StaOperationWatchdog(
             interactive
                 ? InteractiveShellTransferInactivityTimeout
-                : HeadlessShellTransferInactivityTimeout);
+                : HeadlessShellTransferInactivityTimeout,
+            startupTimeout: interactive
+                ? InteractiveShellStartupTimeout
+                : null);
         StaOperationResult<ShellDeleteOutcome> result =
             s_shellTransferRunner.RunAsync(
                 () => ExecuteShellDeleteOnCurrentThread(
@@ -807,7 +896,8 @@ public sealed partial class FileService
                     operationFlags,
                     interactive,
                     allowUndo,
-                    watchdog),
+                    watchdog,
+                    managedFolder, verifyBeforeRecycle),
                 CancellationToken.None,
                 watchdog).GetAwaiter().GetResult();
         if (!result.Started)
@@ -827,11 +917,12 @@ public sealed partial class FileService
         uint operationFlags,
         bool interactive,
         bool allowUndo,
-        StaOperationWatchdog watchdog)
+        StaOperationWatchdog watchdog,
+        ManagedFolderCloseTarget? managedFolder, Func<string, bool>? verifyBeforeRecycle)
     {
         int initializeResult = FileOperationNativeMethods.CoInitializeEx(
             IntPtr.Zero,
-            CoInitApartmentThreaded);
+            ShellStaCoInitFlags);
         ThrowForShellHResult(initializeResult, CancellationToken.None);
         bool uninitialize = initializeResult >= 0;
         IFileOperationNative? fileOperation = null;
@@ -841,7 +932,7 @@ public sealed partial class FileService
             existingPaths,
             interactive,
             allowUndo,
-            watchdog);
+            watchdog, verifyBeforeRecycle);
         try
         {
             Guid classId = s_fileOperationClassId;
@@ -863,6 +954,7 @@ public sealed partial class FileService
             ThrowForShellHResult(
                 fileOperation.SetOperationFlags(operationFlags),
                 CancellationToken.None);
+            ownerWindowHandle = SanitizeShellOwnerWindow(ownerWindowHandle);
             if (ownerWindowHandle != IntPtr.Zero)
             {
                 ThrowForShellHResult(
@@ -878,6 +970,14 @@ public sealed partial class FileService
                     fileOperation.DeleteItem(item, IntPtr.Zero),
                     CancellationToken.None);
                 watchdog.Pulse();
+            }
+
+            if (managedFolder is not null)
+            {
+                // The STA queue and Shell item preparation can take time. Recheck
+                // identity here, after the wait and before committing the batch.
+                ValidateManagedFolder(managedFolder);
+                InteractionBreadcrumbRecorder.Record("managed-close", "perform-recycle");
             }
 
             watchdog.Pulse();
@@ -922,16 +1022,21 @@ public sealed partial class FileService
         IReadOnlyList<string> requestedPaths,
         bool interactive,
         bool allowUndo,
-        StaOperationWatchdog watchdog) : IFileOperationProgressSinkNative
+        StaOperationWatchdog watchdog, Func<string, bool>? verifyBeforeRecycle = null) : IFileOperationProgressSinkNative
     {
         private const int SuccessHResult = 0;
         private readonly HashSet<string> _deleted = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _recycled = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _recycleLocations = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _permanentlyDeleted = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _failed = new(StringComparer.OrdinalIgnoreCase);
         private bool _userCanceled;
 
-        private void Pulse() => watchdog.Pulse();
+        private void Pulse()
+        {
+            watchdog.MarkOperationStarted();
+            watchdog.Pulse();
+        }
 
         internal ShellDeleteOutcome BuildOutcome(bool aborted, int performHResult)
         {
@@ -973,7 +1078,7 @@ public sealed partial class FileService
                 _permanentlyDeleted,
                 failures,
                 canceled,
-                performHResult);
+                performHResult) { RecycleLocations = _recycleLocations };
         }
 
         public int StartOperations()
@@ -1003,6 +1108,20 @@ public sealed partial class FileService
         public int PreDeleteItem(uint flags, IntPtr item)
         {
             Pulse();
+            if (verifyBeforeRecycle is not null)
+            {
+                try
+                {
+                    if (NormalizeOptionalPath(TryGetShellItemPath(item)) is not { } candidate ||
+                        !verifyBeforeRecycle(candidate))
+                        return ErrorCancelledHResult;
+                }
+                catch (Exception)
+                {
+                    // No exception may escape a COM progress callback. Fail closed.
+                    return ErrorCancelledHResult;
+                }
+            }
             if (!interactive &&
                 allowUndo &&
                 (flags & TransferSourceDeleteRecycleIfPossible) == 0)
@@ -1039,6 +1158,10 @@ public sealed partial class FileService
                     if (newlyCreatedItem != IntPtr.Zero)
                     {
                         _recycled.Add(path);
+                        if (NormalizeOptionalPath(TryGetShellItemPath(newlyCreatedItem)) is { } recycled)
+                        {
+                            _recycleLocations[path] = recycled;
+                        }
                     }
                     else
                     {
@@ -1123,6 +1246,7 @@ public sealed partial class FileService
             public TransferOperation Operation { get; } = operation;
             public string? RealizedTopDestinationPath { get; set; }
             public bool TopCompletedCallbackSeen { get; set; }
+            public HistoryStamp? WrittenStamp { get; set; }
             public bool HadOverwrite { get; set; }
             public bool HasSkippedItems { get; set; }
             public bool PreExistingScanIncomplete { get; set; }
@@ -1237,6 +1361,7 @@ public sealed partial class FileService
                     {
                         results.Add(new FileTransferResult(operation.SourcePath, topDest)
                         {
+                            WrittenStamp = state.WrittenStamp,
                             HadOverwrite = state.HadOverwrite
                         });
                     }
@@ -1260,6 +1385,9 @@ public sealed partial class FileService
                 {
                     results.Add(new FileTransferResult(operation.SourcePath, topDest)
                     {
+                        WrittenStamp = state.WrittenStamp,
+                        CopiedTree = !_move && !hadOverwrite && verifiedNested.Count == 0
+                            ? FolderCopyReceipt.Capture(topDest) : null,
                         MergedLeafResults = verifiedNested.Count > 0 ? verifiedNested : null,
                         HadOverwrite = hadOverwrite
                     });
@@ -1327,7 +1455,11 @@ public sealed partial class FileService
         // Every Shell callback is observable progress: it renews the
         // watchdog so a legitimate minute-level transfer is never mistaken
         // for the wedged state of feedback 455.
-        private void Pulse() => _watchdog?.Pulse();
+        private void Pulse()
+        {
+            _watchdog?.MarkOperationStarted();
+            _watchdog?.Pulse();
+        }
 
         public int StartOperations()
         {
@@ -1712,6 +1844,8 @@ public sealed partial class FileService
             }
 
             state.RealizedTopDestinationPath = resolvedDestinationPath;
+            if (!_move && !state.HadOverwrite)
+                state.WrittenStamp = ReadHistoryStamp(resolvedDestinationPath);
             state.TopCompletedCallbackSeen = true;
             if (_move && !IsCompletedShellMove(state.Operation.SourcePath, resolvedDestinationPath))
             {

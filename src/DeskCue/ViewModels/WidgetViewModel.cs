@@ -15,7 +15,6 @@ namespace DeskCue.ViewModels;
 public sealed partial class WidgetViewModel : ObservableObject, IDisposable
 {
     private const int IconHydrationBatchSize = 8;
-    private const int IconHydrationRetryCount = 4;
     /// <summary>Collapsed stack tiles preview exactly four member icons
     /// (PreviewOne..Four), so those members count as displayed.</summary>
     private const int StackPreviewMemberKeepCount = 4;
@@ -98,6 +97,14 @@ public sealed partial class WidgetViewModel : ObservableObject, IDisposable
     /// dialog gets the correct owner window.
     /// </summary>
     public Func<string, string, bool>? ConfirmExtensionChangeHandler;
+
+    /// <summary>
+    /// Host callback wired by <see cref="WidgetManager"/> to reconcile external
+    /// root folder renames/moves observed by the per-widget watcher or unavailability probe.
+    /// </summary>
+    internal Func<string, string?, Task<bool>>? ExternalRootFolderSignalHandler { get; set; }
+
+    internal bool IsSurfaceActivitySuspended => _surfaceActivity.IsSuspended;
 
     public string Name
     {
@@ -222,7 +229,10 @@ public sealed partial class WidgetViewModel : ObservableObject, IDisposable
     }
 
     public Visibility ListItemDetailVisibility =>
-        ShowListItemDetails ? Visibility.Visible : Visibility.Collapsed;
+        (DisplayMode == ExplorerView.Tiles ||
+         (DisplayMode == ExplorerView.Details && !ShowDetailSize) ||
+         (DisplayMode == ExplorerView.List && ShowListItemDetails && !Config.Metadata.ContainsKey("ExplorerView")))
+            ? Visibility.Visible : Visibility.Collapsed;
 
     public bool ShowFileItemPathTooltips
     {
@@ -403,6 +413,7 @@ public sealed partial class WidgetViewModel : ObservableObject, IDisposable
         // ConfigureFolderWatchersAsync so cold-boot hibernated widgets and
         // non-Desktop File widgets never pay for unused watcher instances.
 
+        ShellThumbnailProxy.InstalledProxy.Recovered += OnIconProxyRecovered;
         _settingsService.SettingsChanged += OnSettingsChanged;
         _localizationService.LanguageChanged += OnLanguageChanged;
         InitializeStacks();
@@ -427,6 +438,7 @@ public sealed partial class WidgetViewModel : ObservableObject, IDisposable
         }
 
         _isDisposed = true;
+        ShellThumbnailProxy.InstalledProxy.Recovered -= OnIconProxyRecovered;
         Interlocked.Exchange(
             ref _folderNavigationCancellation,
             null)?.Cancel();
@@ -436,10 +448,13 @@ public sealed partial class WidgetViewModel : ObservableObject, IDisposable
                 ref _itemHydrationCancellation,
                 null));
         CleanupStacks();
+        StopFolderEntryWatcher();
         if (_folderWatcher is not null)
         {
             _folderWatcher.FolderChanged -= OnFolderChanged;
             _folderWatcher.FolderIconChanged -= OnFolderIconChanged;
+            _folderWatcher.WatchedRootRenamed -= OnWatchedRootRenamed;
+            _folderWatcher.WatchedRootUnavailable -= OnWatchedRootUnavailable;
             _folderWatcher.Dispose();
             _folderWatcher = null;
         }

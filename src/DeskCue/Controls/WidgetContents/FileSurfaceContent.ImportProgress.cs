@@ -58,7 +58,7 @@ public sealed partial class FileSurfaceContent
         {
             SelectionCommandBar.IsEnabled = false;
         }
-        ApplyDropVisual(FileDropVisualState.None);
+        RestoreDropContentOpacity();
         ImportBusyChanged?.Invoke(true);
 
         _ = ShowImportCardAfterDelayAsync(_importCardDelayCancellation.Token);
@@ -254,11 +254,25 @@ public sealed partial class FileSurfaceContent
         {
             var completion = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
-            DispatcherQueue.TryEnqueue(async () =>
+            if (!DispatcherQueue.TryEnqueue(async () =>
             {
-                await CompleteTrackedImportAsync(completionState);
-                completion.TrySetResult(true);
-            });
+                try
+                {
+                    await CompleteTrackedImportAsync(completionState);
+                }
+                finally
+                {
+                    // A faulting completion must still release the off-thread
+                    // caller, or its import finalization never runs.
+                    completion.TrySetResult(true);
+                }
+            }))
+            {
+                // A shutting-down queue never runs the completion; release the
+                // caller instead of parking it on a result that cannot come.
+                return;
+            }
+
             await completion.Task;
             return;
         }

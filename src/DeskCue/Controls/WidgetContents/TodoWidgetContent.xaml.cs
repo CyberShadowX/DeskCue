@@ -30,6 +30,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
     private const int CopyTapDelayMs = 210;
 
     private readonly DeskCue.Controls.Todo.TodoRowVisualController _rowVisuals = new();
+    private ElevatedListPointerReorderController<TodoItemViewModel>? _elevatedReorderController;
     private string? _draggedTodoItemId;
     private readonly List<string> _draggedTodoItemIds = [];
     private TodoItemViewModel? _editingItem;
@@ -93,9 +94,24 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         if (DragDropPermissionService.IsCurrentProcessElevatedCached())
         {
             // WinUI's StartDragAsync pipeline throws inside an elevated process;
-            // disable native ListView item dragging up front so row clicks and
-            // marquee selection stay healthy on elevated sessions.
+            // disable native ListView item dragging up front and install our
+            // pure pointer reorder fallback so task reordering, row clicks, and
+            // marquee selection all stay healthy on elevated sessions.
             TodoListView.CanDragItems = false;
+            _elevatedReorderController = new ElevatedListPointerReorderController<TodoItemViewModel>(
+                TodoListView,
+                DispatcherQueue,
+                "TodoItemRoot",
+                CanStartElevatedTodoReorder,
+                IsInteractiveTodoSource,
+                static item => item.Id,
+                CanReorderTodoItemsInElevatedSession,
+                ApplyTodoReorderDropState,
+                ClearTodoReorderDropState,
+                CommitElevatedTodoReorderAsync,
+                OnElevatedTodoDragStarted,
+                canReorderItem: static item => !item.IsRecurringHistoryChild,
+                getReorderGroupKey: static item => string.IsNullOrEmpty(item.ActiveRecurringHistoryGroupKey) ? null : item.ActiveRecurringHistoryGroupKey);
         }
 
         _notesAutosaveTimer.Tick += NotesAutosaveTimer_Tick;
@@ -189,6 +205,10 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
             {
                 value.PropertyChanged += ViewModel_PropertyChanged;
                 value.VisibleItems.CollectionChanged += VisibleItems_CollectionChanged;
+                if (value.IsSearchOpen)
+                {
+                    EnsureSearchBarRealized();
+                }
             }
 
             RefreshFilterButtons();
@@ -226,6 +246,10 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         QueueTodoSegmentedRestore();
         EnsureMidnightRolloverTimerAndRefresh();
         ApplyHostFocusSelectionVisuals();
+        if (HasActiveOutboundDrag && !Win32Helper.IsAnyMouseButtonDown())
+        {
+            ClearStaleTodoOutboundDrag();
+        }
     }
 
     private void TodoWidgetContent_Unloaded(object sender, RoutedEventArgs e)
@@ -242,8 +266,21 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
 
         App.Current.LocalizationService.LanguageChanged -= OnLanguageChanged;
         App.Current.ThemeService.AppearanceChanged -= OnThemeAppearanceChanged;
-        _draggedTodoItemId = null;
-        _draggedTodoItemIds.Clear();
+        _elevatedReorderController?.CancelActiveDrag();
+        ResetDetailTitleHeightDragState();
+        if (_isDisposed ||
+            _isFlushingTeardown ||
+            !(HasActiveOutboundDrag && Win32Helper.IsAnyMouseButtonDown()))
+        {
+            ClearStaleTodoOutboundDrag(raiseCompleted: false);
+        }
+        else if (HasActiveOutboundDrag)
+        {
+            _ = DetachedOutboundDragWatchdog.Start(
+                DispatcherQueue,
+                () => !_isDisposed && HasActiveOutboundDrag,
+                () => ClearStaleTodoOutboundDrag(raiseCompleted: true));
+        }
         ResetTodoReorderVisualState();
         _copyTapGeneration++;
         _detailTransitionGeneration++;
@@ -573,6 +610,12 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
 
     private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is nameof(TodoWidgetViewModel.IsSearchOpen) or nameof(TodoWidgetViewModel.SearchBarVisibility) &&
+            ViewModel?.IsSearchOpen == true)
+        {
+            EnsureSearchBarRealized();
+        }
+
         InvalidatePreferredHeight();
         if (e.PropertyName == nameof(TodoWidgetViewModel.SelectedFilter))
         {
@@ -631,6 +674,9 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
                 EnsureWideDetailSelection();
             }
         }
+
+        if (e.PropertyName is nameof(TodoWidgetViewModel.DetailSchedule) or nameof(TodoWidgetViewModel.SelectedDetailItem))
+            RefreshDetailSchedule();
 
         if (e.PropertyName == nameof(TodoWidgetViewModel.SelectedDetailItem))
         {
@@ -990,6 +1036,11 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
             return;
         }
 
+        if (NeedsDetailTimeChoice())
+        {
+            RefreshFilterButtons();
+            return;
+        }
         _isChangingTodoFilter = true;
         try
         {
@@ -1155,6 +1206,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
             return;
         }
 
+        if (NeedsDetailTimeChoice()) return;
         _isClosingDetail = true;
         try
         {
@@ -1244,6 +1296,8 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         }
 
         _titleAutosaveTimer.Stop();
+        if (ViewModel.DetailSchedule is { Creating: true } && DetailTitleTextBox is not null)
+            return (await FlushDetailTitleAsync()) is not null;
         if (ViewModel.IsCreatingDetailItem || DetailTitleTextBox is null)
         {
             return true;
@@ -1264,9 +1318,9 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         }
 
         string trimmed = (DetailTitleTextBox.Text ?? string.Empty).Trim();
-        if (ViewModel.IsCreatingDetailItem)
+        if (ViewModel.DetailSchedule is { Creating: true })
         {
-            if (string.IsNullOrWhiteSpace(trimmed))
+            if (ViewModel.DetailSchedule.IsUnresolved || string.IsNullOrWhiteSpace(trimmed))
             {
                 _titleAutosaveTimer.Stop();
                 return;
@@ -1288,7 +1342,8 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         _titleAutosaveTimer.Stop();
         try
         {
-            await FlushDetailTitleAsync(finalizeBlankDraft: false, closeDetailOnFinalize: false);
+            if (DetailTitleTextBox is null || ImeCompositionGuard.IsActivelyComposing(DetailTitleTextBox)) return;
+            await FlushDetailTitleAsync(finalizeBlankDraft: false, closeDetailOnFinalize: false, keepEditing: true);
         }
         catch (Exception ex)
         {
@@ -1298,7 +1353,8 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
 
     private async Task<TodoItemViewModel?> FlushDetailTitleAsync(
         bool finalizeBlankDraft = false,
-        bool closeDetailOnFinalize = false)
+        bool closeDetailOnFinalize = false,
+        bool keepEditing = false)
     {
         _titleAutosaveTimer.Stop();
         if (_isDisposed || ViewModel?.SelectedDetailItem is not { } currentItem)
@@ -1319,16 +1375,15 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
             string currentText = DetailTitleTextBox?.Text ?? item.EditText ?? string.Empty;
             string trimmed = currentText.Trim();
 
-            if (ViewModel.IsCreatingDetailItem)
+            if (ViewModel.DetailSchedule is { Creating: true })
             {
                 if (string.IsNullOrWhiteSpace(trimmed) && !finalizeBlankDraft)
                 {
                     return null;
                 }
 
-                TodoItemViewModel? finalized = await ViewModel.FinalizeDetailAsync(
-                    currentText,
-                    closeDetail: closeDetailOnFinalize);
+                TodoItemViewModel? finalized = await ViewModel.SaveNewDetailTitleAsync(
+                    currentText, closeDetailOnFinalize, keepEditing);
                 if (finalized is not null)
                 {
                     ApplyMasterDetailVisibility();
@@ -1369,7 +1424,11 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
 
     private async void DetailTitleTextBox_LostFocus(object sender, RoutedEventArgs e)
     {
-        await FlushDetailTitleAsync(finalizeBlankDraft: false, closeDetailOnFinalize: false);
+        if (_isDisposed || _applyingSchedule || ViewModel?.DetailSchedule is not { } session ||
+            session.IsUnresolved || ImeCompositionGuard.IsActivelyComposing(DetailTitleTextBox)) return;
+        // Focus can shift to a chip, a transient XAML popup, or another window.
+        // Checkpoint now but keep the title session until a deliberate transition.
+        await FlushDetailTitleAsync(keepEditing: session.Creating);
     }
 
     private async void DetailTitleTextBox_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -1434,9 +1493,10 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
 
             if (vm.SelectedDetailItem is { } detailItem)
             {
-                if (vm.IsCreatingDetailItem)
+                if (vm.DetailSchedule is { Creating: true })
                 {
-                    _ = vm.FinalizeDetailAsync(DetailTitleTextBox?.Text, closeDetail: false);
+                    _ = vm.SaveNewDetailTitleAsync(DetailTitleTextBox?.Text, closeDetail: false,
+                        keepEditing: false, allowUnresolvedText: true);
                 }
                 else if (DetailTitleTextBox is not null &&
                          !string.IsNullOrWhiteSpace(DetailTitleTextBox.Text) &&
@@ -1486,7 +1546,11 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         FlushPendingEditsBeforeTeardown();
         CancelAllCompletionDwells();
         _isDisposed = true;
+        ClearStaleTodoOutboundDrag(raiseCompleted: false);
+        ResetDetailTitleHeightDragState();
         ReleaseTransientRenderingSubscriptions();
+        _elevatedReorderController?.Dispose();
+        _elevatedReorderController = null;
         ClearSubscribedTodoRows();
         UnregisterColorFilterHandledEvents();
         RootGrid.RemoveHandler(
@@ -1499,9 +1563,16 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         LostFocus -= TodoWidgetContent_LostFocus;
         if (DetailTitleTextBox is not null)
         {
+            DetailTitleTextBox.TextCompositionEnded -= DetailTitleCompositionEnded;
             DetailTitleTextBox.RemoveHandler(
                 UIElement.PreviewKeyDownEvent,
                 _detailTitlePreviewKeyDownHandler);
+        }
+        if (_inlineEditorBlurSubscribed && TodoInlineEditor is not null)
+        {
+            TodoEditTextBox.LostFocus -= TodoEditTextBox_LostFocus;
+            TodoEditTextBox.TextChanged -= InlineTitleChanged;
+            TodoEditTextBox.TextCompositionEnded -= InlineTitleCompositionEnded;
         }
         ActualThemeChanged -= TodoWidgetContent_ActualThemeChanged;
         _titleAutosaveTimer.Stop();
@@ -1653,6 +1724,14 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
         }
     }
 
+    private void EnsureSearchBarRealized()
+    {
+        if (TodoSearchBarHost is null)
+        {
+            _ = FindName(nameof(TodoSearchBarHost));
+        }
+    }
+
     public void OpenSearchBar()
     {
         if (_isDisposed || ViewModel is null)
@@ -1660,19 +1739,19 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
             return;
         }
 
+        EnsureSearchBarRealized();
         ViewModel.IsSearchOpen = true;
         DeskCue.Views.WidgetWindowBase.TryActivateOwnerForKeyboardInput(this, "todo-search");
-        DispatcherQueue?.TryEnqueue(() =>
+        if (TodoSearchTextBox is not null && DispatcherQueue is { } dq)
         {
-            if (_isDisposed || TodoSearchTextBox is null)
-            {
-                return;
-            }
-
             DeskCue.Helpers.ImeCompositionGuard.AttachAncestors(TodoSearchTextBox);
-            TodoSearchTextBox.Focus(FocusState.Programmatic);
-            TodoSearchTextBox.SelectAll();
-        });
+            DeskCue.Helpers.InlineEditorFocus.FocusWhenLoaded(
+                TodoSearchTextBox,
+                static tb => tb.SelectAll(),
+                dq,
+                "TodoSearch",
+                canContinue: () => !_isDisposed && ViewModel?.IsSearchOpen == true);
+        }
     }
 
     private void CloseSearchBar(bool focusList)

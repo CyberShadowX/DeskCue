@@ -5,14 +5,16 @@
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap5 desktop com rescap">
+  IgnorableNamespaces="uap uap5 desktop desktop4 desktop5 com rescap">
 
   <Identity
     Name="CyberShadowX.DeskCue"
     Publisher="CN=32AFF2BA-34E3-56BE-83E3-671BEBBFA32F"
-    Version="1.6.2.7" />
+    Version="1.6.3.7" />
 
   <mp:PhoneIdentity PhoneProductId="D61F048B-B5EE-5CC8-87BC-D28E118A8CBB" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
@@ -43,6 +45,7 @@
     <Resource Language="bn-BD" />
     <Resource Language="ru-RU" />
     <Resource Language="ko-KR" />
+    <Resource Language="tr-TR" />
   </Resources>
 
   <Applications>
@@ -97,8 +100,31 @@
               DisplayName="DeskCue">
               <com:Class Id="E5662752-7950-51E8-9830-6A12DE878954" DisplayName="DeskCue" />
             </com:ExeServer>
+            <com:SurrogateServer DisplayName="DeskCue Shell Context Menu">
+              <com:Class
+                Id="6516C25F-C95A-5425-87B7-6817F08968B8"
+                Path="deskcue_shell_ext.dll"
+                ThreadingModel="Both" />
+              <com:Class
+                Id="176E4E83-E356-5068-B0FA-E950B9D7748E"
+                Path="deskcue_shell_ext.dll"
+                ThreadingModel="Both" />
+            </com:SurrogateServer>
           </com:ComServer>
         </com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop4:ItemType Type="*">
+              <desktop4:Verb Id="DeskCueSendItem" Clsid="6516C25F-C95A-5425-87B7-6817F08968B8" />
+            </desktop4:ItemType>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="DeskCueSendDirectory" Clsid="6516C25F-C95A-5425-87B7-6817F08968B8" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="Directory\Background">
+              <desktop5:Verb Id="DeskCueBackground" Clsid="176E4E83-E356-5068-B0FA-E950B9D7748E" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
       </Extensions>
     </Application>
   </Applications>

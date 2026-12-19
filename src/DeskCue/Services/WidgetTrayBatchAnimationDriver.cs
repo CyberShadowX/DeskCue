@@ -26,13 +26,6 @@ public sealed class WidgetTrayBatchAnimationEntry
     public int? RefreshAnchorY { get; init; }
     public int DelayMs { get; init; }
 
-    /// <summary>
-    /// Optional per-frame visual hook (eased progress) for effects whose
-    /// visuals must track the shared position clock — e.g. the crossing fade,
-    /// whose opacity follows the window's boundary-relative displacement.
-    /// </summary>
-    public Action<double>? FrameVisual { get; init; }
-
     /// <summary>Returns false when the owning window started a newer animation.</summary>
     public required Func<bool> IsValid { get; init; }
 
@@ -138,7 +131,7 @@ public sealed class WidgetTrayBatchAnimationDriver
     private readonly List<(EntryMotionState State, int RefreshRateHz)> _pendingParticipants = new();
     private readonly Action<string> _log;
     private readonly Action<string> _warnLog;
-    private readonly Func<Action, Func<double>, IDisposable> _registerFrame;
+    private readonly Func<Action, Func<double>, IDisposable>? _registerFrame;
     private readonly Func<WidgetTrayBatchAnimationEntry, double> _getFrameBudget;
     private readonly Func<IReadOnlyList<WidgetTrayWindowPosition>, bool[]> _commitPositions;
     private readonly Func<long> _getTimestamp;
@@ -158,7 +151,7 @@ public sealed class WidgetTrayBatchAnimationDriver
 
     public WidgetTrayBatchAnimationDriver(Action<string>? log = null)
         : this(
-            (callback, budget) => WidgetCompactAnimationCoordinator.Register(callback, budget),
+            null,
             entry => WidgetCompactAnimationCoordinator.GetFrameBudgetMillisecondsForPoint(
                 entry.RefreshAnchorX ?? entry.BaseX, entry.RefreshAnchorY ?? entry.BaseY),
             positions => WidgetTrayWindowPositionCommitter.Commit(positions),
@@ -170,7 +163,7 @@ public sealed class WidgetTrayBatchAnimationDriver
     }
 
     internal WidgetTrayBatchAnimationDriver(
-        Func<Action, Func<double>, IDisposable> registerFrame,
+        Func<Action, Func<double>, IDisposable>? registerFrame,
         Func<WidgetTrayBatchAnimationEntry, double> getFrameBudget,
         Func<IReadOnlyList<WidgetTrayWindowPosition>, bool[]> commitPositions,
         Func<long> getTimestamp,
@@ -290,13 +283,21 @@ public sealed class WidgetTrayBatchAnimationDriver
             TaskCreationOptions.RunContinuationsAsynchronously);
         _idleTask = _idleCompletion.Task;
         _isRunning = true;
-        StartFrameClock();
-        int deadlineMs = Math.Max(
-            MinimumDeadlineMilliseconds,
-            (int)Math.Ceiling(_durationMs + _maxStaggerDelayMs) + DeadlineGraceMilliseconds);
-        _deadlineRegistration = _scheduleDeadline?.Invoke(
-            TimeSpan.FromMilliseconds(deadlineMs),
-            OnBatchDeadlineExpired);
+        try
+        {
+            StartFrameClock();
+            int deadlineMs = Math.Max(
+                MinimumDeadlineMilliseconds,
+                (int)Math.Ceiling(_durationMs + _maxStaggerDelayMs) + DeadlineGraceMilliseconds);
+            _deadlineRegistration = _scheduleDeadline?.Invoke(
+                TimeSpan.FromMilliseconds(deadlineMs),
+                OnBatchDeadlineExpired);
+        }
+        catch
+        {
+            StopCore();
+            throw;
+        }
         InteractionBreadcrumbRecorder.Record(
             "tray-batch-start",
             $"mode={(isShowing ? "show" : "hide")} n={_entries.Count}");
@@ -309,9 +310,16 @@ public sealed class WidgetTrayBatchAnimationDriver
     private void StartFrameClock()
     {
         StopFrameClock();
-        _frameRegistration = _registerFrame(
-            OnRenderingFrame,
-            () => _entries.Select(_getFrameBudget).DefaultIfEmpty(1000d / 60).Min());
+        double Budget() => _entries.Select(_getFrameBudget).DefaultIfEmpty(1000d / 60).Min();
+        _frameRegistration = _registerFrame is null
+            ? WidgetCompactAnimationCoordinator.Register(OnRenderingFrame, Budget, OnFrameClockFault)
+            : _registerFrame(OnRenderingFrame, Budget);
+    }
+
+    private void OnFrameClockFault()
+    {
+        try { OnBatchDeadlineExpired(); }
+        finally { if (_isRunning) Cancel(); }
     }
 
     private void StopFrameClock()
@@ -503,9 +511,6 @@ public sealed class WidgetTrayBatchAnimationDriver
                 continue;
             }
 
-            // Position unchanged implies displacement unchanged, so the visual
-            // hook only needs to run on frames that actually move the window.
-            entry.FrameVisual?.Invoke(easedProgress);
             moves.Add(new WidgetTrayWindowPosition(entry.WindowHandle, position.X, position.Y));
             participants.Add((state, (int)Math.Round(1000.0 / Math.Max(0.1, budgetMs))));
         }
@@ -634,8 +639,7 @@ public sealed class WidgetTrayBatchAnimationDriver
                 entry.FromOffsetX == 0 &&
                 entry.FromOffsetY == 0 &&
                 entry.ToOffsetX == 0 &&
-                entry.ToOffsetY == 0 &&
-                entry.FrameVisual is null;
+                entry.ToOffsetY == 0;
             LastPosition = GetEntryFramePosition(entry, 0);
             Pacing.Reset(0, 1000.0 / Math.Max(1, entry.RefreshRateHz));
         }

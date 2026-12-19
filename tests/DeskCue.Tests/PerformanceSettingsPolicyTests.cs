@@ -18,7 +18,7 @@ public sealed class PerformanceSettingsPolicyTests
             effective.Mode);
         Assert.Equal(30, effective.HiddenCacheCleanupDelaySeconds);
         Assert.Equal(60, effective.HiddenDeepCleanupDelaySeconds);
-        Assert.Equal(5 * 60, effective.VisibleIdleCacheCleanupDelaySeconds);
+        Assert.Equal(15 * 60, effective.VisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(2 * 60, effective.TransientWindowReleaseDelaySeconds);
         Assert.Equal(
             PerformanceSettingsPolicy.CacheBudgetSmall,
@@ -26,7 +26,7 @@ public sealed class PerformanceSettingsPolicyTests
         Assert.Equal(
             PerformanceSettingsPolicy.HiddenCacheCleanupScopeAllRecreatable,
             effective.HiddenCacheCleanupScope);
-        Assert.False(effective.KeepCapsuleContentWarm);
+        Assert.True(effective.KeepCapsuleContentWarm);
         Assert.True(effective.AllowTextMarqueeAnimations);
         Assert.True(effective.AllowVinylRotationAnimations);
         Assert.True(effective.AllowGlanceImageAutoRotation);
@@ -60,7 +60,7 @@ public sealed class PerformanceSettingsPolicyTests
 
         Assert.Equal(30, effective.HiddenCacheCleanupDelaySeconds);
         Assert.Equal(60, effective.HiddenDeepCleanupDelaySeconds);
-        Assert.Equal(5 * 60, effective.VisibleIdleCacheCleanupDelaySeconds);
+        Assert.Equal(15 * 60, effective.VisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(2 * 60, effective.TransientWindowReleaseDelaySeconds);
         Assert.Equal(
             PerformanceSettingsPolicy.CacheBudgetSmall,
@@ -68,7 +68,9 @@ public sealed class PerformanceSettingsPolicyTests
         Assert.Equal(
             PerformanceSettingsPolicy.HiddenCacheCleanupScopeAllRecreatable,
             effective.HiddenCacheCleanupScope);
-        Assert.False(effective.KeepCapsuleContentWarm);
+        Assert.True(effective.KeepCapsuleContentWarm);
+        Assert.True(settings.Performance.KeepCapsuleContentWarm);
+        Assert.True(PerformanceSettingsPolicy.ResolveEffectiveKeepCapsuleContentWarm(settings));
         Assert.True(effective.AllowTextMarqueeAnimations);
         Assert.False(effective.AllowVinylRotationAnimations);
         Assert.True(effective.AllowGlanceImageAutoRotation);
@@ -121,7 +123,7 @@ public sealed class PerformanceSettingsPolicyTests
     }
 
     [Fact]
-    public void Custom_RepairsRetiredNeverValuesToLongestFiniteChoices()
+    public void Custom_RepairsRetiredNeverValuesExceptTheVisibleIdleOffChoice()
     {
         var settings = new AppSettings
         {
@@ -150,7 +152,7 @@ public sealed class PerformanceSettingsPolicyTests
             PerformanceSettingsPolicy.CleanupAfter10Minutes,
             effective.HiddenDeepCleanupDelaySeconds);
         Assert.Equal(
-            PerformanceSettingsPolicy.CleanupAfter15Minutes,
+            PerformanceSettingsPolicy.CleanupNever,
             effective.VisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(
             PerformanceSettingsPolicy.CleanupAfter10Minutes,
@@ -189,8 +191,8 @@ public sealed class PerformanceSettingsPolicyTests
 
     [Theory]
     [InlineData(PerformanceSettingsPolicy.CacheBudgetSmall, 1)]
-    [InlineData(PerformanceSettingsPolicy.CacheBudgetBalanced, 1)]
-    [InlineData(PerformanceSettingsPolicy.CacheBudgetLarge, 2)]
+    [InlineData(PerformanceSettingsPolicy.CacheBudgetBalanced, 2)]
+    [InlineData(PerformanceSettingsPolicy.CacheBudgetLarge, 3)]
     public void CacheBudget_ControlsInactiveGroupContentRetention(
         string cacheBudget,
         int expectedCapacity)
@@ -311,7 +313,7 @@ public sealed class PerformanceSettingsPolicyTests
     }
 
     [Fact]
-    public void SupportedUserCleanupDelays_AreAlwaysFinite()
+    public void SupportedUserCleanupDelays_AreFiniteExceptVisibleIdleOff()
     {
         int[] normalized =
         [
@@ -323,9 +325,11 @@ public sealed class PerformanceSettingsPolicyTests
                 PerformanceSettingsPolicy.CleanupNever)
         ];
 
-        Assert.All(normalized, value => Assert.True(value > 0));
+        // Visible-idle cache cleanup offers an explicit Off (-1); the others stay finite.
+        Assert.True(normalized[0] > 0);
+        Assert.True(normalized[2] > 0);
         Assert.Equal(5 * 60, normalized[0]);
-        Assert.Equal(15 * 60, normalized[1]);
+        Assert.Equal(PerformanceSettingsPolicy.CleanupNever, normalized[1]);
         Assert.Equal(10 * 60, normalized[2]);
     }
 }

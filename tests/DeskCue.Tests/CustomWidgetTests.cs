@@ -28,7 +28,8 @@ public sealed class CustomWidgetTests
         Assert.Equal(14, CustomWidgetTemplates.BuiltInTemplateIds.Count);
         CustomWidgetTemplateBundle bundle = CustomWidgetTemplates.GetTemplateBundle(templateId);
         Assert.DoesNotContain("\"i18n\"", bundle.ManifestJson, StringComparison.Ordinal);
-        Assert.Equal(13, bundle.Locales.Locales.Count);
+        Assert.NotNull(bundle.Locales);
+        Assert.Equal(14, bundle.Locales!.Locales.Count);
         Assert.NotNull(bundle.Locales.Meta);
 
         CustomWidgetManifest rawManifest = CustomWidgetManifestParser.Parse(bundle.ManifestJson).Manifest!;
@@ -42,7 +43,7 @@ public sealed class CustomWidgetTests
         Assert.True(result.IsValid, string.Join("; ", result.Diagnostics.Select(d => $"{d.Path}: {d.Message}")));
         Assert.Empty(result.Diagnostics);
         Assert.NotNull(result.Manifest);
-        Assert.Equal(13, result.Manifest!.I18n.Count);
+        Assert.Equal(14, result.Manifest!.I18n.Count);
         Assert.Equal(1, result.Manifest.SchemaVersion);
         Assert.NotEmpty(result.Manifest.Name);
         Assert.NotNull(result.Manifest.Capsule);
@@ -414,7 +415,7 @@ public sealed class CustomWidgetTests
         Assert.True(CustomWidgetTemplates.IsEmojiIcon("🗂️"));
         Assert.True(CustomWidgetTemplates.IsEmojiIcon("⏱️"));
 
-        // All 14 built-in presets carry distinct Emoji icons plus distinct Segoe Fluent PUA monochrome fallbacks
+        // All built-in presets carry distinct Emoji icons plus distinct Segoe Fluent PUA monochrome fallbacks
         string[] presetIcons = CustomWidgetTemplates.Presets.Select(p => p.IconGlyph).ToArray();
         Assert.Equal(14, presetIcons.Length);
         Assert.Equal(presetIcons.Length, presetIcons.Distinct(StringComparer.Ordinal).Count());
@@ -509,7 +510,7 @@ public sealed class CustomWidgetTests
         Assert.Equal("deskcue.sys-pulse", manifest.Id);
         Assert.Equal("${$i18n.widgetName}", manifest.Name);
         Assert.Equal("系统监控", manifest.ResolveLocalizedName("zh-CN"));
-        Assert.Equal("1.0.0", manifest.Version);
+        Assert.Equal("1.0.1", manifest.Version);
         Assert.Equal("📊", manifest.Icon);
         Assert.Contains(manifest.Settings, s => s.Key == "modules" && s.Type == "moduleList");
         Assert.Contains(manifest.Settings, s => s.Key == "chartBackdrop" && s.DefaultValue == "grid");
@@ -572,10 +573,10 @@ public sealed class CustomWidgetTests
               }
             }
             """;
-            await File.WriteAllTextAsync(store.ManifestPath, legacyV1);
+            await store.WriteManifestJsonAsync(legacyV1);
 
             string loaded = await store.ReadOrCreateManifestJsonAsync(CustomWidgetTemplates.SystemPulseTemplateId);
-            Assert.Contains("\"version\": \"1.0.0\"", loaded, StringComparison.Ordinal);
+            Assert.Contains("\"version\": \"1.0.1\"", loaded, StringComparison.Ordinal);
             Assert.Contains("\"name\": \"${$i18n.widgetName}\"", loaded, StringComparison.Ordinal);
         }
         finally
@@ -620,7 +621,7 @@ public sealed class CustomWidgetTests
 
         CustomWidgetManifest manifest = parsed.Manifest!.WithLocales(bundle.Locales);
         Assert.Equal("deskcue.pomodoro", manifest.Id);
-        Assert.Equal("1.0.0", manifest.Version);
+        Assert.Equal("1.0.1", manifest.Version);
         Assert.Equal("${$i18n.widgetName}", manifest.Name);
         Assert.Equal("专注时段", manifest.ResolveLocalizedName("zh-CN"));
         Assert.Equal("🍅", manifest.Icon);
@@ -651,20 +652,19 @@ public sealed class CustomWidgetTests
         try
         {
             var store = new CustomWidgetDataStore("pomo-v2", tempRoot);
-            await File.WriteAllTextAsync(
-                store.ManifestPath,
+            await store.WriteManifestJsonAsync(
                 """{ "schemaVersion": 1, "id": "deskcue.pomodoro", "origin": "official", "version": "0.8.0", "name": "番茄时钟", "root": "main", "elements": { "main": { "type": "Stack", "children": [] } } }""");
 
             string upgraded = await store.ReadOrCreateManifestJsonAsync(CustomWidgetTemplates.PomodoroTemplateId);
-            Assert.Contains("\"version\": \"1.0.0\"", upgraded, StringComparison.Ordinal);
+            Assert.Contains("\"version\": \"1.0.1\"", upgraded, StringComparison.Ordinal);
             Assert.True(Directory.Exists(store.LocalesDirectoryPath));
             Assert.True(File.Exists(Path.Combine(store.LocalesDirectoryPath, "zh-CN.json")));
 
-            await File.WriteAllTextAsync(
-                store.ManifestPath,
+            store = new CustomWidgetDataStore("pomo-v09", tempRoot);
+            await store.WriteManifestJsonAsync(
                 """{ "schemaVersion": 1, "id": "deskcue.pomodoro", "origin": "official", "version": "0.9.0", "name": "番茄时钟", "root": "main", "elements": { "main": { "type": "ModuleStack", "children": [] } } }""");
             string upgradedFrom09 = await store.ReadOrCreateManifestJsonAsync(CustomWidgetTemplates.PomodoroTemplateId);
-            Assert.Contains("\"version\": \"1.0.0\"", upgradedFrom09, StringComparison.Ordinal);
+            Assert.Contains("\"version\": \"1.0.1\"", upgradedFrom09, StringComparison.Ordinal);
 
             var state = new Dictionary<string, string>(StringComparer.Ordinal);
             var settings = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -816,7 +816,7 @@ public sealed class CustomWidgetTests
 
         CustomWidgetManifest manifest = parsed.Manifest!.WithLocales(bundle.Locales);
         Assert.Equal("deskcue.countdown", manifest.Id);
-        Assert.Equal("1.0.0", manifest.Version);
+        Assert.Equal("1.0.1", manifest.Version);
         Assert.Equal("${$i18n.widgetName}", manifest.Name);
         Assert.Equal("倒数纪念日", manifest.ResolveLocalizedName("zh-CN"));
         Assert.Equal("📅", manifest.Icon);
@@ -985,7 +985,7 @@ public sealed class CustomWidgetTests
 
         CustomWidgetManifest manifest = parsed.Manifest!.WithLocales(zhBundle.Locales);
         Assert.Equal("deskcue.ai-pulse", manifest.Id);
-        Assert.Equal("1.0.0", manifest.Version);
+        Assert.Equal("1.0.1", manifest.Version);
         Assert.Equal("${$i18n.widgetName}", manifest.Name);
         Assert.Equal("AI 监控", manifest.ResolveLocalizedName("zh-CN"));
         Assert.Equal("🧠", manifest.Icon);
@@ -1016,6 +1016,12 @@ public sealed class CustomWidgetTests
         Assert.Equal("TWD", CustomWidgetManifestParser.Parse(
             CustomWidgetTemplates.GetTemplateBundle(CustomWidgetTemplates.AiPulseTemplateId, "zh-TW").ManifestJson)
             .Manifest!.Settings.Single(s => s.Key == "walletCurrency").DefaultValue);
+        Assert.Equal("TRY", CustomWidgetManifestParser.Parse(
+            CustomWidgetTemplates.GetTemplateBundle(CustomWidgetTemplates.AiPulseTemplateId, "tr-TR").ManifestJson)
+            .Manifest!.Settings.Single(s => s.Key == "walletCurrency").DefaultValue);
+        Assert.Equal("₺", CustomWidgetAiMonitorEngine.GetCurrencySymbol("TRY"));
+        Assert.Equal("TRY", CustomWidgetAiMonitorEngine.NormalizeWalletCurrencyCodeOrNull("try"));
+        Assert.True(CustomWidgetAiMonitorEngine.ConvertCurrencyAmount(10, "USD", "TRY") > 10);
 
         // Wallet optimal-balance scaling fixes DeepSeek ¥1.55 showing 100% bar
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -1050,7 +1056,7 @@ public sealed class CustomWidgetTests
         Assert.Equal("emerald", adjustedTone);
         Assert.InRange(adjustedPct, 77.0, 78.0);
 
-        // Both ai-pulse v1.0.0 and agent-hud v1.0.0 have 0 DOM drift and 0 compiler hard/soft diagnostics
+        // Both ai-pulse v1.0.1 and agent-hud v1.0.1 have 0 DOM drift and 0 compiler hard/soft diagnostics
         foreach (string tplId in new[] { CustomWidgetTemplates.AiPulseTemplateId, CustomWidgetTemplates.AgentHudTemplateId })
         {
             CustomWidgetTemplateBundle rawBundle = CustomWidgetTemplates.GetTemplateBundle(tplId, "zh-CN");
@@ -1064,7 +1070,7 @@ public sealed class CustomWidgetTests
                 runOnInitDryRun: true);
             Assert.Empty(compiled.HardDiagnostics);
             Assert.Empty(compiled.ActionableSoftDiagnostics);
-            Assert.Equal(13, rawBundle.Locales!.Locales.Count);
+            Assert.Equal(14, rawBundle.Locales!.Locales.Count);
         }
     }
 
@@ -1310,8 +1316,10 @@ public sealed class CustomWidgetTests
 
             Assert.Equal(freshClaudeSnap.PrimaryWindow!.UsedPercent, tailedClaudeSnap.PrimaryWindow!.UsedPercent, precision: 4);
             Assert.Equal(freshClaudeSnap.SecondaryWindow!.UsedPercent, tailedClaudeSnap.SecondaryWindow!.UsedPercent, precision: 4);
+            Assert.NotNull(freshCodexSnap.PrimaryWindow);
+            Assert.NotNull(tailedCodexSnap.PrimaryWindow);
             Assert.Equal(58.0, tailedCodexSnap.PrimaryWindow!.RemainingPercent);
-            Assert.Equal(freshCodexSnap.PrimaryWindow.RemainingPercent, tailedCodexSnap.PrimaryWindow.RemainingPercent);
+            Assert.Equal(freshCodexSnap.PrimaryWindow!.RemainingPercent, tailedCodexSnap.PrimaryWindow.RemainingPercent);
 
             CustomWidgetAiLocalSummary tailedSummary = CustomWidgetAiMonitorEngine.BuildLocalSummary(
                 claudeCache.Values,

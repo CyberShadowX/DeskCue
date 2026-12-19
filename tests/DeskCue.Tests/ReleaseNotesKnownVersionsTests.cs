@@ -28,6 +28,8 @@ public sealed class ReleaseNotesKnownVersionsTests
     [Fact]
     public void KnownReleaseVersions_CoverCurrentAndPreviousRelease()
     {
+        Assert.Contains("1.6.3", ReleaseNotesService.KnownReleaseVersions);
+        Assert.Contains("1.6.2", ReleaseNotesService.KnownReleaseVersions);
         Assert.Contains("1.6.0", ReleaseNotesService.KnownReleaseVersions);
         Assert.Contains("1.5.9", ReleaseNotesService.KnownReleaseVersions);
         Assert.Contains("1.5.8", ReleaseNotesService.KnownReleaseVersions);
@@ -53,7 +55,7 @@ public sealed class ReleaseNotesKnownVersionsTests
             ["1.5.10", "1.5.10.1", "1.4.0", "1.5.10.1"]);
 
         Assert.Equal(
-            ["1.5.10.1", "1.5.10", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.4.0"],
+            ["1.6.2.7", "1.5.10.1", "1.5.10", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.4.0"],
             versions);
     }
 
@@ -61,10 +63,10 @@ public sealed class ReleaseNotesKnownVersionsTests
     public void MergeKnownReleaseVersions_FutureRevisionRetainsForkHistoryWithoutCache()
     {
         IReadOnlyList<string> versions = ReleaseNotesService.MergeKnownReleaseVersions(
-            ["1.5.9.8", "1.5.9", "1.5.9.8"]);
+            ["1.6.2.8", "1.5.9", "1.6.2.8"]);
 
         Assert.Equal(
-            ["1.5.9.8", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.5.9"],
+            ["1.6.2.8", "1.6.2.7", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.5.9"],
             versions);
     }
 
@@ -72,10 +74,10 @@ public sealed class ReleaseNotesKnownVersionsTests
     public void MergeKnownReleaseVersions_CurrentRevisionIsDeduplicatedAgainstForkHistory()
     {
         IReadOnlyList<string> versions = ReleaseNotesService.MergeKnownReleaseVersions(
-            ["1.5.9.7", "1.5.9", "1.5.9.7"]);
+            ["1.6.2.7", "1.5.9", "1.6.2.7"]);
 
         Assert.Equal(
-            ["1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.5.9"],
+            ["1.6.2.7", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.5.9"],
             versions);
     }
 

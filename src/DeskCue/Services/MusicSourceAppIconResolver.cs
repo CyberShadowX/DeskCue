@@ -1,12 +1,9 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.WindowsRuntime;
 using DeskCue.Helpers;
 using DeskCue.Platform;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Win32;
-using Windows.ApplicationModel;
-using Windows.Storage.Streams;
 
 namespace DeskCue.Services;
 
@@ -21,8 +18,7 @@ internal static class MusicSourceAppIconResolver
     private static readonly ConcurrentDictionary<string, byte[]> s_pngByteCache =
         new(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly ConcurrentDictionary<string, long> s_negativeCacheUntilTick =
-        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly FailureCache s_failures = new(MaxCachedSourceIcons, NegativeCacheRetryMs);
 
     private static readonly System.Collections.Frozen.FrozenSet<string> s_excludedSystemProcesses =
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
@@ -55,8 +51,7 @@ internal static class MusicSourceAppIconResolver
         }
 
         long nowTick = Environment.TickCount64;
-        if (s_negativeCacheUntilTick.TryGetValue(cacheKey, out long retryAfterTick) &&
-            nowTick < retryAfterTick)
+        if (s_failures.Contains(cacheKey, nowTick))
         {
             return null;
         }
@@ -64,7 +59,7 @@ internal static class MusicSourceAppIconResolver
         byte[]? resolvedBytes = await Task.Run(() => TryResolveIconPngBytesAsync(cacheKey, sourceDisplayName));
         if (resolvedBytes is { Length: > 0 })
         {
-            s_negativeCacheUntilTick.TryRemove(cacheKey, out _);
+            s_failures.Remove(cacheKey);
             StorePngCache(cacheKey, resolvedBytes);
             return await IconHelper.CreateBitmapImageAsync(dispatcher, resolvedBytes, IconDecodeWidthPixels);
         }
@@ -80,20 +75,56 @@ internal static class MusicSourceAppIconResolver
                 cacheScope: "music-source");
             if (shellIcon is not null)
             {
-                s_negativeCacheUntilTick.TryRemove(cacheKey, out _);
+                s_failures.Remove(cacheKey);
                 return shellIcon;
             }
         }
 
-        s_negativeCacheUntilTick[cacheKey] = nowTick + NegativeCacheRetryMs;
+        s_failures.Record(cacheKey, Environment.TickCount64);
         return null;
+    }
+
+    internal sealed class FailureCache(int capacity, long retryMs)
+    {
+        private readonly Dictionary<string, long> _until = new(StringComparer.OrdinalIgnoreCase);
+
+        internal bool Contains(string key, long now)
+        {
+            lock (_until)
+            {
+                if (!_until.TryGetValue(key, out long expires)) return false;
+                if (now < expires) return true;
+                _until.Remove(key);
+                return false;
+            }
+        }
+
+        internal void Remove(string key)
+        {
+            lock (_until) { _until.Remove(key); }
+        }
+
+        internal void Record(string key, long now)
+        {
+            lock (_until)
+            {
+                if (_until.Count >= capacity && !_until.ContainsKey(key))
+                {
+                    foreach (string expired in _until.Where(entry => entry.Value <= now).Select(entry => entry.Key).ToArray())
+                        _until.Remove(expired);
+                    if (_until.Count >= capacity)
+                        _until.Remove(_until.MinBy(entry => entry.Value).Key);
+                }
+                _until[key] = now + retryMs;
+            }
+        }
     }
 
     private static async Task<byte[]?> TryResolveIconPngBytesAsync(
         string sourceAppUserModelId,
         string? sourceDisplayName)
     {
-        byte[]? appInfoBytes = await TryLoadFromAppInfoAsync(sourceAppUserModelId);
+        byte[]? appInfoBytes = await IconHelper.LoadPackagedAppLogoAsync(sourceAppUserModelId);
         if (appInfoBytes is { Length: > 0 })
         {
             return appInfoBytes;
@@ -110,34 +141,6 @@ internal static class MusicSourceAppIconResolver
         }
 
         return null;
-    }
-
-    private static async Task<byte[]?> TryLoadFromAppInfoAsync(string sourceAppUserModelId)
-    {
-        try
-        {
-            AppInfo? appInfo = AppInfo.GetFromAppUserModelId(sourceAppUserModelId);
-            AppDisplayInfo? displayInfo = appInfo?.DisplayInfo;
-            if (displayInfo is null)
-            {
-                return null;
-            }
-
-            RandomAccessStreamReference logoRef = displayInfo.GetLogo(new Windows.Foundation.Size(48, 48));
-            using IRandomAccessStreamWithContentType stream = await logoRef.OpenReadAsync();
-            if (stream.Size == 0 || stream.Size > 2 * 1024 * 1024)
-            {
-                return null;
-            }
-
-            byte[] buffer = new byte[(int)stream.Size];
-            await stream.ReadAsync(buffer.AsBuffer(), (uint)buffer.Length, InputStreamOptions.None);
-            return buffer.Length > 0 ? buffer : null;
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     internal static string? TryResolveExecutablePath(

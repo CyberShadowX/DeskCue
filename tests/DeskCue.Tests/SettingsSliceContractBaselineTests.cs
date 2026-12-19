@@ -24,8 +24,9 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.Equal("ResourceSaver", s.PerformanceMode);
         Assert.Equal(30, s.HiddenCacheCleanupDelaySeconds);
         Assert.Equal("Warm", s.HiddenCacheCleanupScope);
-        Assert.Equal(5 * 60, s.VisibleIdleCacheCleanupDelaySeconds);
+        Assert.Equal(15 * 60, s.VisibleIdleCacheCleanupDelaySeconds);
         Assert.True(s.IdleWorkingSetTrimEnabled);
+        Assert.Equal(10, s.IdleWorkingSetTrimDelaySeconds);
         Assert.True(s.ImmediateHiddenWorkingSetTrimEnabled);
         Assert.True(s.QuiescenceWorkingSetTrimEnabled);
         Assert.Equal(2 * 60, s.TransientWindowReleaseDelaySeconds);
@@ -41,6 +42,7 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.True(s.ShowReleaseNotesAfterUpdate);
         Assert.Null(s.LastRunVersion);
         Assert.True(s.AutoDownloadUpdates);
+        Assert.True(s.AutoSwitchUpdateRoute);
         Assert.True(s.ShowUpdateToastNotification);
         Assert.False(s.QuickCaptureEnabled);
         Assert.False(s.TodoEnabled);
@@ -98,6 +100,7 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.True(s.MusicShowCapsuleLyrics);
         Assert.Equal(string.Empty, s.MusicLocalLyricsFolder);
         Assert.Equal("Auto", s.MusicSpectrumStyle);
+        Assert.False(s.MusicSpectrumLiveAudioCapture);
         Assert.Equal(string.Empty, s.LastQuickCaptureFileWidgetId);
         Assert.True(s.GlobalHotkeyEnabled);
         Assert.Equal(HotkeyActivationKind.Chord, s.GlobalHotkeyActivationKind);
@@ -123,7 +126,7 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.Equal("Right", s.WidgetAnimationSlideDirection);
         Assert.Equal("Standard", s.WidgetAnimationEasingIntensity);
         Assert.Equal("Dynamic", s.WidgetLayerMode);
-        Assert.Equal("Group", s.DynamicClickRaiseScope);
+        Assert.Equal("CurrentDisplay", s.DynamicClickRaiseScope);
         Assert.True(s.KeepWidgetsVisibleOnShowDesktop);
         Assert.Equal("Overlay", s.DisplayWidgetChromeMode);
         Assert.Equal("Standard", s.InteractiveWidgetChromeMode);
@@ -158,6 +161,7 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.Equal(5, s.WidgetSnapSpacing);
         Assert.False(s.ShowListItemDetails);
         Assert.True(s.ShowFileItemPathTooltips);
+        Assert.True(s.ShowFileWidgetScrollBar);
         Assert.True(s.FileStacksEnabled);
         Assert.False(s.FileStackAutoStacking);
         Assert.Equal("Kind", s.FileStackGroupBy);
@@ -184,6 +188,8 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.False(s.DesktopAutoOrganizationEnabled);
         Assert.Equal(10, s.DesktopAutoOrganizationDelaySeconds);
         Assert.Null(s.DesktopAutoOrganizationBaselineUtc);
+        Assert.True(s.DesktopShortcutAutoUpdateEnabled);
+        Assert.Null(s.DesktopShortcutAutoUpdateBaselineUtc);
         Assert.Equal(30, s.IconSize);
         Assert.Equal(11.5, s.TextSize);
         Assert.Equal("Standard", s.LayoutDensity);
@@ -216,7 +222,7 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.Equal("MSN", s.WeatherDataSource);
         Assert.Equal("Today", s.WeatherDefaultView);
         Assert.Equal("Standard", s.WeatherSkin);
-        Assert.Equal("Fluent", s.WeatherIconStyle);
+        Assert.Equal("Cirrus", s.WeatherIconStyle);
         Assert.True(s.WeatherShowForecast);
         Assert.True(s.WeatherShowSunrise);
         Assert.True(s.WeatherShowUvIndex);
@@ -232,9 +238,11 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.Equal("Spotlight", s.SearchDisplayMode);
         Assert.True(s.SearchIncludeDeskCueContent);
         Assert.False(s.SearchEverythingEnabled);
+        Assert.Equal("auto", s.SearchFileIndexProvider);
         Assert.Equal(string.Empty, s.SearchEverythingExecutablePath);
         Assert.False(s.SearchEverythingAdvancedSyntaxEnabled);
         Assert.True(s.SearchShowRecommendations);
+        Assert.True(s.SearchShowResumeBubble);
         Assert.True(s.SearchSaveHistory);
         Assert.Equal(100, s.SearchMaxResults);
         Assert.Equal("all", s.SearchDefaultTab);
@@ -292,6 +300,8 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.Empty(s.ClipboardExcludedApps);
         Assert.Equal(500, s.ClipboardMaxItems);
         Assert.Equal(30, s.ClipboardRetentionDays);
+        Assert.False(s.ClipboardRecordingEnabled);
+        Assert.False(s.ClipboardRecordingPinnedByUser);
         Assert.True(s.ClipboardHotkeyEnabled);
         Assert.Equal(HotkeyActivationKind.Chord, s.ClipboardHotkeyActivationKind);
         Assert.Equal((int)HotkeyModifierKeys.Alt, s.ClipboardHotkeyModifiers);
@@ -299,6 +309,9 @@ public sealed class SettingsSliceContractBaselineTests
         Assert.Equal("FollowCaret", s.ClipboardPopupPlacementMode);
         Assert.Equal("None", s.ClipboardDoubleCopyAction);
         Assert.False(s.ClipboardFetchUrlTitles);
+        Assert.True(s.SyncMappedWidgetShortcuts);
+        Assert.Equal(string.Empty, s.CustomWidgetExportRootPath);
+        Assert.True(s.EnableShellContextMenu);
     }
 
     [Fact]
@@ -331,6 +344,7 @@ public sealed class SettingsSliceContractBaselineTests
         "hiddenCacheCleanupScope",
         "visibleIdleCacheCleanupDelaySeconds",
         "idleWorkingSetTrimEnabled",
+        "idleWorkingSetTrimDelaySeconds",
         "immediateHiddenWorkingSetTrimEnabled",
         "quiescenceWorkingSetTrimEnabled",
         "transientWindowReleaseDelaySeconds",
@@ -346,6 +360,7 @@ public sealed class SettingsSliceContractBaselineTests
         "showReleaseNotesAfterUpdate",
         "lastRunVersion",
         "autoDownloadUpdates",
+        "autoSwitchUpdateRoute",
         "showUpdateToastNotification",
         "quickCaptureEnabled",
         "todoEnabled",
@@ -392,6 +407,12 @@ public sealed class SettingsSliceContractBaselineTests
         "todoDefaultReminderOffsetMinutes",
         "todoAllDayReminderEnabled",
         "todoAllDayReminderTimeMinutes",
+        "todoRecognizeTime",
+        "todoMorningMinutes",
+        "todoNoonMinutes",
+        "todoAfternoonMinutes",
+        "todoEveningMinutes",
+        "todoBedtimeMinutes",
         "todoUseWideDetailPane",
         "todoLayoutMode",
         "todoAutoSelectFirstInWideLayout",
@@ -403,6 +424,7 @@ public sealed class SettingsSliceContractBaselineTests
         "musicShowCapsuleLyrics",
         "musicLocalLyricsFolder",
         "musicSpectrumStyle",
+        "musicSpectrumLiveAudioCapture",
         "lastQuickCaptureFileWidgetId",
         "globalHotkeyEnabled",
         "globalHotkeyActivationKind",
@@ -455,9 +477,19 @@ public sealed class SettingsSliceContractBaselineTests
         "widgetCompactCollapseDelayMs",
         "widgetCompactMediaCornerMode",
         "widgetTitleIconMode",
+        "widgetTitleAlignment",
+        "widgetTitleFontSize",
+        "widgetTitleOpacity",
+        "widgetCompactHeight",
+        "widgetCompactHeightIsCustom",
+        "widgetCompactCustomHeight",
+        "fileGridSnapEnabled",
         "doubleClickToOpen",
         "fileWidgetFolderOpenBehavior",
         "fileItemSystemContextMenuEnabled",
+        "fileMenuToolbarLayout",
+        "fileMenuEntries",
+        "fileMenuArchiveTool",
         "hideShortcutArrowOverlay",
         "showImageFilesAsIcons",
         "showHoverButtons",
@@ -466,6 +498,7 @@ public sealed class SettingsSliceContractBaselineTests
         "widgetSnapSpacing",
         "showListItemDetails",
         "showFileItemPathTooltips",
+        "showFileWidgetScrollBar",
         "fileStacksEnabled",
         "fileStackAutoStacking",
         "fileStackGroupBy",
@@ -492,6 +525,8 @@ public sealed class SettingsSliceContractBaselineTests
         "desktopAutoOrganizationEnabled",
         "desktopAutoOrganizationDelaySeconds",
         "desktopAutoOrganizationBaselineUtc",
+        "desktopShortcutAutoUpdateEnabled",
+        "desktopShortcutAutoUpdateBaselineUtc",
         "iconSize",
         "textSize",
         "layoutDensity",
@@ -518,6 +553,8 @@ public sealed class SettingsSliceContractBaselineTests
         "widgetGroupSwitchAnimationStyle",
         "focusClickedWidgetOnRaise",
         "deletedWidgetIds",
+        "weatherPlaces",
+        "weatherDefaultPlaceId",
         "weatherAutoLocation",
         "weatherCityName",
         "weatherLatitude",
@@ -543,9 +580,11 @@ public sealed class SettingsSliceContractBaselineTests
         "searchDisplayMode",
         "searchIncludeDeskCueContent",
         "searchEverythingEnabled",
+        "searchFileIndexProvider",
         "searchEverythingExecutablePath",
         "searchEverythingAdvancedSyntaxEnabled",
         "searchShowRecommendations",
+        "searchShowResumeBubble",
         "searchSaveHistory",
         "searchMaxResults",
         "searchDefaultTab",
@@ -604,6 +643,8 @@ public sealed class SettingsSliceContractBaselineTests
         "clipboardExcludedApps",
         "clipboardMaxItems",
         "clipboardRetentionDays",
+        "clipboardRecordingEnabled",
+        "clipboardRecordingPinnedByUser",
         "clipboardHotkeyEnabled",
         "clipboardHotkeyActivationKind",
         "clipboardHotkeyModifiers",
@@ -611,5 +652,8 @@ public sealed class SettingsSliceContractBaselineTests
         "clipboardPopupPlacementMode",
         "clipboardDoubleCopyAction",
         "clipboardFetchUrlTitles",
+        "syncMappedWidgetShortcuts",
+        "customWidgetExportRootPath",
+        "enableShellContextMenu",
     ];
 }
