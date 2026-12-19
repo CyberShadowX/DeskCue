@@ -1794,28 +1794,37 @@ index 3216aa5341627c29203fa0307170b57f036e0765..988cb59c5172d1cb5dfe55daf299624a
  
      [UnmanagedFunctionPointer(CallingConvention.StdCall)]
 diff --git a/scripts/publish-aot-retail.ps1 b/scripts/publish-aot-retail.ps1
-index c1203b7ecbd7f6a33ae27f4f90d4a44da65565f8..86ace7fdaa2a1a3dd59a483348fa01e7d5429f50 100644
+index c1203b7ecbd7f6a33ae27f4f90d4a44da65565f8..7ef35e0a81061603d6df6124595cbb239c6c718f 100644
 --- a/scripts/publish-aot-retail.ps1
 +++ b/scripts/publish-aot-retail.ps1
-@@ -28,6 +28,8 @@ $publishDir = Join-Path $runRoot "publish"
+@@ -28,6 +28,13 @@ $publishDir = Join-Path $runRoot "publish"
  $symbolsDir = Join-Path $runRoot "symbols"
  $rustIntermediateDir = Join-Path $runRoot "rust-staging"
  $rustCargoTargetDir = Join-Path $runRoot "rust-target"
 +$thumbnailProxyIntermediateDir = Join-Path $runRoot "proxy-staging"
 +$thumbnailProxyCargoTargetDir = Join-Path $runRoot "proxy-target"
++# Keep rustc's temporary link inputs below MAX_PATH in frozen worktrees on both architectures.
++$uiAccessIntermediateDir = Join-Path $runRoot "ui-staging"
++$uiAccessCargoTargetDir = Join-Path $runRoot "ui-target"
++$shellExtIntermediateDir = Join-Path $runRoot "shell-staging"
++$shellExtCargoTargetDir = Join-Path $runRoot "shell-target"
  $qjsIntermediateDir = Join-Path $runRoot "qjs-staging"
  $qjsObjDir = Join-Path $runRoot "qjs-obj"
  $logPath = Join-Path $runRoot "publish.log"
-@@ -312,6 +314,8 @@ try {
+@@ -312,6 +319,12 @@ try {
          "--no-restore",
          "-p:DeskCueRustNativeIntermediateDir=$rustIntermediateDir",
          "-p:DeskCueRustNativeCargoTargetDir=$rustCargoTargetDir",
 +        "-p:DeskCueThumbnailProxyIntermediateDir=$thumbnailProxyIntermediateDir",
 +        "-p:DeskCueThumbnailProxyCargoTargetDir=$thumbnailProxyCargoTargetDir",
++        "-p:DeskCueUIAccessIntermediateDir=$uiAccessIntermediateDir",
++        "-p:DeskCueUIAccessCargoTargetDir=$uiAccessCargoTargetDir",
++        "-p:DeskCueShellExtIntermediateDir=$shellExtIntermediateDir",
++        "-p:DeskCueShellExtCargoTargetDir=$shellExtCargoTargetDir",
          "-p:DeskCueQjsIntermediateDir=$qjsIntermediateDir",
          "-p:DeskCueQjsObjDir=$qjsObjDir",
          "-p:PublishSingleFile=false",
-@@ -412,6 +416,7 @@ $retainedTopLevelDirectories = [System.Collections.Generic.HashSet[string]]::new
+@@ -412,6 +425,7 @@ $retainedTopLevelDirectories = [System.Collections.Generic.HashSet[string]]::new
  foreach ($dirName in @(
          "Assets",
          "Strings",
@@ -8236,6 +8245,36 @@ index ffe9a95ceef5cc477c58b1363556fa91dc3fce15..6d098deece7204a748cef6b723fdabc1
  
          string rustToolchain = File.ReadAllText(TestPaths.FromRepository("rust-toolchain.toml"));
          Assert.Contains("channel = \"1.96.0\"", rustToolchain, StringComparison.Ordinal);
+diff --git a/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs b/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs
+index b953663f53cb4abb04331ad986a566179b010721..516f0c9464f928a37b3f0fbcde0d5dce3abe425b 100644
+--- a/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs
++++ b/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs
+@@ -85,6 +85,25 @@ public sealed class AotRetailIsolationContractTests
+         }
+     }
+ 
++    [Theory]
++    [InlineData("RustNative", "rust", "rust")]
++    [InlineData("ThumbnailProxy", "thumbnailProxy", "proxy")]
++    [InlineData("UIAccess", "uiAccess", "ui")]
++    [InlineData("ShellExt", "shellExt", "shell")]
++    public void RetailPublish_KeepsRustLinkInputsUnderShortPerArchitecturePaths(
++        string component, string variable, string directory)
++    {
++        string publish = Read("scripts/publish-aot-retail.ps1");
++        string project = Read("src/DeskCue/DeskCue.csproj");
++        foreach (var (property, folder) in new[] { ("IntermediateDir", "staging"), ("CargoTargetDir", "target") })
++        {
++            string msbuild = $"DeskCue{component}{property}";
++            Assert.Contains($"<{msbuild} Condition=", project, StringComparison.Ordinal);
++            Assert.Contains($"${variable}{property} = Join-Path $runRoot \"{directory}-{folder}\"", publish, StringComparison.Ordinal);
++            Assert.Contains($"-p:{msbuild}=${variable}{property}", publish, StringComparison.Ordinal);
++        }
++    }
++
+     [Fact]
+     public void AuditStoreAndDirectDistribution_UseExplicitOppositeHarnessProfiles()
+     {
 diff --git a/tests/DeskCue.Tests/AppUpdateManifestMalformedFeedTests.cs b/tests/DeskCue.Tests/AppUpdateManifestMalformedFeedTests.cs
 index 9d0daaf0c13f0990ac832cf18e1eef623ac43def..77c6b1601027bf6e6fcbc590ce74892613d72d37 100644
 --- a/tests/DeskCue.Tests/AppUpdateManifestMalformedFeedTests.cs
