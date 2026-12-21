@@ -112,12 +112,17 @@ class ScheduledConflictTests(unittest.TestCase):
             path.write_bytes(delivery.json_bytes(plan))
             args = ["prepare", "--plan", str(path), "--destination", str(home / "dst"),
                     "--output-dir", str(home / "out"), "--conflict-record", str(record)]
-            with patch.dict(delivery.os.environ, self.env), patch.object(delivery.sys, "stderr"):
+            # Rebuilding os.environ on Windows loses inherited empty values
+            # such as GIT_CONFIG_VALUE_0. Scope the fake to the CLI module.
+            with patch.object(delivery, "os", wraps=delivery.os, environ=self.env), \
+                    patch.object(delivery.sys, "stderr"):
                 for problem in (delivery.DeliveryError("hash mismatch"), OSError("network"),
                                 delivery.ReplayConflict("review required")):
                     with patch.object(delivery, "prepare", side_effect=problem):
                         self.assertNotEqual(delivery.main(args), 0)
                     self.assertEqual(record.exists(), isinstance(problem, delivery.ReplayConflict))
+            root = Path(__file__).resolve().parents[2]
+            self.assertEqual(Path(delivery.git_text(root, "rev-parse", "--show-toplevel")).resolve(), root)
 
     def test_workflow_upload_is_failure_only_and_read_only(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/deskcue-upstream.yml").read_text()
