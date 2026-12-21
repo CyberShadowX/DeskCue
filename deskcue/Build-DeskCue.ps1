@@ -220,6 +220,12 @@ try {
         '--management-results', $management) $frozenRoot
     $null = Assert-CleanSource $repoRoot $head
     $null = Assert-CleanSource $frozenRoot $head
+    # Exercise the upstream retail exclusion policy on the same frozen
+    # checkout that will assemble the runtime and installer.
+    if ([version]$config.upstreamVersion -ge [version]'1.6.4') {
+        Invoke-CheckedCommand 'retail-policy' $pwsh @('-NoProfile', '-File',
+            (Join-Path $frozenRoot 'scripts\Test-DeskCueRetailContent.ps1')) $frozenRoot
+    }
     Invoke-CheckedCommand 'retail-publish' $pwsh @('-NoProfile', '-File', (Join-Path $frozenRoot 'scripts\publish-aot-retail.ps1'),
         '-Platform', $Platform, '-DotNetPath', $dotnet) $frozenRoot
     $retailRoot = Join-Path $frozenRoot ".artifacts\aot-retail\$rid"

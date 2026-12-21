@@ -5,16 +5,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
@@ -169,14 +172,27 @@ class GitHubApi:
                 headers["Content-Type"] = "application/json"
         else:
             payload = None
-        try:
-            with build_opener(SafeGitHubRedirect()).open(Request(url, data=payload, headers=headers, method=method), timeout=120) as response:
-                content = response.read()
-                return content if binary else (json.loads(content) if content else None)
-        except HTTPError as exc:
-            if missing_ok and exc.code == 404:
-                return None
-            raise DeliveryError(f"GitHub API {method} failed (HTTP {exc.code}).") from None
+        # Retry idempotent reads only. A timed-out upload may already have
+        # succeeded, so writes continue through the existing resume protocol.
+        request = Request(url, data=payload, headers=headers, method=method)
+        transient = (TimeoutError, ConnectionError, socket.gaierror, IncompleteRead)
+        for attempt in range(3):
+            try:
+                with build_opener(SafeGitHubRedirect()).open(request, timeout=120) as response:
+                    content = response.read()
+                    return content if binary else (json.loads(content) if content else None)
+            except HTTPError as exc:
+                if missing_ok and exc.code == 404:
+                    return None
+                retry = exc.code in (408, 429, 500, 502, 503, 504)
+                message = f"GitHub API {method} failed (HTTP {exc.code})."
+                exc.close()
+            except (OSError, IncompleteRead) as exc:
+                retry = isinstance(getattr(exc, "reason", exc), transient)
+                message = f"GitHub API {method} connection failed."
+            if method != "GET" or not retry or attempt == 2:
+                raise DeliveryError(message) from None
+            time.sleep(2 ** attempt)
 
     def releases(self, repository):
         releases = []
@@ -392,6 +408,67 @@ def detect(root, api):
                 upstreamVersion=upstream_version, upstreamCommit=resolved,
                 version=f"{upstream_version}.{config['brandingRevision']}")
     return draft_resume_plan(plan, own_all, api)
+
+
+def scheduled_key(plan, env):
+    """Only a fresh scheduled attempt for this exact pair of source commits."""
+    if (env.get("GITHUB_REPOSITORY") != OWN_REPOSITORY or env.get("GITHUB_EVENT_NAME") != "schedule"
+            or env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_RUN_ATTEMPT") != "1"
+            or env.get("GITHUB_SHA") != plan.get("baseCommit") or plan.get("mode") != "upstream"
+            or plan.get("build") is not True or plan.get("rebuild") is not True
+            or plan.get("reason") != "new-stable-upstream"):
+        return None
+    identity = {name: plan[name] for name in ("baseCommit", "upstreamCommit", "upstreamRef", "version")}
+    return hashlib.sha256(json_bytes(identity)).hexdigest()
+
+
+def _matching_conflict(api, key, head, current_run):
+    # Never download or execute data from another run. The marker is only a
+    # hint. Check the owning workflow, repository, SHA and final run result.
+    name = "deskcue-conflict-" + key
+    path = f"repos/{OWN_REPOSITORY}/actions"
+    result = api.request(f"{path}/artifacts?name={name}&per_page=10")
+    for artifact in result["artifacts"][:10]:
+        run = artifact.get("workflow_run") or {}
+        run_id = run.get("id")
+        if (artifact.get("name") != name or artifact.get("expired") is not False
+                or not 0 < artifact.get("size_in_bytes", 0) < 16384
+                or type(run_id) is not int or run_id < 1 or str(run_id) == current_run
+                or run.get("head_sha") != head or run.get("head_branch") != "main"
+                or not run.get("repository_id") or run.get("repository_id") != run.get("head_repository_id")):
+            continue
+        details = api.request(f"{path}/runs/{run_id}")
+        if (details.get("id") == run_id and details.get("path") == ".github/workflows/deskcue-upstream.yml"
+                and details.get("event") == "schedule" and details.get("head_branch") == "main"
+                and details.get("head_sha") == head and details.get("status") == "completed"
+                and details.get("conclusion") == "failure"
+                and all((details.get(field) or {}).get("full_name") == OWN_REPOSITORY
+                        for field in ("repository", "head_repository"))):
+            return run_id
+    return None
+
+
+def check_schedule(plan, api, env):
+    key = scheduled_key(plan, env)
+    if not key:
+        return plan
+    try:
+        prior = _matching_conflict(api, key, plan["baseCommit"], env.get("GITHUB_RUN_ID"))
+    except (OSError, DeliveryError, AttributeError, KeyError, TypeError, ValueError):
+        # A missing marker service cannot block a genuine new update.
+        print("::warning::Unable to verify earlier conflicts. Running all delivery checks.", file=sys.stderr)
+        prior = None
+    if prior:
+        return {**plan, "build": False, "rebuild": False, "reason": "awaiting-fork-review", "conflictRun": prior}
+    return {**plan, "conflictKey": key}
+
+
+def record_conflict(plan, path, env):
+    key = scheduled_key(plan, env)
+    if key and key == plan.get("conflictKey"):
+        marker = {field: plan[field] for field in ("baseCommit", "upstreamCommit", "version")}
+        with Path(path).open("xb") as handle:
+            handle.write(json_bytes({**marker, "key": key}))
 
 
 def sha256(path):
@@ -1155,6 +1232,7 @@ def main(argv=None):
     candidate.add_argument("--plan", required=True)
     candidate.add_argument("--destination", required=True)
     candidate.add_argument("--output-dir", required=True)
+    candidate.add_argument("--conflict-record", help="Scheduled runs only, confirmed merge conflicts only")
     sync = commands.add_parser("sync", help="Explicitly stage an upstream stable tag for local verification")
     sync.add_argument("--root", default=default_root)
     sync.add_argument("--upstream-ref", required=True)
@@ -1180,12 +1258,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "detect":
-            result = detect(args.root, GitHubApi())
+            api = GitHubApi()
+            result = check_schedule(detect(args.root, api), api, os.environ)
             output = Path(args.output)
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(json_bytes(result))
         elif args.command == "prepare":
-            result = prepare(args.root, read_json(args.plan), args.destination, args.output_dir)
+            plan = read_json(args.plan)
+            try:
+                result = prepare(args.root, plan, args.destination, args.output_dir)
+            except ReplayConflict:
+                if args.conflict_record:
+                    record_conflict(plan, args.conflict_record, os.environ)
+                raise
         elif args.command == "sync":
             root = clean_repository(args.root)
             config = head_config(root)

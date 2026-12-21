@@ -180,7 +180,7 @@ index 66372ad055c5ab21ebb92df9ee438d18d799898c..40317ff519e1d282aaa32f86ac4e210d
  
      public string? TryGetPackagedAppUserModelId() =>
 diff --git a/src/DeskCue/Services/AppUpdateService.cs b/src/DeskCue/Services/AppUpdateService.cs
-index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc1651882888073f 100644
+index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..c0b9c131cecb1b8ff7d37db64e7b2e05d16a8e16 100644
 --- a/src/DeskCue/Services/AppUpdateService.cs
 +++ b/src/DeskCue/Services/AppUpdateService.cs
 @@ -25,7 +25,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
@@ -192,7 +192,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
      private readonly object _blockedVersionsGate = new();
      private HashSet<string>? _cachedBlockedVersions;
  
-@@ -117,7 +117,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -117,10 +117,9 @@ public sealed partial class AppUpdateService : IAppUpdateService
              ? DeskCueDataPathService.Current.UpdatesDirectory
              : updateRootPath;
          _blockedVersionsPath = Path.Combine(_updateRootPath, BlockedVersionsFileName);
@@ -200,8 +200,48 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
 +        _installerSignatureVerifier = installerSignatureVerifier;
      }
  
-     public AppUpdateCheckResult? LastCheckResult { get; private set; }
-@@ -523,7 +523,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+-    public AppUpdateCheckResult? LastCheckResult { get; private set; }
+     public DateTime? LastCheckTimeUtc { get; private set; }
+     public event Action<AppUpdateCheckResult>? CheckCompleted;
+     public event Action<AppUpdateDownloadProgress>? DownloadProgressChanged;
+@@ -288,21 +287,22 @@ public sealed partial class AppUpdateService : IAppUpdateService
+         return await CheckForUpdatesAsync(GetCurrentAppVersion(), cancellationToken);
+     }
+ 
+-    public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(string currentVersion, CancellationToken cancellationToken = default)
++    private async Task<AppUpdateCheckResult> QueryUpdateSourcesAsync(string currentVersion, CancellationToken cancellationToken)
+     {
+-        var manifestResult = await CheckManifestForUpdatesAsync(currentVersion, cancellationToken);
++        var manifestResult = await CheckManifestForUpdatesAsync(currentVersion, cancellationToken).ConfigureAwait(false);
++        cancellationToken.ThrowIfCancellationRequested();
+         if (manifestResult.Status is AppUpdateCheckStatus.UpdateAvailable or AppUpdateCheckStatus.UpToDate)
+         {
+-            return SetLastCheckResult(manifestResult);
++            return manifestResult;
+         }
+ 
+-        var githubResult = await CheckGitHubLatestReleaseForUpdatesAsync(currentVersion, cancellationToken);
++        var githubResult = await CheckGitHubLatestReleaseForUpdatesAsync(currentVersion, cancellationToken).ConfigureAwait(false);
+         if (githubResult.Status is AppUpdateCheckStatus.UpdateAvailable or AppUpdateCheckStatus.UpToDate)
+         {
+-            return SetLastCheckResult(githubResult);
++            return githubResult;
+         }
+ 
+-        return SetLastCheckResult(manifestResult);
++        return manifestResult;
+     }
+ 
+     private async Task<AppUpdateCheckResult> CheckManifestForUpdatesAsync(string currentVersion, CancellationToken cancellationToken)
+@@ -317,6 +317,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+                 stream,
+                 AppUpdateJsonContext.Default.UpdateManifest,
+                 cancellationToken);
++            cancellationToken.ThrowIfCancellationRequested();
+             if (manifest is { SchemaVersion: 1 })
+             {
+                 RecordBlockedVersions(manifest.BlockedVersions);
+@@ -523,7 +524,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
          try
          {
              Directory.CreateDirectory(targetDirectory);
@@ -210,7 +250,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
              {
                  return AppUpdateDownloadResult.Completed(targetPath);
              }
-@@ -542,18 +542,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -542,18 +543,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
              }
  
              cancellationToken.ThrowIfCancellationRequested();
@@ -233,7 +273,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
              }
  
              File.Move(tempPath, targetPath, overwrite: true);
-@@ -578,8 +572,20 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -578,8 +573,20 @@ public sealed partial class AppUpdateService : IAppUpdateService
          }
      }
  
@@ -254,7 +294,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
          string expectedSha256,
          IProgress<AppUpdateDownloadProgress>? progress,
          CancellationToken cancellationToken)
-@@ -608,17 +614,15 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -608,17 +615,15 @@ public sealed partial class AppUpdateService : IAppUpdateService
  
              if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
              {
@@ -277,7 +317,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
                  return false;
              }
  
-@@ -699,16 +703,18 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -699,16 +704,18 @@ public sealed partial class AppUpdateService : IAppUpdateService
                  "The downloaded installer is missing verified SHA-256 metadata. Please download the update again.");
          }
  
@@ -302,7 +342,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
          }
  
          if (!IsRemoteVersionNewer(GetCurrentAppVersion(), download.Version) ||
-@@ -1022,9 +1028,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -1022,9 +1029,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
              !string.IsNullOrWhiteSpace(manifest.Version) &&
              Uri.TryCreate(manifest.DownloadUrl, UriKind.Absolute, out Uri? downloadUri) &&
              IsTrustedInstallerDownloadUri(downloadUri) &&
@@ -316,7 +356,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
      }
  
      /// <summary>
-@@ -1172,6 +1181,9 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -1172,6 +1182,9 @@ public sealed partial class AppUpdateService : IAppUpdateService
      /// the body locally for offline viewing. Used when no full manifest is
      /// reachable or when the published manifest already moved on to a newer
      /// version than the one that needs showing.
@@ -326,7 +366,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
      /// </summary>
      public static AppUpdateManifest CreateReleaseNotesOnlyManifest(string version) =>
          CreateReleaseNotesOnlyManifest(version, AppDistributionService.Current);
-@@ -1180,13 +1192,18 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -1180,13 +1193,18 @@ public sealed partial class AppUpdateService : IAppUpdateService
      {
          ArgumentException.ThrowIfNullOrWhiteSpace(version);
          bool isStore = distribution.IsMicrosoftStore || distribution.IsStorePackageIdentity;
@@ -349,7 +389,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
          };
      }
  
-@@ -1198,16 +1215,13 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -1198,16 +1216,13 @@ public sealed partial class AppUpdateService : IAppUpdateService
      /// </summary>
      private static bool IsTrustedInstallerDownloadUri(Uri uri)
      {
@@ -369,7 +409,7 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
          // GitHub hosts third-party repositories, so trusting the whole domain
          // would let a tampered manifest point at any attacker repository with
          // a matching hash. Only this project's own release downloads count;
-@@ -1216,16 +1230,10 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -1216,16 +1231,10 @@ public sealed partial class AppUpdateService : IAppUpdateService
          // which therefore must never be trusted as a manifest origin itself.
          return string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
              uri.AbsolutePath.StartsWith(
@@ -387,7 +427,17 @@ index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc165188
      internal static bool TrySelectInstallerForArchitecture(
          AppUpdateManifest manifest,
          string architectureSuffix)
-@@ -1522,15 +1530,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+@@ -1330,8 +1339,8 @@ public sealed partial class AppUpdateService : IAppUpdateService
+ 
+     private AppUpdateCheckResult SetLastCheckResult(AppUpdateCheckResult result)
+     {
+-        LastCheckResult = result;
+         LastCheckTimeUtc = DateTime.UtcNow;
++        Volatile.Write(ref _lastCheckResult, result);
+ 
+         // A downloaded installer only stays valid for the version it was
+         // downloaded for: a check offering a different version retires it,
+@@ -1522,15 +1531,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
          }
  
          string fileName = Path.GetFileName(uri.LocalPath);

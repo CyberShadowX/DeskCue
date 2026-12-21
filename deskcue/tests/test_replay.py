@@ -176,6 +176,8 @@ class RealInventoryTests(unittest.TestCase):
         for file in ("src/DeskCue/App.Elevation.cs", "src/DeskCue/TrayContextMenuPlacementPolicy.cs",
                      "src/DeskCue/Platform/DeskCueReleaseTrust.cs",
                      "src/DeskCue/Controls/WidgetContents/TodoWidgetContent.Height.cs",
+                     "src/DeskCue/Services/Updates/AppUpdateService.Checks.cs",
+                     "tests/DeskCue.Tests/DeskCueUpdateCoordinationTests.cs",
                      "tests/DeskCue.Tests/TodoNotesGestureTests.cs"):
             self.assertIn(file, data["files"])
         for name, expected in data["files"].items():

@@ -58,6 +58,33 @@ class BootstrapEnvironmentTests(unittest.TestCase):
         self.assertEqual(value["Rustup"]["Hash"].upper(), "00F139DA614DCED87D3C3D4121C43EEBDAC3C1BF8A5EE86B9D80DFD71C8D70FD")
         self.assertEqual(value["RustVersion"], "1.96.0")
         self.assertEqual(value["Inno"]["Version"], "6.7.3")
+        self.assertEqual(value["Inno"]["Hash"].upper(), "9C73C3BAE7ED48D44112A0F48E66742C00090BDB5BEF71D9D3C056C66E97B732")
+
+    def test_hosted_inno_bootstrap_requests_only_the_pinned_compiler_and_cannot_install_bad_bytes(self):
+        result = self.invoke("""
+$script:requested = @()
+$script:ran = $false
+$oldPath = $env:PATH
+$badDownload = {
+    param($Uri,$Destination,$Proxy)
+    $script:requested += $Uri
+    [IO.File]::WriteAllText($Destination, 'wrong bytes')
+}
+$failed = $false
+try {
+    Invoke-DeskCueBootstrapInitialization -Environment $context -InnoOnly -DownloadOperation $badDownload -ExecuteOperation {
+        $script:ran = $true
+    } | Out-Null
+} catch {
+    $failed = $_.Exception.Message -match 'checksum mismatch'
+}
+@{blocked=$failed; executed=$script:ran; requested=$script:requested; restored=($env:PATH -ceq $oldPath)} | ConvertTo-Json -Compress
+""")
+        self.assertTrue(result["blocked"])
+        self.assertFalse(result["executed"])
+        self.assertTrue(result["restored"])
+        self.assertEqual(result["requested"], ["https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"])
+        self.assertFalse((self.root / ".deskcue-tools/bootstrap-receipt.json").exists())
 
     def test_new_pinned_sdk_coexists_with_previous_installation_and_reuses_its_receipt(self):
         archive = self.root / "sdk-fixture.zip"

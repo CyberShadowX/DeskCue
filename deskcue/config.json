@@ -1,6 +1,6 @@
 {
   "brandingRevision": 7,
-  "forkManifestSha256": "1ccc6e1b6ed2366e58217bb8edcebc424951b0953cdd7af11042a8b7fe800de8",
+  "forkManifestSha256": "11d799c1dc2c05bfb0b6c6512829d12ddcd87d1ab40af63118008597723bba36",
   "forkPatches": [
     "010-packaging.patch",
     "020-update-trust.patch",

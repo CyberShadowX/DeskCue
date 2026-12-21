@@ -328,7 +328,7 @@ function Test-DeskCueBootstrapVersions {
 function Invoke-DeskCueBootstrapInitialization {
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Environment, [switch]$ValidateOnly, [uri]$Proxy,
-          [scriptblock]$DownloadOperation, [scriptblock]$ExecuteOperation)
+          [scriptblock]$DownloadOperation, [scriptblock]$ExecuteOperation, [switch]$InnoOnly)
     $pins = Get-DeskCueBootstrapPins
     Assert-DeskCueBootstrapSourcePins -SourceRoot $Environment.SourceRoot -Pins $pins
     $root = $Environment.ToolRoot
@@ -364,45 +364,49 @@ function Invoke-DeskCueBootstrapInitialization {
                     New-Item -ItemType Directory -Path $path -Force | Out-Null
                 }
             }
-            $dotnetDirectories = @($Environment.Paths.DotNetRoot)
-            $dotnetReceipt = "dotnet-$($pins.DotNet.Version)"
-            $rustDirectories = @((Join-Path $Environment.Paths.CargoHome 'bin'),
-                (Join-Path $Environment.Paths.RustupHome "toolchains/$($pins.RustVersion)-$($pins.RustHost)"))
-            $innoRoot = Join-Path $root 'inno'
-            if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name $dotnetReceipt -Version $pins.DotNet.Version -ArchiveHash $pins.DotNet.Hash -Directories $dotnetDirectories)) {
-                if ($ValidateOnly) { throw 'The pinned project-local SDK is missing or changed.' }
-                $archive = Get-DeskCueBootstrapDownload -Root $root -Pin $pins.DotNet -Proxy $Proxy -DownloadOperation $DownloadOperation
-                $stage = New-DeskCueBootstrapStage -Environment $Environment -Name 'dotnet'
-                $candidate = Join-Path $stage 'dotnet'
-                Assert-DeskCueLocalPath -Root $root -Path $candidate
-                Expand-Archive -LiteralPath $archive -DestinationPath $candidate
-                Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'dotnet' -Pins $pins -DotNetRoot $candidate -ExecuteOperation $ExecuteOperation
-                Move-DeskCueBootstrapDirectories -Root $root -Directories ([ordered]@{ $Environment.Paths.DotNetRoot = $candidate })
-                Save-DeskCueBootstrapInstallation -Root $root -Name $dotnetReceipt -Version $pins.DotNet.Version -Pin $pins.DotNet -Directories $dotnetDirectories
-            }
-            Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'dotnet' -Pins $pins -DotNetRoot $Environment.Paths.DotNetRoot -ExecuteOperation $ExecuteOperation
-            if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name 'rust' -Version $pins.RustVersion -ArchiveHash $pins.Rustup.Hash -Directories $rustDirectories)) {
-                if ($ValidateOnly) { throw 'The pinned project-local Rust toolchain is missing or changed.' }
-                $installer = Get-DeskCueBootstrapDownload -Root $root -Pin $pins.Rustup -Proxy $Proxy -DownloadOperation $DownloadOperation
-                $stage = New-DeskCueBootstrapStage -Environment $Environment -Name 'rust'
-                $cargo = Join-Path $stage 'cargo'; $rustupHome = Join-Path $stage 'rustup'
-                Invoke-WithDeskCueEnvironment -Values @{
-                    CARGO_HOME = $cargo; RUSTUP_HOME = $rustupHome
-                    PATH = (@((Join-Path $cargo 'bin'), $env:PATH) -join [IO.Path]::PathSeparator)
-                } -Operation {
-                    $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $installer -Arguments @('-y', '--no-modify-path', '--profile', 'minimal', '--default-host', $pins.RustHost, '--default-toolchain', $pins.RustVersion) -ExecuteOperation $ExecuteOperation
-                    $rustup = Join-Path $cargo 'bin/rustup.exe'
-                    $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $rustup -Arguments @('set', 'auto-self-update', 'disable') -ExecuteOperation $ExecuteOperation
-                    $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $rustup -Arguments (@('component', 'add') + $pins.RustComponents + @('--toolchain', $pins.RustVersion)) -ExecuteOperation $ExecuteOperation
-                    $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $rustup -Arguments (@('target', 'add') + $pins.RustTargets + @('--toolchain', $pins.RustVersion)) -ExecuteOperation $ExecuteOperation
-                    Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'rust' -Pins $pins -CargoHome $cargo -ExecuteOperation $ExecuteOperation
+            # Hosted Windows runners supply their own architecture-native SDK
+            # and Rust. Both architectures use the same pinned portable ISCC.
+            if (-not $InnoOnly) {
+                $dotnetDirectories = @($Environment.Paths.DotNetRoot)
+                $dotnetReceipt = "dotnet-$($pins.DotNet.Version)"
+                $rustDirectories = @((Join-Path $Environment.Paths.CargoHome 'bin'),
+                    (Join-Path $Environment.Paths.RustupHome "toolchains/$($pins.RustVersion)-$($pins.RustHost)"))
+                if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name $dotnetReceipt -Version $pins.DotNet.Version -ArchiveHash $pins.DotNet.Hash -Directories $dotnetDirectories)) {
+                    if ($ValidateOnly) { throw 'The pinned project-local SDK is missing or changed.' }
+                    $archive = Get-DeskCueBootstrapDownload -Root $root -Pin $pins.DotNet -Proxy $Proxy -DownloadOperation $DownloadOperation
+                    $stage = New-DeskCueBootstrapStage -Environment $Environment -Name 'dotnet'
+                    $candidate = Join-Path $stage 'dotnet'
+                    Assert-DeskCueLocalPath -Root $root -Path $candidate
+                    Expand-Archive -LiteralPath $archive -DestinationPath $candidate
+                    Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'dotnet' -Pins $pins -DotNetRoot $candidate -ExecuteOperation $ExecuteOperation
+                    Move-DeskCueBootstrapDirectories -Root $root -Directories ([ordered]@{ $Environment.Paths.DotNetRoot = $candidate })
+                    Save-DeskCueBootstrapInstallation -Root $root -Name $dotnetReceipt -Version $pins.DotNet.Version -Pin $pins.DotNet -Directories $dotnetDirectories
                 }
-                Move-DeskCueBootstrapDirectories -Root $root -Directories ([ordered]@{
-                    $Environment.Paths.CargoHome = $cargo; $Environment.Paths.RustupHome = $rustupHome
-                })
-                Save-DeskCueBootstrapInstallation -Root $root -Name 'rust' -Version $pins.RustVersion -Pin $pins.Rustup -Directories $rustDirectories
+                Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'dotnet' -Pins $pins -DotNetRoot $Environment.Paths.DotNetRoot -ExecuteOperation $ExecuteOperation
+                if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name 'rust' -Version $pins.RustVersion -ArchiveHash $pins.Rustup.Hash -Directories $rustDirectories)) {
+                    if ($ValidateOnly) { throw 'The pinned project-local Rust toolchain is missing or changed.' }
+                    $installer = Get-DeskCueBootstrapDownload -Root $root -Pin $pins.Rustup -Proxy $Proxy -DownloadOperation $DownloadOperation
+                    $stage = New-DeskCueBootstrapStage -Environment $Environment -Name 'rust'
+                    $cargo = Join-Path $stage 'cargo'; $rustupHome = Join-Path $stage 'rustup'
+                    Invoke-WithDeskCueEnvironment -Values @{
+                        CARGO_HOME = $cargo; RUSTUP_HOME = $rustupHome
+                        PATH = (@((Join-Path $cargo 'bin'), $env:PATH) -join [IO.Path]::PathSeparator)
+                    } -Operation {
+                        $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $installer -Arguments @('-y', '--no-modify-path', '--profile', 'minimal', '--default-host', $pins.RustHost, '--default-toolchain', $pins.RustVersion) -ExecuteOperation $ExecuteOperation
+                        $rustup = Join-Path $cargo 'bin/rustup.exe'
+                        $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $rustup -Arguments @('set', 'auto-self-update', 'disable') -ExecuteOperation $ExecuteOperation
+                        $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $rustup -Arguments (@('component', 'add') + $pins.RustComponents + @('--toolchain', $pins.RustVersion)) -ExecuteOperation $ExecuteOperation
+                        $null = Invoke-DeskCueBootstrapCommand -Environment $Environment -Executable $rustup -Arguments (@('target', 'add') + $pins.RustTargets + @('--toolchain', $pins.RustVersion)) -ExecuteOperation $ExecuteOperation
+                        Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'rust' -Pins $pins -CargoHome $cargo -ExecuteOperation $ExecuteOperation
+                    }
+                    Move-DeskCueBootstrapDirectories -Root $root -Directories ([ordered]@{
+                        $Environment.Paths.CargoHome = $cargo; $Environment.Paths.RustupHome = $rustupHome
+                    })
+                    Save-DeskCueBootstrapInstallation -Root $root -Name 'rust' -Version $pins.RustVersion -Pin $pins.Rustup -Directories $rustDirectories
+                }
+                Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'rust' -Pins $pins -CargoHome $Environment.Paths.CargoHome -ExecuteOperation $ExecuteOperation
             }
-            Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'rust' -Pins $pins -CargoHome $Environment.Paths.CargoHome -ExecuteOperation $ExecuteOperation
+            $innoRoot = Join-Path $root 'inno'
             if (-not (Test-DeskCueBootstrapInstallation -Root $root -Name 'inno' -Version $pins.Inno.Version -ArchiveHash $pins.Inno.Hash -Directories @($innoRoot))) {
                 if ($ValidateOnly) { throw 'The pinned project-local Inno compiler is missing or changed.' }
                 $installer = Get-DeskCueBootstrapDownload -Root $root -Pin $pins.Inno -Proxy $Proxy -DownloadOperation $DownloadOperation
@@ -423,6 +427,10 @@ function Invoke-DeskCueBootstrapInitialization {
                 Save-DeskCueBootstrapInstallation -Root $root -Name 'inno' -Version $pins.Inno.Version -Pin $pins.Inno -Directories @($innoRoot)
             }
             Test-DeskCueBootstrapVersions -Environment $Environment -Tool 'inno' -Pins $pins -InnoRoot $innoRoot -ExecuteOperation $ExecuteOperation
+            if ($InnoOnly) {
+                # A partial initialization must never create a full toolchain receipt.
+                return [pscustomobject]@{ InnoVersion = $pins.Inno.Version; Iscc = Join-Path $innoRoot 'ISCC.exe' }
+            }
             $receipt = [ordered]@{
                 SchemaVersion = 1; Status = 'passed'; CanonicalRoot = $Environment.CanonicalRoot; ToolRoot = $root
                 SdkVersion = $pins.DotNet.Version; RustVersion = $pins.RustVersion; RustupVersion = $pins.Rustup.Version

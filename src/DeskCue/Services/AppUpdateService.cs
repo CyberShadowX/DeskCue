@@ -120,7 +120,6 @@ public sealed partial class AppUpdateService : IAppUpdateService
         _installerSignatureVerifier = installerSignatureVerifier;
     }
 
-    public AppUpdateCheckResult? LastCheckResult { get; private set; }
     public DateTime? LastCheckTimeUtc { get; private set; }
     public event Action<AppUpdateCheckResult>? CheckCompleted;
     public event Action<AppUpdateDownloadProgress>? DownloadProgressChanged;
@@ -288,21 +287,22 @@ public sealed partial class AppUpdateService : IAppUpdateService
         return await CheckForUpdatesAsync(GetCurrentAppVersion(), cancellationToken);
     }
 
-    public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(string currentVersion, CancellationToken cancellationToken = default)
+    private async Task<AppUpdateCheckResult> QueryUpdateSourcesAsync(string currentVersion, CancellationToken cancellationToken)
     {
-        var manifestResult = await CheckManifestForUpdatesAsync(currentVersion, cancellationToken);
+        var manifestResult = await CheckManifestForUpdatesAsync(currentVersion, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         if (manifestResult.Status is AppUpdateCheckStatus.UpdateAvailable or AppUpdateCheckStatus.UpToDate)
         {
-            return SetLastCheckResult(manifestResult);
+            return manifestResult;
         }
 
-        var githubResult = await CheckGitHubLatestReleaseForUpdatesAsync(currentVersion, cancellationToken);
+        var githubResult = await CheckGitHubLatestReleaseForUpdatesAsync(currentVersion, cancellationToken).ConfigureAwait(false);
         if (githubResult.Status is AppUpdateCheckStatus.UpdateAvailable or AppUpdateCheckStatus.UpToDate)
         {
-            return SetLastCheckResult(githubResult);
+            return githubResult;
         }
 
-        return SetLastCheckResult(manifestResult);
+        return manifestResult;
     }
 
     private async Task<AppUpdateCheckResult> CheckManifestForUpdatesAsync(string currentVersion, CancellationToken cancellationToken)
@@ -317,6 +317,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
                 stream,
                 AppUpdateJsonContext.Default.UpdateManifest,
                 cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (manifest is { SchemaVersion: 1 })
             {
                 RecordBlockedVersions(manifest.BlockedVersions);
@@ -1338,8 +1339,8 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
     private AppUpdateCheckResult SetLastCheckResult(AppUpdateCheckResult result)
     {
-        LastCheckResult = result;
         LastCheckTimeUtc = DateTime.UtcNow;
+        Volatile.Write(ref _lastCheckResult, result);
 
         // A downloaded installer only stays valid for the version it was
         // downloaded for: a check offering a different version retires it,
