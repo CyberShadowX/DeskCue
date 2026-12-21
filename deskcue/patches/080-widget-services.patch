@@ -1,0 +1,719 @@
+diff --git a/src/DeskCue/Models/CustomWidgetNetworkSecurity.cs b/src/DeskCue/Models/CustomWidgetNetworkSecurity.cs
+index 18e540000139bfcc9728edb371e1c6a1545a5a41..440ab48000b4c89c98feaf300a2e395b837989c0 100644
+--- a/src/DeskCue/Models/CustomWidgetNetworkSecurity.cs
++++ b/src/DeskCue/Models/CustomWidgetNetworkSecurity.cs
+@@ -739,17 +739,12 @@ public static class CustomWidgetNetworkSecurity
+     public static bool IsTrustedOfficialRemoteHost(Uri uri)
+     {
+         if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+-            !uri.IsDefaultPort)
++            !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
+         {
+             return false;
+         }
+ 
+         string host = uri.DnsSafeHost.Trim().TrimEnd('.').ToLowerInvariant();
+-        if (host == "deskbox.fun" || host.EndsWith(".deskbox.fun", StringComparison.Ordinal))
+-        {
+-            return true;
+-        }
+-
+         if (host is "raw.githubusercontent.com" or "github.com")
+         {
+             string unescapedPath;
+@@ -770,7 +765,11 @@ public static class CustomWidgetNetworkSecurity
+                 return false;
+             }
+ 
+-            return unescapedPath.StartsWith("/Tianyu199509/DeskCue/", StringComparison.OrdinalIgnoreCase);
++            const string repo = "/CyberShadowX/DeskCue/";
++            return host == "github.com"
++                ? unescapedPath.StartsWith(repo + "raw/refs/heads/main/catalog/", StringComparison.Ordinal)
++                : unescapedPath.StartsWith(repo + "main/catalog/", StringComparison.Ordinal) ||
++                  unescapedPath.StartsWith(repo + "refs/heads/main/catalog/", StringComparison.Ordinal);
+         }
+ 
+         return false;
+diff --git a/src/DeskCue/Services/Ai/AiChatTransportClient.cs b/src/DeskCue/Services/Ai/AiChatTransportClient.cs
+index 2fc4d0c352134205801b81bf2fbc6db9e0da0b9d..f302bba8dc00a6cee924d3061110d0f039fa17bf 100644
+--- a/src/DeskCue/Services/Ai/AiChatTransportClient.cs
++++ b/src/DeskCue/Services/Ai/AiChatTransportClient.cs
+@@ -555,7 +555,7 @@ internal static partial class AiChatTransportClient
+ 
+         if (endpoint.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+         {
+-            req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://deskbox.app");
++            req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/CyberShadowX/DeskCue");
+             req.Headers.TryAddWithoutValidation("X-Title", "DeskCue");
+         }
+     }
+diff --git a/src/DeskCue/Services/Ai/CustomWidgetRemotePromptService.cs b/src/DeskCue/Services/Ai/CustomWidgetRemotePromptService.cs
+index 1855f254c9ff4fea9b3fcc1cd15a89b0f02ab87b..af85f1f7b392fa6247158ebd3ebc02b8a27ce102 100644
+--- a/src/DeskCue/Services/Ai/CustomWidgetRemotePromptService.cs
++++ b/src/DeskCue/Services/Ai/CustomWidgetRemotePromptService.cs
+@@ -99,8 +99,8 @@ public sealed class CustomWidgetRemotePromptService
+     public const int CurrentPromptSchemaVersion = 1;
+     public const int BuiltInPromptVersion = 3;
+ 
+-    public const string PrimaryPromptUrl = "https://deskbox.fun/widgets/prompts.v1.json";
+-    public const string MirrorPromptUrl = "https://raw.githubusercontent.com/Tianyu199509/DeskBox/main/catalog/prompts.v1.json";
++    public const string PrimaryPromptUrl = "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/prompts.v1.json";
++    public const string MirrorPromptUrl = "https://github.com/CyberShadowX/DeskCue/raw/refs/heads/main/catalog/prompts.v1.json";
+ 
+     private static readonly TimeSpan RefreshMinInterval = TimeSpan.FromHours(6);
+     private static readonly TimeSpan OfflineRetryBackoff = TimeSpan.FromSeconds(60);
+diff --git a/src/DeskCue/Services/CustomWidgets/CustomWidgetAgentConnectorService.cs b/src/DeskCue/Services/CustomWidgets/CustomWidgetAgentConnectorService.cs
+index 7cedded384e619e3fdcd7fee541ab36f9cff7cda..fbedb2427fbdc5425425e5b706822f7fe561adf4 100644
+--- a/src/DeskCue/Services/CustomWidgets/CustomWidgetAgentConnectorService.cs
++++ b/src/DeskCue/Services/CustomWidgets/CustomWidgetAgentConnectorService.cs
+@@ -53,7 +53,7 @@ public sealed record AgentBridgeSelfTestResult(
+ public static class CustomWidgetAgentConnectorService
+ {
+     public const string StoreExecutionAlias = "deskcue.exe";
+-    public const string PublicGuideUrl = "https://github.com/Tianyu199509/deskbox-agent";
++    public const string PublicGuideUrl = "https://github.com/CyberShadowX/DeskCue/blob/main/deskcue/agent.md";
+ 
+     public static string ResolveDeskCueExecutablePath(
+         string? overrideExePath = null,
+@@ -189,7 +189,7 @@ public static class CustomWidgetAgentConnectorService
+ 
+                 要求：
+                 - 使用该客户端官方支持的方式添加，保留已有配置与其他 MCP 服务，不代写信任记录。
+-                - 如果客户端支持 Skill，可从上述仓库安装配套 Skill；Skill 不是必需的。
++                - 如需 Skill，可查看 DeskCue 为当前格子工作区生成的 SKILL.md。无需另行安装。
+                 - 没有本机配置权限或需要我在界面操作时，告诉我具体步骤。
+                 - 需要刷新、重启或新建会话时说明，不要自行关闭客户端。
+ 
+@@ -209,7 +209,7 @@ public static class CustomWidgetAgentConnectorService
+ 
+             Requirements:
+             - Use this client's official configuration mechanism, preserve existing settings and other MCP servers, and do not modify client trust stores directly.
+-            - If the client supports Skills, you may install the companion Skill from the repository above; the Skill is optional.
++            - The optional SKILL.md is generated locally in the DeskCue widget workspace. No separate installation is needed.
+             - If you lack local configuration permissions or need me to act in the UI, give me exact steps.
+             - Let me know if a refresh, restart, or new session is required; do not close the running client yourself.
+ 
+diff --git a/src/DeskCue/Services/CustomWidgets/CustomWidgetCatalogSignatureVerifier.cs b/src/DeskCue/Services/CustomWidgets/CustomWidgetCatalogSignatureVerifier.cs
+index c22f19b22592a7dec2735f786a0a12e1b7179570..95d5b7f0450d1560c9d2cd19924ac866c381d345 100644
+--- a/src/DeskCue/Services/CustomWidgets/CustomWidgetCatalogSignatureVerifier.cs
++++ b/src/DeskCue/Services/CustomWidgets/CustomWidgetCatalogSignatureVerifier.cs
+@@ -116,7 +116,8 @@ internal static class CustomWidgetCatalogSignatureVerifier
+         }
+ 
+         string val = rawId.Trim();
+-        if (val.StartsWith("deskcue.", StringComparison.OrdinalIgnoreCase))
++        if (val.StartsWith("deskcue.", StringComparison.OrdinalIgnoreCase) ||
++            val.StartsWith("deskbox.", StringComparison.OrdinalIgnoreCase))
+         {
+             val = val["deskcue.".Length..];
+         }
+@@ -423,7 +424,8 @@ internal static class CustomWidgetCatalogSignatureVerifier
+             ms.WriteByte((byte)';');
+         }
+ 
+-        WriteToken('H', "deskcue-prompts-v1");
++        // This signed format identifier is shared with the upstream catalog.
++        WriteToken('H', "deskbox-prompts-v1");
+         WriteToken('N', doc.SchemaVersion.ToString(CultureInfo.InvariantCulture));
+         WriteToken('N', doc.PromptVersion.ToString(CultureInfo.InvariantCulture));
+         WriteToken('S', (doc.MinAppVersion ?? string.Empty).Trim());
+diff --git a/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.Market.cs b/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.Market.cs
+index c3848dd2a1167c23ad95680794a5863e9670fe9b..49403a33ca01541262bd73a3f3f2123832897d99 100644
+--- a/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.Market.cs
++++ b/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.Market.cs
+@@ -10,8 +10,8 @@ namespace DeskCue.Services;
+ 
+ public sealed partial class CustomWidgetRemoteCatalogService
+ {
+-    internal const string PrimaryMarketUrl = "https://deskbox.fun/widgets/catalog.v2.json";
+-    internal const string MirrorMarketUrl = "https://raw.githubusercontent.com/Tianyu199509/DeskBox/main/catalog/widgets.v2.json";
++    internal const string PrimaryMarketUrl = "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/widgets.v2.json";
++    internal const string MirrorMarketUrl = "https://github.com/CyberShadowX/DeskCue/raw/refs/heads/main/catalog/widgets.v2.json";
+     private readonly string? _marketPublicKey;
+     private readonly SemaphoreSlim _packageGate = new(1,1);
+     private readonly ConcurrentDictionary<string,CustomWidgetTemplateBundle> _openedPackages = new();
+@@ -282,9 +282,24 @@ public sealed partial class CustomWidgetRemoteCatalogService
+         if (!DigestMatches(data,release) || data.Length<4 || data[0]!=80 || data[1]!=75)
+             throw new InvalidDataException("Invalid package digest or format.");
+         var loaded=await CustomWidgetPackageService.ReadPackageBundleFromBytesAsync(data,markExternalAsCommunity:false).ConfigureAwait(false);
+-        if (loaded.Manifest.Id!="deskcue."+release.Id || loaded.Manifest.Version!=release.Version ||
+-            !WidgetFeatureRequirements.MeetsFloor(loaded.RawJson,release.Minimum))
++        string localId = "deskcue." + release.Id;
++        string upstreamId = "deskbox." + release.Id;
++        if ((loaded.Manifest.Id != localId && loaded.Manifest.Id != upstreamId) ||
++            loaded.Manifest.Version != release.Version ||
++            !WidgetFeatureRequirements.MeetsFloor(loaded.RawJson, release.Minimum))
+             throw new InvalidDataException("The package does not match the signed release.");
+-        return new(release.Id,loaded.RawJson,loaded.Locales,loaded.LogicJs);
++
++        // Keep the signed package bytes in the cache. Adapt only the root id in
++        // the in-memory manifest after digest, package and version validation.
++        string json = loaded.RawJson;
++        if (loaded.Manifest.Id == upstreamId)
++        {
++            var manifest = JsonNode.Parse(json)!.AsObject();
++            if (manifest["id"]?.GetValue<string>() != upstreamId)
++                throw new InvalidDataException("Ambiguous market manifest identity.");
++            manifest["id"] = localId;
++            json = manifest.ToJsonString();
++        }
++        return new(release.Id, json, loaded.Locales, loaded.LogicJs);
+     }
+ }
+diff --git a/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.cs b/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.cs
+index f8f91da81523ccacc969c3d3f0c5f54f0ed7c017..7d566ea1b1714dd5a441f0afe761014f0f5ec6eb 100644
+--- a/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.cs
++++ b/src/DeskCue/Services/CustomWidgets/CustomWidgetRemoteCatalogService.cs
+@@ -386,8 +386,8 @@ public sealed record CustomWidgetCatalogSyncResult(
+ /// </summary>
+ public sealed partial class CustomWidgetRemoteCatalogService
+ {
+-    public const string PrimaryCatalogUrl = "https://deskbox.fun/widgets/catalog.v1.json";
+-    public const string MirrorCatalogUrl = "https://raw.githubusercontent.com/Tianyu199509/DeskBox/main/catalog/widgets.v1.json";
++    public const string PrimaryCatalogUrl = "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/widgets.v1.json";
++    public const string MirrorCatalogUrl = "https://github.com/CyberShadowX/DeskCue/raw/refs/heads/main/catalog/widgets.v1.json";
+     public const int SupportedCatalogSchemaVersion = 2;
+ 
+     private static readonly TimeSpan RefreshMinInterval = TimeSpan.FromMinutes(30);
+@@ -783,7 +783,8 @@ public sealed partial class CustomWidgetRemoteCatalogService
+             return false;
+         }
+ 
+-        if (!existingId.StartsWith("deskcue.", StringComparison.OrdinalIgnoreCase))
++        if (!existingId.StartsWith("deskcue.", StringComparison.OrdinalIgnoreCase) &&
++            !existingId.StartsWith("deskbox.", StringComparison.OrdinalIgnoreCase))
+         {
+             return false;
+         }
+@@ -1883,7 +1884,8 @@ public sealed partial class CustomWidgetRemoteCatalogService
+         }
+ 
+         string trimmed = id.Trim();
+-        if (trimmed.StartsWith("deskcue.", StringComparison.OrdinalIgnoreCase))
++        if (trimmed.StartsWith("deskcue.", StringComparison.OrdinalIgnoreCase) ||
++            trimmed.StartsWith("deskbox.", StringComparison.OrdinalIgnoreCase))
+         {
+             return trimmed["deskcue.".Length..];
+         }
+diff --git a/src/DeskCue/Services/CustomWidgets/CustomWidgetTemplates.cs b/src/DeskCue/Services/CustomWidgets/CustomWidgetTemplates.cs
+index b5075948fdd07b3390a60134486f91f37dfbc2b9..75a3828bd27ad03e742997f58e00f2aa5ea0e54a 100644
+--- a/src/DeskCue/Services/CustomWidgets/CustomWidgetTemplates.cs
++++ b/src/DeskCue/Services/CustomWidgets/CustomWidgetTemplates.cs
+@@ -272,11 +272,11 @@ public static class CustomWidgetTemplates
+         ## 5. Agent MCP Tools & CLI (`DeskCue.exe`)
+         """
+ #if DESKCUE_STORE
+-        + "\nInstall or update DeskCue through Microsoft Store (https://apps.microsoft.com/detail/9PBZSNB4D69H). Use the Windows app execution alias `deskcue.exe --mcp`.\n"
++        + "\nInstall or update DeskCue from https://github.com/CyberShadowX/DeskCue/releases/latest. Use the installed executable `deskcue.exe --mcp`.\n"
+ #else
+         + "\n"
+         + """
+-        If DeskCue is not installed yet on Windows 11, follow `https://github.com/Tianyu199509/deskbox-agent` (`ensure-deskcue.ps1`) or install from Microsoft Store / `https://github.com/CyberShadowX/DeskCue/releases/latest`, then register MCP via `DeskCue.exe --mcp` (supports Claude Code, Codex, Cursor, VS Code, Windsurf, Cline, Roo Code, Trae, Antigravity, OpenCode, and `dsh` via `@deepseek-ai/dsh-mcp-client` in `cordis.patch.yml`).
++        If DeskCue is not installed yet on Windows 11, install from `https://github.com/CyberShadowX/DeskCue/releases/latest`, then register MCP via `DeskCue.exe --mcp` (supports Claude Code, Codex, Cursor, VS Code, Windsurf, Cline, Roo Code, Trae, Antigravity, OpenCode, and `dsh` via `@deepseek-ai/dsh-mcp-client` in `cordis.patch.yml`).
+         """
+         + "\n"
+ #endif
+diff --git a/src/DeskCue/Services/CustomWidgets/WidgetFeatureRequirements.cs b/src/DeskCue/Services/CustomWidgets/WidgetFeatureRequirements.cs
+index 2208be2962b9e16500035c88a0d7184e65aec0b8..d8c304845e1dbaeae437ce8612ce7cd680618d15 100644
+--- a/src/DeskCue/Services/CustomWidgets/WidgetFeatureRequirements.cs
++++ b/src/DeskCue/Services/CustomWidgets/WidgetFeatureRequirements.cs
+@@ -75,9 +75,10 @@ internal static class WidgetFeatureRequirements
+         foreach (string key in new[] { "createdAtUtc", "updatedAtUtc", "isCustomized" })
+             comparable.Remove(key);
+         string hash = CustomWidgets.CustomWidgetCatalogSignatureVerifier.ComputeCanonicalJsonHash(comparable.ToJsonString());
+-        return hash is "e051dad16fe0de90094cb7a4b9d068fe02eac756fe80603407d1b0947c6a2f3f"
+-            or "d52e91c89a5c27345c4fd94c4bab4229e458c067118db00b28151dd6f790a231"
+-            or "fd9562f6712d61788401c199a3f9a92a2e9971c4d8412595044311673b75719a";
++        // Canonical digests of the three DeskCue fixtures (fork id and author).
++        return hash is "5c899a3a9efaecc3d04bdc351a8b20412dff5fc00f0d531b0a9adcf55990acab"
++            or "01b979324db56399f7b672ab35542d6d4dbee79cb5e4c6fc5848580031c53899"
++            or "3a53e760e5f9763ee2ccc34f8f3ec7261f68384b2d45bddda1fb262e42ac00f7";
+     }
+ 
+     internal static string NormalizePreviewMinimum(string raw)
+diff --git a/src/DeskCue/Services/CustomWidgets/WidgetMarketIndex.cs b/src/DeskCue/Services/CustomWidgets/WidgetMarketIndex.cs
+index 2ad898e3c60fd2918e219e223f6699b345e84c7d..7ad65d5f1d73a18ecb9f91f107f954fbc4f99b67 100644
+--- a/src/DeskCue/Services/CustomWidgets/WidgetMarketIndex.cs
++++ b/src/DeskCue/Services/CustomWidgets/WidgetMarketIndex.cs
+@@ -20,8 +20,10 @@ internal sealed record WidgetMarketIndex(long Revision, IReadOnlyList<WidgetMark
+     internal const int Limit = 512*1024;
+     internal static readonly WidgetMarketIndex Empty = new(0,[],new HashSet<string>());
+ 
++    // This is the upstream wire protocol. Renaming the domain would invalidate
++    // the original index even though the catalog file is preserved byte for byte.
+     internal static byte[] SigningBytes(JsonElement signed) =>
+-        Encoding.UTF8.GetBytes("DeskCue.WidgetMarket.v2\n"+signed.GetRawText());
++        Encoding.UTF8.GetBytes("DeskBox.WidgetMarket.v2\n"+signed.GetRawText());
+ 
+     internal static WidgetMarketIndex Parse(string raw, string? publicKey = null)
+     {
+@@ -47,6 +49,7 @@ internal sealed record WidgetMarketIndex(long Revision, IReadOnlyList<WidgetMark
+         {
+             string id=Text(item,"id",64);
+             if (!char.IsAsciiLetterOrDigit(id[0]) || id.StartsWith("deskcue.",StringComparison.Ordinal) ||
++                id.StartsWith("deskbox.",StringComparison.Ordinal) ||
+                 id.Any(c=>!(char.IsAsciiLetterLower(c)||char.IsAsciiDigit(c)||c is '-' or '_' or '.')) || id.Contains(".."))
+                 throw new InvalidDataException("Use a canonical lower-case short template ID.");
+             if (item.TryGetProperty("deprecated",out var removed) && removed.GetBoolean())
+diff --git a/tests/DeskCue.Tests/CustomWidgetAgentStudioTests.cs b/tests/DeskCue.Tests/CustomWidgetAgentStudioTests.cs
+index d1b53da366fbc304fab7a7a802dd8a93e7ecd9a8..e038d33c57e483c2a55855cfd35d0b1784c7ee06 100644
+--- a/tests/DeskCue.Tests/CustomWidgetAgentStudioTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetAgentStudioTests.cs
+@@ -1151,11 +1151,11 @@ public sealed class CustomWidgetAgentStudioTests
+         Assert.Equal("喝水打卡", studioIntent.Idea);
+ 
+         Assert.True(DeskCueProtocolActivationService.TryParseProtocolUri(
+-            "deskcue://install-widget?url=https%3A%2F%2Fdeskbox.fun%2Fwidgets%2Fpomodoro.json",
++            "deskcue://install-widget?url=https%3A%2F%2Fraw.githubusercontent.com%2FCyberShadowX%2FDeskCue%2Fmain%2Fcatalog%2Fpomodoro.json",
+             out DeskCueProtocolIntent? installIntent,
+             out _));
+         Assert.Equal(DeskCueProtocolAction.InstallWidget, installIntent!.Action);
+-        Assert.Equal("https://deskbox.fun/widgets/pomodoro.json", installIntent.RemoteManifestUri!.ToString());
++        Assert.Equal("https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/pomodoro.json", installIntent.RemoteManifestUri!.ToString());
+ 
+         // Reject untrusted domain or non-HTTPS URL in install-widget
+         Assert.False(DeskCueProtocolActivationService.TryParseProtocolUri(
+@@ -1163,7 +1163,7 @@ public sealed class CustomWidgetAgentStudioTests
+             out _,
+             out _));
+         Assert.False(DeskCueProtocolActivationService.TryParseProtocolUri(
+-            "deskcue://install-widget?url=http%3A%2F%2Fdeskbox.fun%2Fwidget.json",
++            "deskcue://install-widget?url=http%3A%2F%2Fraw.githubusercontent.com%2FCyberShadowX%2FDeskCue%2Fmain%2Fcatalog%2Fpomodoro.json",
+             out _,
+             out _));
+ 
+@@ -2140,16 +2140,15 @@ public sealed class CustomWidgetAgentStudioTests
+         CustomWidgetParseResult deepActionResult = CustomWidgetManifestParser.Parse(nestedActionSb.ToString());
+         Assert.Contains(deepActionResult.Diagnostics, d => d.IsError);
+ 
+-        // 3. IsTrustedOfficialRemoteHost restricts GitHub hosts strictly to /Tianyu199509/DeskCue/ on default HTTPS port.
+-        Assert.True(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+-            new Uri("https://deskbox.fun/catalog/widgets.v1.json")));
+-        Assert.True(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+-            new Uri("https://cdn.deskbox.fun/widgets/sys-pulse.json")));
+-        Assert.True(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+-            new Uri("https://raw.githubusercontent.com/Tianyu199509/DeskBox/main/catalog/widgets.v1.json")));
++        // Only the fork's reviewed catalog directory can serve its built-in feeds.
++        Assert.True(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(new Uri(CustomWidgetRemoteCatalogService.PrimaryCatalogUrl)));
++        Assert.True(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(new Uri(CustomWidgetRemotePromptService.MirrorPromptUrl)));
++        Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(new Uri("https://deskbox.fun/widgets/catalog.v1.json")));
++        Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(new Uri("https://raw.githubusercontent.com/Tianyu199509/DeskBox/main/catalog/widgets.v1.json")));
++        Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(new Uri("https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/README.md")));
+ 
+         Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+-            new Uri("https://deskbox.fun:8443/catalog/widgets.v1.json")));
++            new Uri("https://raw.githubusercontent.com:8443/CyberShadowX/DeskCue/main/catalog/widgets.v1.json")));
+         Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+             new Uri("https://raw.githubusercontent.com/attacker/repo/main/evil.json")));
+         Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+@@ -2157,7 +2156,7 @@ public sealed class CustomWidgetAgentStudioTests
+         Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+             new Uri("https://objects.githubusercontent.com/github-production-release-asset/evil.json")));
+         Assert.False(CustomWidgetNetworkSecurity.IsTrustedOfficialRemoteHost(
+-            new Uri("https://raw.githubusercontent.com/Tianyu199509/DeskBox/%2e%2e/attacker/evil.json")));
++            new Uri("https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/%2e%2e/attacker/evil.json")));
+ 
+         // 4. External imports claiming "origin": "official" and "id": "deskcue.*" are forcibly demoted to Community.
+         string spoofedOfficialJson = """
+@@ -2187,14 +2186,14 @@ public sealed class CustomWidgetAgentStudioTests
+         Assert.True(minManifest.IsValid);
+         Assert.Equal(new CustomWidgetSizeSpec(360, 460), minManifest.Manifest!.DefaultSize);
+ 
+-        // 2. Trusted redirect (deskbox.fun -> www.deskbox.fun) succeeds, while redirect to untrusted domain,
+-        //    untrusted GitHub repo, HTTP downgrade, or loopback IP is strictly rejected.
++        // 2. The fork's two catalog endpoints can redirect to each other. Redirects to an untrusted domain,
++        //    an unrelated repository, HTTP or loopback are rejected.
+         using var trustedRedirectClient = new HttpClient(new StubAiHttpMessageHandler((req, _) =>
+         {
+-            if (string.Equals(req.RequestUri?.Host, "deskbox.fun", StringComparison.OrdinalIgnoreCase))
++            if (string.Equals(req.RequestUri?.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+             {
+                 var redirect = new HttpResponseMessage(HttpStatusCode.Redirect);
+-                redirect.Headers.Location = new Uri("https://www.deskbox.fun/widgets/ok.json");
++                redirect.Headers.Location = new Uri("https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/ok.json");
+                 return Task.FromResult(redirect);
+             }
+ 
+@@ -2206,7 +2205,7 @@ public sealed class CustomWidgetAgentStudioTests
+ 
+         using (HttpResponseMessage okResp = await CustomWidgetNetworkSecurity.SendGetWithValidatedRedirectsAsync(
+                    trustedRedirectClient,
+-                   new Uri("https://deskbox.fun/widgets/start.json"),
++                   new Uri("https://github.com/CyberShadowX/DeskCue/raw/refs/heads/main/catalog/start.json"),
+                    requireTrustedOfficialHost: true))
+         {
+             Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+@@ -2216,7 +2215,7 @@ public sealed class CustomWidgetAgentStudioTests
+         [
+             "https://evil.example/manifest.json",
+             "https://raw.githubusercontent.com/attacker/repo/main/evil.json",
+-            "http://deskbox.fun/widgets/downgrade.json",
++            "http://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/downgrade.json",
+             "https://127.0.0.1/internal.json"
+         ];
+ 
+@@ -2231,7 +2230,7 @@ public sealed class CustomWidgetAgentStudioTests
+ 
+             DeskCueProtocolIntent intent = new(
+                 DeskCueProtocolAction.InstallWidget,
+-                RemoteManifestUri: new Uri("https://deskbox.fun/widgets/redirect.json"));
++                RemoteManifestUri: new Uri("https://github.com/CyberShadowX/DeskCue/raw/refs/heads/main/catalog/redirect.json"));
+             (string? manifestJson, _, string? errorMessage) =
+                 await DeskCueProtocolActivationService.ResolveInstallWidgetManifestAsync(intent, evilRedirectHandler);
+             Assert.Null(manifestJson);
+diff --git a/tests/DeskCue.Tests/CustomWidgetCatalogSyncAndSandboxTests.cs b/tests/DeskCue.Tests/CustomWidgetCatalogSyncAndSandboxTests.cs
+index b261707e53ea0d6f471384317b1303f41d86bd6e..e748f7d57910128052fa8d2785b485271d9cabde 100644
+--- a/tests/DeskCue.Tests/CustomWidgetCatalogSyncAndSandboxTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetCatalogSyncAndSandboxTests.cs
+@@ -653,7 +653,7 @@ public sealed class CustomWidgetCatalogSyncAndSandboxTests
+                   "manifestId": "deskcue.broken-sub",
+                   "name": "Broken",
+                   "version": "1.0.0",
+-                  "bundleUrl": "https://raw.githubusercontent.com/Tianyu199509/DeskBox/main/missing.dbxwidget"
++                  "bundleUrl": "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/missing.dbxwidget"
+                 }
+               ]
+             }
+diff --git a/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs b/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs
+index f66300ff3a935641e637a449099c70a06451a612..764028db4b75dcb38b505e7cab140e30341bb446 100644
+--- a/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetContractConsistencyTests.cs
+@@ -266,28 +266,41 @@ public sealed class CustomWidgetContractConsistencyTests
+     {
+         var streamedLines = new List<string>();
+ 
+-        // 1) Long-running command producing periodic CR/LF output resets idle watchdog and completes
+-        CustomWidgetCommandOutcome activeOutcome = await CustomWidgetCommandRunner.ExecuteAsync(
+-            command: "powershell",
+-            argumentList:
+-            [
+-                "-NoProfile",
+-                "-Command",
+-                "[Console]::Write(\"step1`rstep2`n\"); Start-Sleep -Milliseconds 180; [Console]::WriteLine('done-ok')"
+-            ],
+-            workingDirectory: null,
+-            timeoutMs: 0,
+-            longRunning: true,
+-            onOutputLine: (line, _, _) =>
+-            {
+-                lock (streamedLines)
++        // Use a native Windows child so the test measures the runner independently of
++        // PowerShell initialization. Loopback delays never contact a remote machine.
++        string cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
++        const int idleMs = 4_000;
++        var scratch = Directory.CreateTempSubdirectory("DeskCue-Command-");
++        CustomWidgetCommandOutcome activeOutcome;
++        try
++        {
++            await File.WriteAllTextAsync(Path.Combine(scratch.FullName, "progress.txt"), "step1\rstep2\n");
++
++            // Five updates one second apart outlast a single idle window. A watchdog
++            // that fails to reset when output arrives will terminate this command.
++            activeOutcome = await CustomWidgetCommandRunner.ExecuteAsync(
++                command: cmd,
++                rawArguments: "/d /q /c \"(for /l %i in (1,1,5) do @(type progress.txt & ping.exe -n 2 127.0.0.1 >nul)) & echo done-ok\"",
++                workingDirectory: scratch.FullName,
++                timeoutMs: 0,
++                longRunning: true,
++                onOutputLine: (line, _, _) =>
+                 {
+-                    streamedLines.Add(line);
+-                }
+-            },
+-            idleStallTimeoutMs: 4000);
++                    lock (streamedLines)
++                    {
++                        streamedLines.Add(line);
++                    }
++                },
++                idleStallTimeoutMs: idleMs);
++        }
++        finally
++        {
++            File.Delete(Path.Combine(scratch.FullName, "progress.txt"));
++            scratch.Delete();
++        }
+ 
+         Assert.True(activeOutcome.Succeeded, activeOutcome.ErrorMessage);
++        Assert.True(activeOutcome.DurationMs > idleMs);
+         Assert.False(activeOutcome.TimedOut);
+         Assert.False(activeOutcome.Cancelled);
+         lock (streamedLines)
+@@ -299,9 +312,9 @@ public sealed class CustomWidgetContractConsistencyTests
+ 
+         // 2) Silent long-running command triggers idle-stall watchdog
+         CustomWidgetCommandOutcome stalledOutcome = await CustomWidgetCommandRunner.ExecuteAsync(
+-            command: "powershell",
+-            argumentList: ["-NoProfile", "-Command", "Start-Sleep -Seconds 5"],
+-            workingDirectory: null,
++            command: cmd,
++            rawArguments: "/d /q /c ping.exe -n 6 127.0.0.1 >nul",
++            workingDirectory: Environment.SystemDirectory,
+             timeoutMs: 0,
+             longRunning: true,
+             idleStallTimeoutMs: 350);
+@@ -316,9 +329,9 @@ public sealed class CustomWidgetContractConsistencyTests
+         Assert.True(jobBus.IsRunning("encode-1"));
+ 
+         Task<CustomWidgetCommandOutcome> runningTask = CustomWidgetCommandRunner.ExecuteAsync(
+-            command: "powershell",
+-            argumentList: ["-NoProfile", "-Command", "Start-Sleep -Seconds 10"],
+-            workingDirectory: null,
++            command: cmd,
++            rawArguments: "/d /q /c ping.exe -n 11 127.0.0.1 >nul",
++            workingDirectory: Environment.SystemDirectory,
+             timeoutMs: 0,
+             ct: handle.Token,
+             longRunning: true);
+diff --git a/tests/DeskCue.Tests/CustomWidgetCreativeFlowTests.cs b/tests/DeskCue.Tests/CustomWidgetCreativeFlowTests.cs
+index c207ef7462557ae4ae4523215bdd9c691404d9ac..00108344df89675468713311e09f98dd37ea3a46 100644
+--- a/tests/DeskCue.Tests/CustomWidgetCreativeFlowTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetCreativeFlowTests.cs
+@@ -35,7 +35,8 @@ public sealed class CustomWidgetCreativeFlowTests
+             ["schemaVersion"]=3,["keyId"]="official",["revision"]=revision,["templates"]=new JsonArray(rows)
+         };
+         using var doc=JsonDocument.Parse(payload.ToJsonString());
+-        byte[] bytes=WidgetMarketIndex.SigningBytes(doc.RootElement);
++        // Independently reproduce the wire format emitted by the upstream signer.
++        byte[] bytes=Encoding.UTF8.GetBytes("DeskBox.WidgetMarket.v2\n"+doc.RootElement.GetRawText());
+         return new JsonObject
+         {
+             ["signed"]=payload, ["contentSha256"]=Convert.ToHexString(SHA256.HashData(bytes)),
+@@ -43,6 +44,45 @@ public sealed class CustomWidgetCreativeFlowTests
+         }.ToJsonString();
+     }
+ 
++    [Theory]
++    [InlineData("deskbox.probe")]
++    [InlineData("deskcue.probe")]
++    public void SignedIndexRejectsPrefixedShortIds(string id)
++    {
++        using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
++        string index = Signed(signer, 9, new JsonObject { ["id"] = id, ["deprecated"] = true });
++        Assert.Throws<InvalidDataException>(() => WidgetMarketIndex.Parse(index, signer.ExportSubjectPublicKeyInfoPem()));
++    }
++
++    [Theory]
++    [InlineData("deskbox.probe", true)]
++    [InlineData("deskcue.probe", true)]
++    [InlineData("deskbox.unrelated", false)]
++    [InlineData("foreign.probe", false)]
++    public async Task VerifiedMarketPackagesAdaptOnlyTheExpectedManifestId(string id, bool accepted)
++    {
++        using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
++        using var buffer = new MemoryStream();
++        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, true))
++        {
++            using var entry = zip.CreateEntry("manifest.json").Open();
++            entry.Write(Encoding.UTF8.GetBytes(Counter.Replace("deskcue.probe", id).Replace("Counter", "deskbox.probe")));
++        }
++        var bytes = buffer.ToArray();
++        var index = Signed(signer, 9, Release(digest: Convert.ToHexStringLower(SHA256.HashData(bytes))));
++        var release = Assert.Single(WidgetMarketIndex.Parse(index, signer.ExportSubjectPublicKeyInfoPem()).Releases);
++        if (accepted)
++        {
++            var bundle = await CustomWidgetRemoteCatalogService.ValidatePackageAsync(release, bytes);
++            var manifest = JsonNode.Parse(bundle.ManifestJson)!;
++            Assert.Equal("deskcue.probe", manifest["id"]!.GetValue<string>());
++            Assert.Equal("deskbox.probe", manifest["name"]!.GetValue<string>());
++            bytes[^1] ^= 1;
++        }
++        await Assert.ThrowsAsync<InvalidDataException>(
++            () => CustomWidgetRemoteCatalogService.ValidatePackageAsync(release, bytes));
++    }
++
+     private sealed class Handler(Func<Uri,HttpResponseMessage> onGet):HttpMessageHandler
+     {
+         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct) =>
+@@ -86,7 +126,7 @@ public sealed class CustomWidgetCreativeFlowTests
+             {
+                 urls.Add(uri.AbsoluteUri);
+                 return new HttpResponseMessage(HttpStatusCode.OK)
+-                { Content=new ByteArrayContent(uri.Host=="deskbox.fun"?new byte[]{0}:data) };
++                { Content=new ByteArrayContent(uri.Host=="raw.githubusercontent.com"?new byte[]{0}:data) };
+             });
+             var market=new CustomWidgetRemoteCatalogService(folder.FullName,handler,null,key);
+             Assert.True(market.InstallIndex(signed));
+@@ -95,8 +135,8 @@ public sealed class CustomWidgetCreativeFlowTests
+             var opened=await Task.WhenAll(market.OpenMarketTemplateAsync("probe"),market.OpenMarketTemplateAsync("probe"));
+             Assert.All(opened,package=>Assert.Contains("deskcue.probe",package!.ManifestJson));
+             Assert.Equal(2,urls.Count);
+-            Assert.EndsWith("/widgets/packages/probe/1.0.0.dbxwidget",urls[0]);
+-            Assert.EndsWith("/catalog/packages/probe/1.0.0.dbxwidget",urls[1]);
++            Assert.Equal("https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/packages/probe/1.0.0.dbxwidget",urls[0]);
++            Assert.Equal("https://github.com/CyberShadowX/DeskCue/raw/refs/heads/main/catalog/packages/probe/1.0.0.dbxwidget",urls[1]);
+             var cold=new CustomWidgetRemoteCatalogService(folder.FullName,new Handler(_=>throw new InvalidOperationException()),null,key);
+             Assert.NotNull(await cold.OpenMarketTemplateAsync("probe"));
+             Assert.Throws<InvalidDataException>(()=>cold.InstallIndex(Signed(signer,7,Release())));
+diff --git a/tests/DeskCue.Tests/CustomWidgetRemoteCatalogAndOtaTests.cs b/tests/DeskCue.Tests/CustomWidgetRemoteCatalogAndOtaTests.cs
+index dd96a9030827f19a9119d38d7eb80a6f8751522e..a75c5bf8007dbe1cdb982e0afd9551402a9d333b 100644
+--- a/tests/DeskCue.Tests/CustomWidgetRemoteCatalogAndOtaTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetRemoteCatalogAndOtaTests.cs
+@@ -157,7 +157,7 @@ public sealed class CustomWidgetRemoteCatalogAndOtaTests
+                     "ar-SA": "مزامنة الصوت"
+                   },
+                   "version": "2.1.0",
+-                  "bundleUrl": "https://deskbox.fun/widgets/bundles/music-pulse.deskbox-widget"
++                  "bundleUrl": "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/bundles/music-pulse.deskbox-widget"
+                 },
+                 {
+                   "id": "todo-radar",
+@@ -165,8 +165,8 @@ public sealed class CustomWidgetRemoteCatalogAndOtaTests
+                   "name": "待办雷达",
+                   "nameEn": "Todo Radar",
+                   "version": "1.4.0",
+-                  "manifestUrl": "https://deskbox.fun/widgets/manifests/todo-radar.json",
+-                  "logicUrl": "https://deskbox.fun/widgets/manifests/todo-radar.logic.js",
++                  "manifestUrl": "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/manifests/todo-radar.json",
++                  "logicUrl": "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/manifests/todo-radar.logic.js",
+                   "baseLocale": "zh-CN",
+                   "locales": {
+                     "zh-CN": { "meta.name": "待办雷达", "meta.desc": "原生待办进度概览" },
+@@ -197,7 +197,7 @@ public sealed class CustomWidgetRemoteCatalogAndOtaTests
+                     return resp;
+                 }
+ 
+-                if (url == "https://deskbox.fun/widgets/bundles/music-pulse.deskbox-widget")
++                if (url == "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/bundles/music-pulse.deskbox-widget")
+                 {
+                     var resp = new HttpResponseMessage(HttpStatusCode.OK)
+                     {
+@@ -207,7 +207,7 @@ public sealed class CustomWidgetRemoteCatalogAndOtaTests
+                     return resp;
+                 }
+ 
+-                if (url == "https://deskbox.fun/widgets/manifests/todo-radar.json")
++                if (url == "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/manifests/todo-radar.json")
+                 {
+                     return new HttpResponseMessage(HttpStatusCode.OK)
+                     {
+@@ -215,7 +215,7 @@ public sealed class CustomWidgetRemoteCatalogAndOtaTests
+                     };
+                 }
+ 
+-                if (url == "https://deskbox.fun/widgets/manifests/todo-radar.logic.js")
++                if (url == "https://raw.githubusercontent.com/CyberShadowX/DeskCue/main/catalog/manifests/todo-radar.logic.js")
+                 {
+                     return new HttpResponseMessage(HttpStatusCode.OK)
+                     {
+diff --git a/tests/DeskCue.Tests/CustomWidgetRuntimeHardeningTests.cs b/tests/DeskCue.Tests/CustomWidgetRuntimeHardeningTests.cs
+index 3c74d3ca641ce88d13c190e18238ab976ed06c73..55a50d47f26e9e4897c87909f9068e2e38fcd241 100644
+--- a/tests/DeskCue.Tests/CustomWidgetRuntimeHardeningTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetRuntimeHardeningTests.cs
+@@ -239,7 +239,7 @@ public sealed class CustomWidgetRuntimeHardeningTests
+             out _));
+ 
+         Assert.True(DeskCueProtocolActivationService.TryParseProtocolUri(
+-            "deskcue://install-widget?url=https%3A%2F%2Fraw.githubusercontent.com%2FTianyu199509%2FDeskCue%2Fmain%2Fremote-zip-demo.dbxwidget",
++            "deskcue://install-widget?url=https%3A%2F%2Fraw.githubusercontent.com%2FCyberShadowX%2FDeskCue%2Fmain%2Fcatalog%2Fremote-zip-demo.dbxwidget",
+             out DeskCueProtocolIntent? urlIntent,
+             out _));
+         Assert.NotNull(urlIntent);
+@@ -542,7 +542,7 @@ public sealed class CustomWidgetRuntimeHardeningTests
+         }
+ 
+         // Verify wake-resilient midnight delay caps long waits at 1 minute while preserving exact midnight helper
+-        var midday = new DateTimeOffset(2026, 6, 15, 12, 0, 0, TimeSpan.FromHours(8));
++        DateTimeOffset midday = new DateTime(2026, 6, 15, 12, 0, 0, DateTimeKind.Local);
+         Assert.True(CustomWidgetViewModel.ComputeCountdownNextMidnightDelay(midday) > TimeSpan.FromHours(11));
+         Assert.Equal(TimeSpan.FromMinutes(1), CustomWidgetViewModel.ComputeWakeResilientMidnightDelay(midday));
+     }
+diff --git a/tests/DeskCue.Tests/CustomWidgetStructuredStateAuthorityTests.cs b/tests/DeskCue.Tests/CustomWidgetStructuredStateAuthorityTests.cs
+index 419caa737eaaa2e6ff9d08ccc0276ba6667a440c..c4d1fe6e3534be6dd87915584c5baebcc7f33586 100644
+--- a/tests/DeskCue.Tests/CustomWidgetStructuredStateAuthorityTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetStructuredStateAuthorityTests.cs
+@@ -324,7 +324,7 @@ public sealed class CustomWidgetStructuredStateAuthorityTests
+         Assert.True(compiled.IsSuccess, compiled.ErrorMessage);
+         Assert.NotNull(compiled.Compiled);
+ 
+-        var octFirst = new DateTimeOffset(2026, 10, 1, 9, 30, 0, TimeSpan.FromHours(8));
++        DateTimeOffset octFirst = new DateTime(2026, 10, 1, 9, 30, 0, DateTimeKind.Local);
+         var weather = new CustomWidgetWeatherSnapshot
+         {
+             HasData = true,
+@@ -365,4 +365,4 @@ public sealed class CustomWidgetStructuredStateAuthorityTests
+         Assert.Equal("json", exec.Computed["clipKind"].GetString());
+         Assert.Equal("valid", exec.Computed["jwtState"].GetString());
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/tests/DeskCue.Tests/CustomWidgetTests.cs b/tests/DeskCue.Tests/CustomWidgetTests.cs
+index 15d816d638f635cd63ecd1b7d1c1cb83d0fbc2bb..78f40b80e3994cd211cb1108343046629ed910aa 100644
+--- a/tests/DeskCue.Tests/CustomWidgetTests.cs
++++ b/tests/DeskCue.Tests/CustomWidgetTests.cs
+@@ -848,7 +848,7 @@ public sealed class CustomWidgetTests
+         };
+         var collections = new Dictionary<string, List<CustomWidgetRecord>>(StringComparer.Ordinal);
+ 
+-        DateTimeOffset now = new(2026, 10, 30, 10, 0, 0, TimeSpan.FromHours(8));
++        DateTimeOffset now = new DateTime(2026, 10, 30, 10, 0, 0, DateTimeKind.Local);
+ 
+         // 1. Seed once with monochrome Fluent glyphs, and ensure deleting all does NOT re-seed
+         Assert.True(CustomWidgetCountdownEngine.EnsureSeeded(state, collections, now));
+diff --git a/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs b/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs
+index cb7bae43cad08684d4e58b653ca48305888c8228..805a295ee077fbf1a12b8aa8deae6d463a983e6c 100644
+--- a/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs
++++ b/tests/DeskCue.Tests/StudioModelSyncAndAgentDiagnosticsTests.cs
+@@ -529,7 +529,9 @@ public sealed class StudioModelSyncAndAgentDiagnosticsTests
+     public void FirstPreviewPrompt_IncludesOnlyTheMatchingBuiltInExcerpt(string request, string templateId, string primary, string interaction)
+     {
+         string prompt = CustomWidgetArchetypeCatalog.SelectPromptBlueprintBlock(null, request, true);
+-        using var manifest = JsonDocument.Parse(CustomWidgetTemplates.GetTemplateBundle(templateId).ManifestJson);
++        // The excerpt is taken from the zh-CN bundle. Other locales rewrite the RSS
++        // defaults and reserialize the manifest, including its whitespace.
++        using var manifest = JsonDocument.Parse(CustomWidgetTemplates.GetTemplateBundle(templateId, "zh-CN").ManifestJson);
+         var elements = manifest.RootElement.GetProperty("elements");
+         Assert.Contains(elements.GetProperty(primary).GetRawText(), prompt);
+         Assert.Contains(elements.GetProperty(interaction).GetRawText(), prompt);
+diff --git a/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Conversation.cs b/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Conversation.cs
+index c6a433fe00b72934b318cf988bd758d4df7984b0..e6eb819377820aec42f40f394216d9eb8c123572 100644
+--- a/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Conversation.cs
++++ b/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Conversation.cs
+@@ -9,6 +9,7 @@ public sealed partial class WidgetAgentLiveBenchmark
+ {
+     // Opt-in only. Each line of the synthetic corpus is a conversation, never a user session.
+     [LiveOnly]
++    [Xunit.Trait("Category", "LiveModelBenchmark")]
+     public async Task EvaluateConversation()
+     {
+         string root = Environment.GetEnvironmentVariable("DESKCUE_BENCH_OUTPUT") ?? "";
+diff --git a/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Open.cs b/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Open.cs
+index 0bd2cacd273166082f0a4c0d3267f49f02010c96..f488c2205ccf2d9518919121ae2979d5b312fdcb 100644
+--- a/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Open.cs
++++ b/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.Open.cs
+@@ -50,6 +50,7 @@ public sealed partial class WidgetAgentLiveBenchmark
+ 
+     // Free-form prompts only. Expected behavior and visual judgements stay out of the model input.
+     [LiveOnly]
++    [Xunit.Trait("Category", "LiveModelBenchmark")]
+     public async Task EvaluateOpenStudio()
+     {
+         string root = Environment.GetEnvironmentVariable("DESKCUE_BENCH_OUTPUT") ?? "";
+diff --git a/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.cs b/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.cs
+index bd3162a39213f8266c43d775049ec10c441359ec..825c32e7066f1683877c3b239773522ded0b8710 100644
+--- a/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.cs
++++ b/tests/DeskCue.Tests/WidgetAgentLiveBenchmark.cs
+@@ -98,6 +98,7 @@ public sealed partial class WidgetAgentLiveBenchmark
+     ];
+ 
+     [LiveOnly]
++    [Xunit.Trait("Category", "LiveModelBenchmark")]
+     public async Task EvaluateFixedTasks()
+     {
+         string root = Environment.GetEnvironmentVariable("DESKCUE_BENCH_OUTPUT") ?? "";
+diff --git a/tests/DeskCue.Tests/WidgetCapabilityAcceptanceTests.cs b/tests/DeskCue.Tests/WidgetCapabilityAcceptanceTests.cs
+index b66b4a804e8b7db1a761bdca34cfe61f3fdff787..dbe89d65a4ab6b9887207748be976de73b44a86b 100644
+--- a/tests/DeskCue.Tests/WidgetCapabilityAcceptanceTests.cs
++++ b/tests/DeskCue.Tests/WidgetCapabilityAcceptanceTests.cs
+@@ -92,8 +92,8 @@ public sealed class WidgetCapabilityAcceptanceTests
+             return CustomWidgetExpressionEvaluator.EvaluateCondition(filter,ctx.WithItem(record,0));
+         }
+         Assert.True(Test("",first));
+-        Assert.True(Test("skB",first));
+-        if(second!=null)Assert.True(Test("box",second));
++        Assert.True(Test("skC",first));
++        if(second!=null)Assert.True(Test("cue",second));
+         Assert.False(Test("missing",first));
+     }
+ 

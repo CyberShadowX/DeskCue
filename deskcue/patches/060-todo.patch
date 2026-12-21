@@ -1,0 +1,1006 @@
+diff --git a/src/DeskCue/Controls/MarkdownDocumentView.cs b/src/DeskCue/Controls/MarkdownDocumentView.cs
+index 00e86b942849ce46c9679c39dca2a7f6d62507cb..6254303f04c347bdf4f296663bd3f2c9fa8ddd37 100644
+--- a/src/DeskCue/Controls/MarkdownDocumentView.cs
++++ b/src/DeskCue/Controls/MarkdownDocumentView.cs
+@@ -80,6 +80,7 @@ public sealed partial class MarkdownDocumentView : UserControl
+     private double _lastRenderedWidth = double.NaN;
+     private MarkdownRenderState _lastRenderedState;
+     private bool _hasRenderedState;
++    private readonly MarkdownReaderPointerGesture _notesPointerGesture = new();
+     private int _renderParseGeneration;
+     private string _renderInvalidationReason = "initial";
+     private readonly long _fontSizeCallbackToken;
+@@ -386,6 +387,32 @@ public sealed partial class MarkdownDocumentView : UserControl
+ 
+     public void Refresh() => InvalidateRender("explicit-refresh");
+ 
++    // RichTextBlock may handle plain text taps itself. The host can observe
++    // those taps, but must leave inline navigation and text selection alone.
++    internal void BeginNotesPointerGesture() => _notesPointerGesture.BeginPointerGesture();
++
++    internal bool CanBeginNotesEditingAt(object originalSource, bool hasDragged)
++    {
++        bool interactive = originalSource is Hyperlink;
++        DependencyObject? current = originalSource as UIElement;
++        while (current is not null && !ReferenceEquals(current, this))
++        {
++            if (current is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase)
++            {
++                interactive = true;
++                break;
++            }
++
++            current = VisualTreeHelper.GetParent(current);
++        }
++
++        return _notesPointerGesture.CanBeginNotesEditing(
++            !string.IsNullOrEmpty(_documentText.SelectedText), interactive, hasDragged);
++    }
++
++    internal static bool CanBeginNotesEditing(bool hasSelection, bool isInteractive, bool hasDragged) =>
++        !hasSelection && !isInteractive && !hasDragged;
++
+     private static void OnDocumentPropertyChanged(
+         DependencyObject sender,
+         DependencyPropertyChangedEventArgs args) =>
+@@ -1585,12 +1612,20 @@ public sealed partial class MarkdownDocumentView : UserControl
+         destination.Add(hyperlink);
+     }
+ 
+-    private Hyperlink CreateHyperlink() => new()
++    private Hyperlink CreateHyperlink()
+     {
+-        FontWeight = FontWeights.SemiBold,
+-        Foreground = _semanticForeground,
+-        TextDecorations = Windows.UI.Text.TextDecorations.Underline
+-    };
++        var hyperlink = new Hyperlink
++        {
++            FontWeight = FontWeights.SemiBold,
++            Foreground = _semanticForeground,
++            TextDecorations = Windows.UI.Text.TextDecorations.Underline
++        };
++        // Native RichTextBlock activates the inline before its handled tap
++        // reaches the reader host. Mark synchronously, before attachment
++        // callbacks are registered, and retain the marker across re-renders.
++        hyperlink.Click += (_, _) => _notesPointerGesture.RecordHyperlinkActivation();
++        return hyperlink;
++    }
+ 
+     private Span CreateLinkSpan() => new()
+     {
+@@ -1636,6 +1671,20 @@ public sealed partial class MarkdownDocumentView : UserControl
+     }
+ }
+ 
++// State belongs to one reader, not one render. Both navigation and attachment
++// Hyperlink.Click handlers set it before the parent sees the handled tap.
++internal sealed class MarkdownReaderPointerGesture
++{
++    private bool _hyperlinkActivated;
++
++    internal void BeginPointerGesture() => _hyperlinkActivated = false;
++
++    internal void RecordHyperlinkActivation() => _hyperlinkActivated = true;
++
++    internal bool CanBeginNotesEditing(bool hasSelection, bool isInteractive, bool hasDragged) =>
++        !_hyperlinkActivated && MarkdownDocumentView.CanBeginNotesEditing(hasSelection, isInteractive, hasDragged);
++}
++
+ public sealed class MarkdownTaskToggleRequestedEventArgs(int taskIndex) : EventArgs
+ {
+     public int TaskIndex { get; } = taskIndex;
+diff --git a/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.DetailNotesAndSteps.cs b/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.DetailNotesAndSteps.cs
+index 3876cc4d7836d30864ebaeef5b8aa45d1a310793..6ef4da8aa4b545ffc65144998cfbcba2c6100772 100644
+--- a/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.DetailNotesAndSteps.cs
++++ b/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.DetailNotesAndSteps.cs
+@@ -22,6 +22,11 @@ public sealed partial class TodoWidgetContent
+     private string _notesOriginalText = string.Empty;
+     private bool _notesExitRequested;
+     private DoubleTappedEventHandler? _detailNotesReaderDoubleTappedHandler;
++    private TappedEventHandler? _detailNotesReaderTappedHandler;
++    private PointerEventHandler? _detailNotesReaderPressedHandler;
++    private PointerEventHandler? _detailNotesReaderMovedHandler;
++    private Windows.Foundation.Point? _notesPointerStart;
++    private bool _notesPointerDragged;
+ 
+     private void InitializeDetailNotesAndSteps()
+     {
+@@ -32,7 +37,22 @@ public sealed partial class TodoWidgetContent
+ 
+         DetailNotesView.AttachmentResolver = ResolveSelectedTodoAttachment;
+         DetailNotesView.AttachmentOpenRequested += DetailNotesView_AttachmentOpenRequested;
+-        _detailNotesReaderDoubleTappedHandler = new DoubleTappedEventHandler(DetailNotesReaderHost_DoubleTapped);
++        _detailNotesReaderDoubleTappedHandler = DetailNotesReaderHost_DoubleTapped;
++        _detailNotesReaderTappedHandler = DetailNotesReaderHost_Tapped;
++        _detailNotesReaderPressedHandler = DetailNotesReaderHost_PointerPressed;
++        _detailNotesReaderMovedHandler = DetailNotesReaderHost_PointerMoved;
++        DetailNotesReaderHost.AddHandler(
++            UIElement.TappedEvent,
++            _detailNotesReaderTappedHandler,
++            handledEventsToo: true);
++        DetailNotesReaderHost.AddHandler(
++            UIElement.PointerPressedEvent,
++            _detailNotesReaderPressedHandler,
++            handledEventsToo: true);
++        DetailNotesReaderHost.AddHandler(
++            UIElement.PointerMovedEvent,
++            _detailNotesReaderMovedHandler,
++            handledEventsToo: true);
+         DetailNotesReaderHost.AddHandler(
+             UIElement.DoubleTappedEvent,
+             _detailNotesReaderDoubleTappedHandler,
+@@ -47,6 +67,21 @@ public sealed partial class TodoWidgetContent
+             return;
+         }
+ 
++        if (_detailNotesReaderTappedHandler is not null)
++        {
++            DetailNotesReaderHost.RemoveHandler(UIElement.TappedEvent, _detailNotesReaderTappedHandler);
++            _detailNotesReaderTappedHandler = null;
++        }
++        if (_detailNotesReaderPressedHandler is not null)
++        {
++            DetailNotesReaderHost.RemoveHandler(UIElement.PointerPressedEvent, _detailNotesReaderPressedHandler);
++            _detailNotesReaderPressedHandler = null;
++        }
++        if (_detailNotesReaderMovedHandler is not null)
++        {
++            DetailNotesReaderHost.RemoveHandler(UIElement.PointerMovedEvent, _detailNotesReaderMovedHandler);
++            _detailNotesReaderMovedHandler = null;
++        }
+         if (_detailNotesReaderDoubleTappedHandler is not null)
+         {
+             DetailNotesReaderHost.RemoveHandler(
+@@ -209,12 +244,31 @@ public sealed partial class TodoWidgetContent
+         return await ViewModel.DeleteStepAsync(item.Id, step.Id);
+     }
+ 
++    private void DetailNotesReaderHost_PointerPressed(object sender, PointerRoutedEventArgs e)
++    {
++        DetailNotesView.BeginNotesPointerGesture();
++        _notesPointerStart = e.GetCurrentPoint(DetailNotesReaderHost).Position;
++        _notesPointerDragged = false;
++    }
++
++    private void DetailNotesReaderHost_PointerMoved(object sender, PointerRoutedEventArgs e)
++    {
++        if (_notesPointerStart is not { } start || !e.GetCurrentPoint(DetailNotesReaderHost).IsInContact)
++        {
++            return;
++        }
++
++        Windows.Foundation.Point point = e.GetCurrentPoint(DetailNotesReaderHost).Position;
++        _notesPointerDragged |= Math.Abs(point.X - start.X) > 4 || Math.Abs(point.Y - start.Y) > 4;
++    }
++
+     private async void DetailNotesReaderHost_Tapped(object sender, TappedRoutedEventArgs e)
+     {
+-        if (ViewModel?.SelectedDetailItem is { Notes.Length: 0 })
++        if (ViewModel?.SelectedDetailItem is not null &&
++            DetailNotesView.CanBeginNotesEditingAt(e.OriginalSource, _notesPointerDragged))
+         {
+-            await BeginNotesEditingAsync();
+             e.Handled = true;
++            await BeginNotesEditingAsync();
+         }
+     }
+ 
+@@ -231,8 +285,11 @@ public sealed partial class TodoWidgetContent
+         object sender,
+         DoubleTappedRoutedEventArgs e)
+     {
+-        await BeginNotesEditingAsync();
+-        e.Handled = true;
++        if (DetailNotesView.CanBeginNotesEditingAt(e.OriginalSource, _notesPointerDragged))
++        {
++            e.Handled = true;
++            await BeginNotesEditingAsync();
++        }
+     }
+ 
+     private MarkdownSourceEditor EnsureDetailNotesEditorRealized()
+diff --git a/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml b/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml
+index 0acbf4ad477cb2413ebe064514c80db021f72f38..dacf92567666ba989d64045beba3a46d195c9ddf 100644
+--- a/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml
++++ b/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml
+@@ -271,6 +271,7 @@
+             <ColumnDefinition x:Name="SplitterColumn" Width="0" />
+             <ColumnDefinition x:Name="DetailColumn" Width="0" />
+         </Grid.ColumnDefinitions>
++        <Canvas x:Name="HeightMeasurementCanvas" Grid.RowSpan="3" Grid.ColumnSpan="3" Width="0" Height="0" Opacity="0" IsHitTestVisible="False" HorizontalAlignment="Left" VerticalAlignment="Top" />
+ 
+         <StackPanel
+             x:Name="ListHeaderArea"
+@@ -474,7 +475,7 @@
+                 PointerReleased="TodoListView_PointerReleased"
+                 SelectionMode="None"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+-                ScrollViewer.VerticalScrollBarVisibility="Auto">
++                ScrollViewer.VerticalScrollBarVisibility="Visible">
+                 <ListView.Resources>
+                     <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="Transparent" />
+                     <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="Transparent" />
+@@ -484,6 +485,27 @@
+                     <SolidColorBrush x:Key="ListViewItemBackgroundSelectedDisabled" Color="Transparent" />
+                 </ListView.Resources>
+ 
++                <ListView.Footer>
++                    <StackPanel
++                        x:Name="TodoEmptyState"
++                        IsHitTestVisible="False"
++                        Style="{StaticResource WidgetEmptyStatePanelStyle}"
++                        Visibility="{Binding EmptyStateVisibility}">
++                        <FontIcon
++                            FontSize="24"
++                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
++                            Glyph="&#xE73E;"
++                            Style="{StaticResource WidgetEmptyStateIconStyle}" />
++                        <TextBlock
++                            helpers:WidgetTextShadow.Cast="True"
++                            FontSize="{Binding TitleTextSize}"
++                            FontWeight="SemiBold"
++                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
++                            Style="{StaticResource WidgetEmptyStateTitleTextStyle}"
++                            Text="{Binding EmptyStateTitle}" />
++                    </StackPanel>
++                </ListView.Footer>
++
+                 <ListView.ItemContainerStyle>
+                     <Style TargetType="ListViewItem">
+                         <Setter Property="Padding" Value="0" />
+@@ -506,12 +528,12 @@
+ 
+                 <ListView.ItemTemplate>
+                     <DataTemplate>
+-                      <StackPanel Spacing="0">
++                      <StackPanel x:Name="TodoRowLayout" Tag="{Binding ElementName=TodoListView, Path=DataContext}" Spacing="0">
+                         <Grid Visibility="{Binding TodayGroupDividerVisibility}">
+                             <TextBlock
+                                 helpers:WidgetTextShadow.Cast="True"
+                                 Margin="6,6,6,2"
+-                                FontSize="{Binding ElementName=TodoListView, Path=DataContext.SecondaryTextSize}"
++                                FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}"
+                                 FontWeight="SemiBold"
+                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                 Text="{Binding TodayGroupHeaderText}" />
+@@ -616,10 +638,10 @@
+                                             VerticalAlignment="Center"
+                                             DoubleTapped="TodoItemTitle_DoubleTapped"
+                                             helpers:WidgetTextShadow.Cast="True"
+-                                            FontSize="{Binding ElementName=TodoListView, Path=DataContext.TextSize}"
+-                                            LineHeight="{Binding ElementName=TodoListView, Path=DataContext.ItemTextLineHeight}"
++                                            FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.TextSize}"
++                                            LineHeight="{Binding ElementName=TodoRowLayout, Path=Tag.ItemTextLineHeight}"
+                                             LineStackingStrategy="BlockLineHeight"
+-                                            MaxLines="{Binding ElementName=TodoListView, Path=DataContext.ItemPreviewLineCount}"
++                                            MaxLines="{Binding ElementName=TodoRowLayout, Path=Tag.ItemPreviewLineCount}"
+                                             Text="{Binding Text}"
+                                             TextDecorations="{Binding TextDecorations}"
+                                             TextTrimming="CharacterEllipsis"
+@@ -639,15 +661,25 @@
+                                             Style="{StaticResource WidgetCompactIconButtonStyle}"
+                                             ToolTipService.ToolTip="{Binding PrimaryUrlTooltipText}"
+                                             Visibility="{Binding PrimaryUrlVisibility}">
+-                                            <FontIcon FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}" Glyph="&#xE71B;" />
++                                            <FontIcon FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}" Glyph="&#xE71B;" />
+                                         </Button>
+                                     </Grid>
+ 
++                                    <TextBlock
++                                        helpers:WidgetTextShadow.Cast="True"
++                                        FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}"
++                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
++                                        MaxLines="2"
++                                        Text="{Binding NotesPreview}"
++                                        TextTrimming="CharacterEllipsis"
++                                        TextWrapping="Wrap"
++                                        Visibility="{Binding NotesPreviewVisibility}" />
++
+                                     <StackPanel Orientation="Horizontal" Spacing="6" Visibility="{Binding CardMetadataRowVisibility}">
+                                         <TextBlock
+                                             VerticalAlignment="Center"
+                                             helpers:WidgetTextShadow.Cast="True"
+-                                            FontSize="{Binding ElementName=TodoListView, Path=DataContext.SecondaryTextSize}"
++                                            FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}"
+                                             Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                             MaxLines="1"
+                                             Text="{Binding DueStatusText}"
+@@ -656,7 +688,7 @@
+                                         <TextBlock
+                                             VerticalAlignment="Center"
+                                             helpers:WidgetTextShadow.Cast="True"
+-                                            FontSize="{Binding ElementName=TodoListView, Path=DataContext.SecondaryTextSize}"
++                                            FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}"
+                                             Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                             MaxLines="1"
+                                             Text="{Binding DueStatusText}"
+@@ -676,20 +708,20 @@
+                                             ToolTipService.ToolTip="{Binding StepsExpandTooltipText}"
+                                             Visibility="{Binding StepProgressVisibility}">
+                                             <StackPanel Orientation="Horizontal" Spacing="3">
+-                                                <FontIcon VerticalAlignment="Center" FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Glyph="&#xE762;" />
+-                                                <TextBlock VerticalAlignment="Center" helpers:WidgetTextShadow.Cast="True" FontSize="{Binding ElementName=TodoListView, Path=DataContext.SecondaryTextSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Text="{Binding StepProgressText}" />
++                                                <FontIcon VerticalAlignment="Center" FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Glyph="&#xE762;" />
++                                                <TextBlock VerticalAlignment="Center" helpers:WidgetTextShadow.Cast="True" FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Text="{Binding StepProgressText}" />
+                                                 <FontIcon VerticalAlignment="Center" FontSize="9" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Glyph="{Binding StepsExpandChevronGlyph}" />
+                                             </StackPanel>
+                                         </Button>
+                                         <FontIcon
+                                             VerticalAlignment="Center"
+-                                            FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}"
++                                            FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}"
+                                             Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                             Glyph="&#xE70B;"
+                                             Visibility="{Binding NotesIndicatorVisibility}" />
+                                         <StackPanel VerticalAlignment="Center" Orientation="Horizontal" Spacing="2" Visibility="{Binding AttachmentSummaryVisibility}">
+-                                            <FontIcon FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Glyph="&#xE723;" />
+-                                            <TextBlock helpers:WidgetTextShadow.Cast="True" FontSize="{Binding ElementName=TodoListView, Path=DataContext.SecondaryTextSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Text="{Binding AttachmentSummaryText}" />
++                                            <FontIcon FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Glyph="&#xE723;" />
++                                            <TextBlock helpers:WidgetTextShadow.Cast="True" FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Text="{Binding AttachmentSummaryText}" />
+                                         </StackPanel>
+                                     </StackPanel>
+ 
+@@ -715,7 +747,7 @@
+                                                     <Grid Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                         <TextBlock
+                                                             helpers:WidgetTextShadow.Cast="True"
+-                                                            FontSize="{Binding ElementName=TodoListView, Path=DataContext.SecondaryTextSize}"
++                                                            FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}"
+                                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                             MaxLines="1"
+                                                             Opacity="{Binding ContentOpacity}"
+@@ -742,8 +774,8 @@
+                                         Style="{StaticResource SubtleButtonStyle}"
+                                         Visibility="{Binding RecurringHistoryToggleVisibility}">
+                                         <StackPanel Orientation="Horizontal" Spacing="4">
+-                                            <FontIcon FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}" Glyph="{Binding RecurringHistoryToggleGlyph}" />
+-                                            <TextBlock helpers:WidgetTextShadow.Cast="True" FontSize="{Binding ElementName=TodoListView, Path=DataContext.SecondaryTextSize}" Text="{Binding RecurringHistoryToggleText}" />
++                                            <FontIcon FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}" Glyph="{Binding RecurringHistoryToggleGlyph}" />
++                                            <TextBlock helpers:WidgetTextShadow.Cast="True" FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SecondaryTextSize}" Text="{Binding RecurringHistoryToggleText}" />
+                                         </StackPanel>
+                                     </Button>
+                                 </StackPanel>
+@@ -752,7 +784,7 @@
+                                     Grid.Column="3"
+                                     Margin="4,0,2,0"
+                                     VerticalAlignment="Center"
+-                                    FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}"
++                                    FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}"
+                                     Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                     Glyph="&#xE735;"
+                                     IsHitTestVisible="False"
+@@ -782,12 +814,12 @@
+                                             Height="26"
+                                             MinWidth="26"
+                                             MinHeight="26"
+-                                            AutomationProperties.Name="{Binding ElementName=TodoListView, Path=DataContext.DueDateText}"
++                                            AutomationProperties.Name="{Binding ElementName=TodoRowLayout, Path=Tag.DueDateText}"
+                                             Click="TodoQuickDueDateItemButton_Click"
+                                             IsTabStop="False"
+                                             Style="{StaticResource WidgetCompactIconButtonStyle}"
+-                                            ToolTipService.ToolTip="{Binding ElementName=TodoListView, Path=DataContext.DueDateText}">
+-                                            <FontIcon FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}" Glyph="&#xE787;" />
++                                            ToolTipService.ToolTip="{Binding ElementName=TodoRowLayout, Path=Tag.DueDateText}">
++                                            <FontIcon FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}" Glyph="&#xE787;" />
+                                         </Button>
+                                         <Button
+                                             x:Name="TodoCopyItemButton"
+@@ -795,12 +827,12 @@
+                                             Height="26"
+                                             MinWidth="26"
+                                             MinHeight="26"
+-                                            AutomationProperties.Name="{Binding ElementName=TodoListView, Path=DataContext.CopyText}"
++                                            AutomationProperties.Name="{Binding ElementName=TodoRowLayout, Path=Tag.CopyText}"
+                                             Click="CopyTodoItemButton_Click"
+                                             IsTabStop="False"
+                                             Style="{StaticResource WidgetCompactIconButtonStyle}"
+-                                            ToolTipService.ToolTip="{Binding ElementName=TodoListView, Path=DataContext.CopyText}">
+-                                            <FontIcon FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}" Glyph="&#xE8C8;" />
++                                            ToolTipService.ToolTip="{Binding ElementName=TodoRowLayout, Path=Tag.CopyText}">
++                                            <FontIcon FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}" Glyph="&#xE8C8;" />
+                                         </Button>
+                                         <Button
+                                             x:Name="TodoImportantItemButton"
+@@ -813,7 +845,7 @@
+                                             IsTabStop="False"
+                                             Style="{StaticResource WidgetCompactIconButtonStyle}"
+                                             ToolTipService.ToolTip="{Binding ImportantToggleText}">
+-                                            <FontIcon FontSize="{Binding ElementName=TodoListView, Path=DataContext.SmallIconSize}" Glyph="{Binding ImportantGlyph}" />
++                                            <FontIcon FontSize="{Binding ElementName=TodoRowLayout, Path=Tag.SmallIconSize}" Glyph="{Binding ImportantGlyph}" />
+                                         </Button>
+                                     </StackPanel>
+                                 </Border>
+@@ -827,25 +859,6 @@
+             <Canvas x:Name="TodoSelectionOverlay" Grid.Row="1" Background="Transparent" IsHitTestVisible="False">
+                 <Border x:Name="TodoSelectionRectangle" Width="0" Height="0" BorderThickness="1" Visibility="Collapsed" />
+             </Canvas>
+-
+-            <StackPanel
+-                Grid.Row="1"
+-                IsHitTestVisible="False"
+-                Style="{StaticResource WidgetEmptyStatePanelStyle}"
+-                Visibility="{Binding EmptyStateVisibility}">
+-                <FontIcon
+-                    FontSize="24"
+-                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+-                    Glyph="&#xE73E;"
+-                    Style="{StaticResource WidgetEmptyStateIconStyle}" />
+-                <TextBlock
+-                    helpers:WidgetTextShadow.Cast="True"
+-                    FontSize="{Binding TitleTextSize}"
+-                    FontWeight="SemiBold"
+-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+-                    Style="{StaticResource WidgetEmptyStateTitleTextStyle}"
+-                    Text="{Binding EmptyStateTitle}" />
+-            </StackPanel>
+         </Grid>
+ 
+         <Grid x:Name="ListFooterArea" Grid.Row="2" Grid.Column="0" Margin="0,4,0,0" ColumnSpacing="8">
+@@ -1270,13 +1283,13 @@
+ 
+                         <Border
+                             x:Name="DetailNotesReaderHost"
++                            AutomationProperties.AutomationId="TodoNotesReader"
+                             MinHeight="72"
+                             Padding="8,8,8,10"
+                             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                             BorderBrush="Transparent"
+                             BorderThickness="0"
+-                            CornerRadius="{StaticResource WidgetCornerRadiusSmall}"
+-                            Tapped="DetailNotesReaderHost_Tapped">
++                            CornerRadius="{StaticResource WidgetCornerRadiusSmall}">
+                             <Grid>
+                                 <controls:MarkdownDocumentView
+                                     x:Name="DetailNotesView"
+@@ -1299,6 +1312,7 @@
+                         <controls:MarkdownSourceEditor
+                             x:Name="DetailNotesEditor"
+                             x:Load="False"
++                            AutomationProperties.AutomationId="TodoNotesEditor"
+                             MinHeight="116"
+                             MaxHeight="360"
+                             CancelRequested="DetailNotesEditor_CancelRequested"
+diff --git a/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml.cs b/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml.cs
+index b2677cabcbcbf2ddb2e9e2619c12d69c8716614c..043bff6ce9254f3d2de4712316bcba348955083c 100644
+--- a/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml.cs
++++ b/src/DeskCue/Controls/WidgetContents/TodoWidgetContent.xaml.cs
+@@ -129,6 +129,8 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+             handledEventsToo: true);
+         GotFocus += TodoWidgetContent_GotFocus;
+         LostFocus += TodoWidgetContent_LostFocus;
++        ListHeaderArea.SizeChanged += PreferredHeightSection_SizeChanged;
++        OverdueSectionBar.SizeChanged += PreferredHeightSection_SizeChanged;
+         Loaded += TodoWidgetContent_Loaded;
+         Unloaded += TodoWidgetContent_Unloaded;
+         ActualThemeChanged += TodoWidgetContent_ActualThemeChanged;
+@@ -141,6 +143,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+             return;
+         }
+ 
++        InvalidatePreferredHeight();
+         ApplyEditorVisualStyle();
+         ApplySelectionRectangleStyle();
+     }
+@@ -188,6 +191,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+             }
+ 
+             DataContext = value;
++            RefreshHeightSubscriptions();
+ 
+             if (_isDisposed)
+             {
+@@ -228,6 +232,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+ 
+         App.Current.LocalizationService.LanguageChanged -= OnLanguageChanged;
+         App.Current.LocalizationService.LanguageChanged += OnLanguageChanged;
++        RefreshHeightSubscriptions();
+         ApplyLocalizedText();
+         ApplyEditorVisualStyle();
+         ApplySelectionRectangleStyle();
+@@ -251,6 +256,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+     {
+         CancelAllCompletionDwells();
+         StopMidnightRolloverTimer();
++        RefreshHeightSubscriptions(detachOnly: true);
+         CancelTodoSegmentedRestore();
+         if (ViewModel is not null)
+         {
+@@ -517,6 +523,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+         CancelTodoSegmentedRestore();
+         TodoFilterSegmented.Visibility = Visibility.Visible;
+         ApplySegmentedStyle();
++        InvalidatePreferredHeight();
+     }
+ 
+     private void CancelTodoSegmentedRestore()
+@@ -609,6 +616,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+             EnsureSearchBarRealized();
+         }
+ 
++        InvalidatePreferredHeight();
+         if (e.PropertyName == nameof(TodoWidgetViewModel.SelectedFilter))
+         {
+             ClearCopySelection();
+@@ -686,6 +694,7 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+ 
+     private void VisibleItems_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+     {
++        RefreshHeightSubscriptions();
+         if (_isDualPane)
+         {
+             DispatcherQueue.TryEnqueue(EnsureWideDetailSelection);
+@@ -1576,6 +1585,8 @@ public sealed partial class TodoWidgetContent : UserControl, IDisposable
+             _midnightRolloverTimer.Tick -= MidnightRolloverTimer_Tick;
+             _midnightRolloverTimer = null;
+         }
++        ListHeaderArea.SizeChanged -= PreferredHeightSection_SizeChanged;
++        OverdueSectionBar.SizeChanged -= PreferredHeightSection_SizeChanged;
+         Loaded -= TodoWidgetContent_Loaded;
+         Unloaded -= TodoWidgetContent_Unloaded;
+         if (App.Current?.LocalizationService is { } localizationService)
+diff --git a/src/DeskCue/Controls/WidgetContents/TodoWidgetContentAdapter.cs b/src/DeskCue/Controls/WidgetContents/TodoWidgetContentAdapter.cs
+index 374ac95f749c1789e4d6534a202f10c0a1e985f8..604f2752811c653d262afed848e5ac8f5423cbd5 100644
+--- a/src/DeskCue/Controls/WidgetContents/TodoWidgetContentAdapter.cs
++++ b/src/DeskCue/Controls/WidgetContents/TodoWidgetContentAdapter.cs
+@@ -19,6 +19,7 @@ public sealed class TodoWidgetContentAdapter :
+     IWidgetTransientStateContent,
+     IWidgetResponsiveLayoutContent,
+     IWidgetInteractiveResizeContent,
++    IWidgetPreferredHeightContent,
+     IWidgetGroupContentCacheable,
+     IWidgetPerformanceAwareContent
+ {
+@@ -90,6 +91,17 @@ public sealed class TodoWidgetContentAdapter :
+     public event EventHandler? OutboundDragCompleted;
+ 
+     public event EventHandler<WidgetFeedbackRequestedEventArgs>? FeedbackRequested;
++    public event EventHandler? PreferredHeightInvalidated;
++
++    private void TodoContent_PreferredHeightInvalidated(object? sender, EventArgs e) =>
++        PreferredHeightInvalidated?.Invoke(this, e);
++
++    public bool TryMeasurePreferredContentHeight(double width, double maxHeight, out double height)
++    {
++        height = 0;
++        return MaterializedView is TodoWidgetContent content &&
++            content.TryMeasurePreferredContentHeight(width, maxHeight, out height);
++    }
+ 
+     private bool _pendingWideSelectionWasAutomatic;
+     private bool _isCompactCollapsed;
+@@ -127,6 +139,7 @@ public sealed class TodoWidgetContentAdapter :
+             todoContent.SetHostWindowActivated(_isHostActivated);
+             todoContent.FeedbackRequested += TodoContent_FeedbackRequested;
+             todoContent.OutboundDragCompleted += TodoContent_OutboundDragCompleted;
++            todoContent.PreferredHeightInvalidated += TodoContent_PreferredHeightInvalidated;
+         }
+     }
+ 
+@@ -592,6 +605,7 @@ public sealed class TodoWidgetContentAdapter :
+             todoContent.FlushPendingEditsBeforeTeardown();
+             todoContent.FeedbackRequested -= TodoContent_FeedbackRequested;
+             todoContent.OutboundDragCompleted -= TodoContent_OutboundDragCompleted;
++            todoContent.PreferredHeightInvalidated -= TodoContent_PreferredHeightInvalidated;
+             todoContent.Dispose();
+         }
+ 
+@@ -607,6 +621,7 @@ public sealed class TodoWidgetContentAdapter :
+             todoContent.ReleaseTransientRenderingSubscriptions();
+             todoContent.FeedbackRequested -= TodoContent_FeedbackRequested;
+             todoContent.OutboundDragCompleted -= TodoContent_OutboundDragCompleted;
++            todoContent.PreferredHeightInvalidated -= TodoContent_PreferredHeightInvalidated;
+             todoContent.Dispose();
+         }
+ 
+diff --git a/src/DeskCue/Services/TodoReminderService.cs b/src/DeskCue/Services/TodoReminderService.cs
+index 9eccd49a80410e74b562590ea36bee94fb2458d9..c83f14226f26af2b0b6b38ff80035d333729a432 100644
+--- a/src/DeskCue/Services/TodoReminderService.cs
++++ b/src/DeskCue/Services/TodoReminderService.cs
+@@ -615,7 +615,7 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
+                 }
+                 else
+                 {
+-                    TodoWidgetData snapshot = await _storeFactory(widget.Id).LoadReadOnlySnapshotAsync();
++                    TodoWidgetData snapshot = await _storeFactory(widget.Id).LoadReadOnlySnapshotAsync(forceRefresh: true);
+                     items = snapshot.Items;
+                 }
+ 
+@@ -939,7 +939,7 @@ public sealed class TodoReminderService : IDisposable, ITodoReminderSession
+                 allDayReminderTimeMinutes);
+         }
+ 
+-        TodoWidgetData snapshot = await store.LoadReadOnlySnapshotAsync();
++        TodoWidgetData snapshot = await store.LoadReadOnlySnapshotAsync(forceRefresh: true);
+         if (_disposed || !ShouldBeRunning())
+         {
+             return null;
+diff --git a/src/DeskCue/Services/TodoWidgetStore.cs b/src/DeskCue/Services/TodoWidgetStore.cs
+index cec748e942f212c720a74adbcabd4afbf0364e82..e1f9b61b0b918c56d972363d4c64495df0533c8f 100644
+--- a/src/DeskCue/Services/TodoWidgetStore.cs
++++ b/src/DeskCue/Services/TodoWidgetStore.cs
+@@ -65,15 +65,23 @@ public sealed class TodoWidgetStore
+ 
+     public async Task<TodoWidgetData> LoadAsync()
+     {
+-        TodoWidgetData snapshot = await LoadReadOnlySnapshotAsync().ConfigureAwait(false);
++        // A caller can save this mutable copy. Another writer may have kept the
++        // file length and timestamp while editing a different item.
++        TodoWidgetData snapshot = await LoadReadOnlySnapshotAsync(forceRefresh: true).ConfigureAwait(false);
+         return CloneData(snapshot);
+     }
+ 
+-    internal async Task<TodoWidgetData> LoadReadOnlySnapshotAsync()
++    internal async Task<TodoWidgetData> LoadReadOnlySnapshotAsync(bool forceRefresh = false)
+     {
+         string cacheKey = NormalizeStoreCacheKey(_storePath);
+         var primaryInfo = new FileInfo(_storePath);
+-        if (primaryInfo.Exists)
++        if (!primaryInfo.Exists && !File.Exists(ResilientJsonStore.GetBackupPath(_storePath)))
++        {
++            InvalidateSnapshotCache(_storePath);
++            return Normalize(new TodoWidgetData());
++        }
++
++        if (!forceRefresh && primaryInfo.Exists)
+         {
+             lock (s_snapshotCacheLock)
+             {
+@@ -90,11 +98,6 @@ public sealed class TodoWidgetStore
+                 }
+             }
+         }
+-        else if (!File.Exists(ResilientJsonStore.GetBackupPath(_storePath)))
+-        {
+-            InvalidateSnapshotCache(_storePath);
+-            return Normalize(new TodoWidgetData());
+-        }
+ 
+         string? inferredDataDirectory = TryInferDataDirectoryFromStorePath(_storePath);
+         bool unparseableFuture = false;
+diff --git a/src/DeskCue/ViewModels/TodoItemViewModel.cs b/src/DeskCue/ViewModels/TodoItemViewModel.cs
+index 478c02453dd89ff20df8040ba683325a4fd5579c..941b4ec442516770d1783ed93d8e5ed192a31c91 100644
+--- a/src/DeskCue/ViewModels/TodoItemViewModel.cs
++++ b/src/DeskCue/ViewModels/TodoItemViewModel.cs
+@@ -33,6 +33,9 @@ public sealed partial class TodoItemViewModel : ObservableObject
+     private int _recurringHistoryItemCount;
+     private string? _activeRecurringHistoryGroupKey;
+     private bool _isDetailSelected;
++    private string _notesPreview;
++    private string _notesPreviewSource;
++    private static readonly MarkdownDocumentService s_notesMarkdownService = new();
+     private bool _isFirstTodayGroupItem;
+     private bool _isStepsExpanded;
+     private string? _primaryUrl;
+@@ -47,6 +50,8 @@ public sealed partial class TodoItemViewModel : ObservableObject
+         Func<DateTimeOffset>? clock = null)
+     {
+         _item = item;
++        _notesPreviewSource = Notes;
++        _notesPreview = s_notesMarkdownService.ToPlainText(_notesPreviewSource);
+         _localizationService = localizationService;
+         _clock = clock ?? (() => DateTimeOffset.Now);
+         _text = item.Text;
+@@ -152,6 +157,11 @@ public sealed partial class TodoItemViewModel : ObservableObject
+     public string StepsExpandTooltipText => Format(
+         IsStepsExpanded ? "Todo.Steps.Collapse" : "Todo.Steps.Expand",
+         TotalStepCount);
++    public string NotesPreview => _notesPreview;
++
++    public Visibility NotesPreviewVisibility => string.IsNullOrWhiteSpace(_notesPreview)
++        ? Visibility.Collapsed
++        : Visibility.Visible;
+ 
+     public int CompletedStepCount => Steps.Count(step => step.IsCompleted);
+ 
+@@ -781,6 +791,13 @@ public sealed partial class TodoItemViewModel : ObservableObject
+             OnPropertyChanged(nameof(StepsExpandChevronGlyph));
+         }
+ 
++        if (!string.Equals(_notesPreviewSource, Notes, StringComparison.Ordinal))
++        {
++            _notesPreviewSource = Notes;
++            _notesPreview = s_notesMarkdownService.ToPlainText(_notesPreviewSource);
++            OnPropertyChanged(nameof(NotesPreview));
++            OnPropertyChanged(nameof(NotesPreviewVisibility));
++        }
+         OnPropertyChanged(nameof(Notes));
+         OnPropertyChanged(nameof(NotesPlaceholderVisibility));
+         OnPropertyChanged(nameof(NotesIndicatorVisibility));
+diff --git a/src/DeskCue/ViewModels/TodoViewModels.AotBindableProperties.cs b/src/DeskCue/ViewModels/TodoViewModels.AotBindableProperties.cs
+index e7713994202f3e9cd47a02e55b83e38c1aabc428..149080e91f971982af507e25a8ccf8e3b4980bc7 100644
+--- a/src/DeskCue/ViewModels/TodoViewModels.AotBindableProperties.cs
++++ b/src/DeskCue/ViewModels/TodoViewModels.AotBindableProperties.cs
+@@ -12,6 +12,7 @@ public partial class TodoWidgetViewModel
+ [WinRT.GeneratedBindableCustomProperty]
+ public partial class TodoItemViewModel
+ {
++    // Includes NotesPreview and NotesPreviewVisibility used by list row bindings.
+ }
+ 
+ [WinRT.GeneratedBindableCustomProperty]
+diff --git a/src/DeskCue/Views/ContentWidgetWindow.ContentSwitching.cs b/src/DeskCue/Views/ContentWidgetWindow.ContentSwitching.cs
+index 5f9bd6a6c3615c0f7e829f50224fda6729f5fd08..31bc5c80a2eed851a6fa453860e65cf5a3c46a7e 100644
+--- a/src/DeskCue/Views/ContentWidgetWindow.ContentSwitching.cs
++++ b/src/DeskCue/Views/ContentWidgetWindow.ContentSwitching.cs
+@@ -116,6 +116,7 @@ public sealed partial class ContentWidgetWindow
+         }
+         AttachCompactPresentationSource(content);
+         AttachFeedbackSource(content);
++        AttachPreferredHeightSource(content);
+         AttachHostContextMenuSource(content);
+         AttachCustomSurfaceChromeBridge(content);
+         ApplyLocalizedTitleActionTooltips();
+diff --git a/src/DeskCue/Views/ContentWidgetWindow.xaml.cs b/src/DeskCue/Views/ContentWidgetWindow.xaml.cs
+index 30f3c6117ea4ed9d5b6d51a989821e0fa9a83706..c49f99ec61cbdc5e788565079194dcbf27f26b98 100644
+--- a/src/DeskCue/Views/ContentWidgetWindow.xaml.cs
++++ b/src/DeskCue/Views/ContentWidgetWindow.xaml.cs
+@@ -1681,6 +1681,7 @@ IsHideAnimationRunning = true;
+ 
+         AttachCompactPresentationSource(content);
+         AttachFeedbackSource(content);
++        AttachPreferredHeightSource(content);
+         AttachHostContextMenuSource(content);
+         AttachCustomSurfaceChromeBridge(content);
+         ArmCollapsedContentHibernationIfSettled();
+@@ -1965,6 +1966,7 @@ IsHideAnimationRunning = true;
+         Closed -= ContentWidgetWindow_Closed;
+         IsClosing = true;
+         InvalidateWindowInteractions();
++        AttachPreferredHeightSource(null);
+         Visible = false;
+         ReleaseAutoRestoreTimer();
+         try { RemoveGroupFileDropFallbackHandlers(); } catch (Exception ex) { App.Log($"[ContentWidget] Remove group drop fallback failed during close: {ex.Message}"); }
+diff --git a/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs b/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs
+index 2628564c2863c897cf26f3b382f265961cde4263..2435fcc4174385e0cd008935c433ca7c9522ca62 100644
+--- a/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs
++++ b/tests/DeskCue.Tests/TodoNaturalScheduleTests.cs
+@@ -333,24 +333,38 @@ public sealed class TodoNaturalScheduleTests
+     public void InlineLeadDoesNotSilentlyClampOrDisable(string input, bool valid) =>
+         Assert.Equal(valid, TodoScheduleInput.TryNumber(input, 0, TodoReminderOptions.MaximumLeadMinutes, out _));
+ 
+-    [Fact]
+-    public void OnlyTomorrowShowsTheScheduledClockWithoutLoadingSettingsPageStrings()
++    [Theory]
++    [InlineData("zh-CN", "{0} 提醒", "提醒已关闭", "不提醒")]
++    [InlineData("zh-TW", "{0} 提醒", "提醒已關閉", "不提醒")]
++    [InlineData("en-US", "Remind at {0}", "Reminders off", "No reminder")]
++    public void OnlyTomorrowShowsTheScheduledClockWithoutLoadingSettingsPageStrings(
++        string language, string atClock, string disabled, string off)
+     {
+         var plan = TodoNaturalDateParser.Parse("明天", Now);
+         Assert.True(plan.Due.HasValue);
+         Assert.False(plan.Timed);
+         var prefs = new TodoSettingsSlice();
+         Assert.False(LocalizationService.IsPureSettingsUiKey("Todo.Reminder.AtClock"));
+-        Assert.Equal("09:00 提醒", TodoSchedulePresenter.ReminderLabel(plan, prefs, "zh-CN"));
++
++        // Windows locale data may use either a 24-hour or a day-period clock for zh-CN.
++        var culture = CultureInfo.GetCultureInfo(language);
++        string Expected(int minute, bool previousDay = false)
++        {
++            string format = culture.DateTimeFormat.ShortTimePattern.Contains('H') ? "HH:mm" : "t";
++            string clock = new TimeOnly(9, minute).ToString(format, culture);
++            string stamp = previousDay ? $"{Now.ToString("d", culture)} {clock}" : clock;
++            return string.Format(culture, atClock, stamp);
++        }
++
++        Assert.Equal(Expected(0), TodoSchedulePresenter.ReminderLabel(plan, prefs, language));
+         prefs.TodoAllDayReminderTimeMinutes = 585;
+-        Assert.Equal("09:45 提醒", TodoSchedulePresenter.ReminderLabel(plan, prefs, "zh-CN"));
+-        Assert.Equal("09:15 提醒", TodoSchedulePresenter.ReminderLabel(plan with { Offset = 30 }, prefs, "zh-CN"));
+-        var previousDay = TodoSchedulePresenter.ReminderLabel(plan with { Offset = 1440 }, prefs, "zh-CN");
+-        Assert.Contains("09:45", previousDay);
+-        Assert.NotEqual("09:45 提醒", previousDay);
++        Assert.Equal(Expected(45), TodoSchedulePresenter.ReminderLabel(plan, prefs, language));
++        Assert.Equal(Expected(15), TodoSchedulePresenter.ReminderLabel(plan with { Offset = 30 }, prefs, language));
++        Assert.Equal(Expected(45, previousDay: true),
++            TodoSchedulePresenter.ReminderLabel(plan with { Offset = 1440 }, prefs, language));
+         prefs.TodoAllDayReminderEnabled = false;
+-        Assert.Equal("提醒已关闭", TodoSchedulePresenter.ReminderLabel(plan, prefs, "zh-CN"));
+-        Assert.Equal("不提醒", TodoSchedulePresenter.ReminderLabel(plan with { Offset = -1 }, prefs, "zh-CN"));
++        Assert.Equal(disabled, TodoSchedulePresenter.ReminderLabel(plan, prefs, language));
++        Assert.Equal(off, TodoSchedulePresenter.ReminderLabel(plan with { Offset = -1 }, prefs, language));
+     }
+ 
+     [Theory]
+diff --git a/tests/DeskCue.Tests/TodoQuickCaptureUxUpgradeTests.cs b/tests/DeskCue.Tests/TodoQuickCaptureUxUpgradeTests.cs
+index d85131c9528ed87725347305a56a9f8e7bc65769..fd295aedeab7e8a6d3f411c97b7dfcc98d17d777 100644
+--- a/tests/DeskCue.Tests/TodoQuickCaptureUxUpgradeTests.cs
++++ b/tests/DeskCue.Tests/TodoQuickCaptureUxUpgradeTests.cs
+@@ -23,7 +23,7 @@ public sealed class TodoQuickCaptureUxUpgradeTests : IDisposable
+     [Fact]
+     public void TodoNaturalDateParser_ParsesChineseAndEnglishDatesTimesAndRecurrence_WithoutStrippingSource()
+     {
+-        var baseMonday = new DateTimeOffset(2026, 5, 11, 10, 0, 0, TimeSpan.FromHours(8));
++        DateTimeOffset baseMonday = new DateTime(2026, 5, 11, 10, 0, 0, DateTimeKind.Local);
+ 
+         Assert.True(TodoNaturalDateParser.TryParse("明天下午3点半给客户回电话", baseMonday, out TodoNaturalDateMatch tmrMatch));
+         Assert.NotNull(tmrMatch.DueDate);
+@@ -293,7 +293,7 @@ public sealed class TodoQuickCaptureUxUpgradeTests : IDisposable
+     [Fact]
+     public void DeferredOccurrenceWakeupClampsToMidnight_WmTimeChangeMapsToTimeChange_AndDesktopPinnedSuppressesRaise()
+     {
+-        var now = new DateTimeOffset(2026, 5, 11, 14, 0, 0, TimeSpan.FromHours(8));
++        DateTimeOffset now = new DateTime(2026, 5, 11, 9, 0, 0, DateTimeKind.Local);
+         DateTimeOffset tomorrowDue = TodoWidgetStore.NormalizeAllDayDueDate(now.AddDays(1));
+ 
+         var deferredTomorrow = new TodoItem
+@@ -302,6 +302,7 @@ public sealed class TodoQuickCaptureUxUpgradeTests : IDisposable
+             Text = "Daily habit",
+             DueDate = tomorrowDue,
+             HasDueTime = false,
++            ReminderOffsetMinutes = 1440,
+             IsGeneratedOccurrence = true,
+             Recurrence = new TodoRecurrence { Mode = TodoRecurrenceMode.Daily, AnchorDueDate = tomorrowDue }
+         };
+@@ -322,9 +323,8 @@ public sealed class TodoQuickCaptureUxUpgradeTests : IDisposable
+             allDayRemindersEnabled: true,
+             allDayReminderTimeMinutes: 9 * 60);
+         Assert.NotNull(wakeup);
+-        Assert.True(
+-            wakeup!.Value.ToLocalTime() >= new DateTimeOffset(2026, 5, 12, 0, 0, 0, now.ToLocalTime().Offset),
+-            $"Expected wakeup at or after tomorrow local midnight, got {wakeup.Value:O}");
++        DateTimeOffset midnight = new DateTime(2026, 5, 12, 0, 0, 0, DateTimeKind.Local);
++        Assert.Equal(midnight, wakeup!.Value);
+ 
+         Assert.Equal(
+             "time-change",
+diff --git a/tests/DeskCue.Tests/TodoReminderServiceTests.cs b/tests/DeskCue.Tests/TodoReminderServiceTests.cs
+index 4fbb129c5e5548eaf6bbea4d141df30d8d31da91..f424f6e38e66827f022046dc30e5fbe55779e4a7 100644
+--- a/tests/DeskCue.Tests/TodoReminderServiceTests.cs
++++ b/tests/DeskCue.Tests/TodoReminderServiceTests.cs
+@@ -1,3 +1,4 @@
++using System.Text.Json;
+ using DeskCue.Models;
+ using DeskCue.Services;
+ 
+@@ -116,6 +117,78 @@ public sealed class TodoReminderServiceTests : IDisposable
+         Assert.Equal(2, notifications.Count);
+     }
+ 
++    [Fact]
++    public async Task CheckNowAsync_NotifiesAgainWhenDueDateChangesWithTheSameFileMetadata()
++    {
++        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
++        var settingsService = CreateSettingsService("todo-widget");
++        var store = CreateStore("todo-widget");
++        await store.SaveAsync(new TodoWidgetData
++        {
++            Items =
++            [
++                new TodoItem
++                {
++                    Id = "task",
++                    Text = "Send build",
++                    DueDate = now.AddMinutes(4)
++                }
++            ]
++        });
++        var notifications = new List<TodoReminderNotification>();
++        using var service = CreateService(settingsService, now, notifications);
++        Assert.Equal(1, await service.CheckNowAsync(now));
++
++        var data = await store.LoadAsync();
++        DateTime writtenAtUtc = File.GetLastWriteTimeUtc(store.StorePath);
++        long originalLength = new FileInfo(store.StorePath).Length;
++        Assert.Single(data.Items).DueDate = now.AddMinutes(10);
++        // Model another writer, which cannot update this process's snapshot cache.
++        byte[] changed = JsonSerializer.SerializeToUtf8Bytes(data, TodoJsonContext.Default.StoreData);
++        await File.WriteAllBytesAsync(store.StorePath, changed);
++        File.SetLastWriteTimeUtc(store.StorePath, writtenAtUtc);
++        Assert.Equal(writtenAtUtc, File.GetLastWriteTimeUtc(store.StorePath));
++        Assert.Equal(originalLength, new FileInfo(store.StorePath).Length);
++
++        Assert.Equal(1, await service.CheckNowAsync(now.AddMinutes(6)));
++        Assert.Equal(2, notifications.Count);
++    }
++
++    [Fact]
++    public async Task CheckNowAsync_DoesNotNotifyOrOverwriteCompletionWhenFileTimestampIsUnchanged()
++    {
++        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
++        var settingsService = CreateSettingsService("todo-widget");
++        var store = CreateStore("todo-widget");
++        await store.SaveAsync(new TodoWidgetData
++        {
++            Items =
++            [
++                new TodoItem
++                {
++                    Id = "task",
++                    Text = "Send build",
++                    DueDate = now.AddMinutes(10)
++                }
++            ]
++        });
++        DateTime writtenAtUtc = File.GetLastWriteTimeUtc(store.StorePath);
++        var notifications = new List<TodoReminderNotification>();
++        using var service = CreateService(settingsService, now, notifications);
++        Assert.Equal(0, await service.CheckNowAsync(now));
++
++        string original = await File.ReadAllTextAsync(store.StorePath);
++        string changed = original.Replace("\"isCompleted\": false", "\"isCompleted\": true ", StringComparison.Ordinal);
++        Assert.NotEqual(original, changed);
++        await File.WriteAllTextAsync(store.StorePath, changed);
++        File.SetLastWriteTimeUtc(store.StorePath, writtenAtUtc);
++        Assert.Equal(writtenAtUtc, File.GetLastWriteTimeUtc(store.StorePath));
++
++        Assert.Equal(0, await service.CheckNowAsync(now.AddMinutes(6)));
++        Assert.Empty(notifications);
++        Assert.True(Assert.Single((await store.LoadAsync()).Items).IsCompleted);
++    }
++
+     [Fact]
+     public async Task CheckNowAsync_SkipsWhenReminderSettingDisabled()
+     {
+@@ -377,6 +450,45 @@ public sealed class TodoReminderServiceTests : IDisposable
+         Assert.Equal(dueDate, item.ReminderDismissedForDueDate);
+     }
+ 
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task ClosedWidgetNotificationAction_PreservesAnotherItemEditedWithSameFileMetadata(bool complete)
++    {
++        DateTimeOffset now = new(2026, 7, 7, 10, 0, 0, TimeSpan.Zero);
++        var store = CreateStore("todo-widget");
++        await store.SaveAsync(new TodoWidgetData
++        {
++            Items =
++            [
++                new TodoItem { Id = "task", Text = "Reminder", DueDate = now.AddMinutes(1) },
++                new TodoItem { Id = "other", Text = "before edit" }
++            ]
++        });
++        DateTime modified = File.GetLastWriteTimeUtc(store.StorePath);
++        long length = new FileInfo(store.StorePath).Length;
++        string original = await File.ReadAllTextAsync(store.StorePath);
++        string edited = original.Replace("before edit", "latest edit", StringComparison.Ordinal);
++        Assert.NotEqual(original, edited);
++        await File.WriteAllTextAsync(store.StorePath, edited);
++        File.SetLastWriteTimeUtc(store.StorePath, modified);
++        Assert.Equal(modified, File.GetLastWriteTimeUtc(store.StorePath));
++        Assert.Equal(length, new FileInfo(store.StorePath).Length);
++
++        using var service = CreateService(CreateSettingsService("todo-widget"), now, []);
++        bool applied = complete
++            ? await service.CompleteAsync("todo-widget", "task")
++            : await service.SnoozeAsync("todo-widget", "task", TimeSpan.FromMinutes(10));
++
++        Assert.True(applied);
++        var saved = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(store.StorePath), TodoJsonContext.Default.StoreData);
++        Assert.NotNull(saved);
++        Assert.Equal("latest edit", saved.Items.Single(item => item.Id == "other").Text);
++        var target = saved.Items.Single(item => item.Id == "task");
++        Assert.Equal(complete, target.IsCompleted);
++        Assert.Equal(complete ? (DateTimeOffset?)null : now.AddMinutes(10), target.SnoozedUntil);
++    }
++
+     [Fact]
+     public async Task CompleteAsync_MarksTaskCompletedAndClearsSnooze()
+     {
+diff --git a/tests/DeskCue.Tests/TodoWidgetContentAdapterTests.cs b/tests/DeskCue.Tests/TodoWidgetContentAdapterTests.cs
+index 0cf1ca6e579f15856ef84ab004d118a3bb902440..a55cc542f21b76e9f7701d760fd01cba69fe97a4 100644
+--- a/tests/DeskCue.Tests/TodoWidgetContentAdapterTests.cs
++++ b/tests/DeskCue.Tests/TodoWidgetContentAdapterTests.cs
+@@ -40,6 +40,19 @@ public sealed class TodoWidgetContentAdapterTests : IDisposable
+         adapter.Dispose();
+     }
+ 
++    [Fact]
++    public void PreferredHeight_DoesNotMaterializeInactiveOrDisposedContent()
++    {
++        var config = CreateConfig("todo-height-lazy");
++        var adapter = new TodoWidgetContentAdapter(config, CreateViewModel(config),
++            _ => throw new InvalidOperationException("Measurement must not materialize a cached view."));
++        Assert.False(adapter.TryMeasurePreferredContentHeight(300, 800, out double height));
++        Assert.Equal(0, height);
++        adapter.Dispose();
++        Assert.False(adapter.TryMeasurePreferredContentHeight(300, 800, out height));
++        Assert.Equal(0, height);
++    }
++
+     [Fact]
+     public async Task InitializeAsync_LoadsTodoDataForCreatableTodoKind()
+     {

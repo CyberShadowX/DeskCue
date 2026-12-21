@@ -1,7 +1,16 @@
 {
   "brandingRevision": 7,
+  "forkManifestSha256": "1ccc6e1b6ed2366e58217bb8edcebc424951b0953cdd7af11042a8b7fe800de8",
   "forkPatches": [
-    "001-fork-boundaries.patch"
+    "010-packaging.patch",
+    "020-update-trust.patch",
+    "030-startup.patch",
+    "040-shortcuts.patch",
+    "050-tray.patch",
+    "060-todo.patch",
+    "070-data.patch",
+    "080-widget-services.patch",
+    "090-integration.patch"
   ],
   "identityMappings": {
     "3B75AA4A-2433-4F71-9CC1-B644B26F474A": "32AFF2BA-34E3-56BE-83E3-671BEBBFA32F",
@@ -10,6 +19,7 @@
     "7bb59608-421d-4fd4-8f12-8929f87d086a": "D61F048B-B5EE-5CC8-87BC-D28E118A8CBB"
   },
   "packageIdentity": "CyberShadowX.DeskCue",
+  "previousVersions": [],
   "productName": "DeskCue",
   "productVersion": "1.6.3.7",
   "productionInstanceScope": "0F10D29D",

@@ -117,6 +117,13 @@ def load_config(path: Path) -> tuple[dict, bytes]:
         raise BrandingError("productVersion must equal upstreamVersion.brandingRevision with four bounded components")
     if config["upstreamRef"] != "v" + config["upstreamVersion"]:
         raise BrandingError("upstreamRef must identify the upstream stable version")
+    previous = config.get("previousVersions", [])
+    if (not isinstance(previous, list) or
+            any(not isinstance(v, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){3}", v)
+                or any(int(n) > 65535 for n in v.split("."))
+                or tuple(map(int, v.split("."))) >= tuple(map(int, config["productVersion"].split(".")))
+                for v in previous) or len(set(previous)) != len(previous)):
+        raise BrandingError("invalid published version history")
     expected = {old: str(uuid.uuid5(uuid.NAMESPACE_DNS, "CyberShadowX.DeskCue." + old)).upper() for old in IDENTITIES}
     if config.get("identityMappings") != expected:
         raise BrandingError("identityMappings must contain exactly the fixed fork-owned GUID mappings")
@@ -269,7 +276,10 @@ def transform_text(name: str, text: str, config: dict, version_source: str = MAI
         text = text.replace('"$projectVersion.0"', "$projectVersion")
     if name == "src/DeskBox/Services/ReleaseNotesService.cs":
         pattern = r'(KnownReleaseVersions\s*=\s*\[\s*)"' + upstream + r'"'
-        text, count = re.subn(pattern, lambda m: m[1] + f'"{version}", "{config["upstreamVersion"]}"', text)
+        # Pre-1.6.3 history lives in the fork's MergeKnownReleaseVersions.
+        # From 1.6.3 on, carry each confirmed release into the next version.
+        entries = [version, config["upstreamVersion"], *config.get("previousVersions", [])]
+        text, count = re.subn(pattern, lambda m: m[1] + ", ".join(map(json.dumps, entries)), text)
         if count != 1:
             raise BrandingError("unknown current release-notes list anchor")
     return text

@@ -1,0 +1,1350 @@
+diff --git a/src/DeskCue.Updater/DeskCue.Updater.csproj b/src/DeskCue.Updater/DeskCue.Updater.csproj
+index 6f8cb8613f0a4e296548be399cfe043a839affeb..c3320ba2d75682d1976231f9f7e1af4e40e325f3 100644
+--- a/src/DeskCue.Updater/DeskCue.Updater.csproj
++++ b/src/DeskCue.Updater/DeskCue.Updater.csproj
+@@ -25,6 +25,7 @@
+   <ItemGroup>
+     <Compile Include="..\DeskCue\Platform\CrashRecovery.cs" Link="Platform\CrashRecovery.cs" />
+     <Compile Include="..\DeskCue\Platform\AuthenticodeTrustVerifier.cs" Link="Platform\AuthenticodeTrustVerifier.cs" />
++    <Compile Include="..\DeskCue\Platform\DeskCueReleaseTrust.cs" Link="Platform\DeskCueReleaseTrust.cs" />
+     <Compile Include="..\DeskCue\Platform\ShellUnelevatedLaunch.cs" Link="Platform\ShellUnelevatedLaunch.cs" />
+     <Compile Include="..\DeskCue\Platform\PackagedUnelevatedRelaunch.cs" Link="Platform\PackagedUnelevatedRelaunch.cs" />
+   </ItemGroup>
+diff --git a/src/DeskCue.Updater/Program.cs b/src/DeskCue.Updater/Program.cs
+index 22db9150032975de0cf77feeaadf62a506454073..8b65d8f3a8163a39f6dcec026e067194795c113d 100644
+--- a/src/DeskCue.Updater/Program.cs
++++ b/src/DeskCue.Updater/Program.cs
+@@ -54,7 +54,8 @@ internal static class Program
+         @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{F90973DE-39B2-508A-8DEC-088C53758F37}_is1";
+     private const string WowUninstallRegistryPath =
+         @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{F90973DE-39B2-508A-8DEC-088C53758F37}_is1";
+-    private static readonly string LogPath = Path.Combine(
++    internal static string? TestLogPath { get; set; }
++    private static string LogPath => TestLogPath ?? Path.Combine(
+         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+         "DeskCue",
+         "DeskCue.Updater.log");
+@@ -200,7 +201,7 @@ internal static class Program
+         if (!VerifyAndLockInstallerBeforeLaunch(
+                 options.InstallerPath,
+                 options.ExpectedSha256,
+-                DeskCue.UpdaterPlatform.AuthenticodeTrustVerifier.VerifyFile,
++                signatureVerifier: null,
+                 out DeskCue.UpdaterPlatform.AuthenticodeVerificationResult signatureVerification,
+                 out FileStream? lockedInstallerStream))
+         {
+@@ -215,7 +216,7 @@ internal static class Program
+         using (lockedInstallerStream)
+         {
+             installerHasValidSignature = signatureVerification.HasAnyValidAuthenticodeSignature;
+-            // Check the signed file while its handle still prevents replacement.
++            // Keep the verified file locked while checking version and launching.
+             if (!UpdateVersion.TryGetTarget(options.InstallerPath, installDirectory, options.TargetVersion, out targetVersion))
+             {
+                 Log($"Rejected update: setup must match the offered version ({options.TargetVersion ?? "legacy"}) and be newer than DeskCue.exe.");
+@@ -850,7 +851,7 @@ internal static class Program
+         VerifyInstallerIntegrityBeforeLaunch(
+             installerPath,
+             expectedSha256,
+-            static path => DeskCue.UpdaterPlatform.AuthenticodeTrustVerifier.VerifyFile(path),
++            signatureVerifier: null,
+             out _);
+ 
+     internal static bool VerifyInstallerIntegrityBeforeLaunch(
+@@ -862,23 +863,36 @@ internal static class Program
+     private static bool VerifyInstallerIntegrityBeforeLaunch(
+         string installerPath,
+         string expectedSha256,
+-        Func<string, DeskCue.UpdaterPlatform.AuthenticodeVerificationResult> signatureVerifier,
++        Func<string, DeskCue.UpdaterPlatform.AuthenticodeVerificationResult>? signatureVerifier,
+         out DeskCue.UpdaterPlatform.AuthenticodeVerificationResult verificationResult)
+     {
+         bool ok = VerifyAndLockInstallerBeforeLaunch(
+             installerPath,
+             expectedSha256,
+-            (path, _) => signatureVerifier(path),
++            signatureVerifier is null ? null : (path, _) => signatureVerifier(path),
+             out verificationResult,
+             out FileStream? lockedStream);
+         lockedStream?.Dispose();
+         return ok;
+     }
+ 
++    private static bool VerifyPublishedInstaller(FileStream stream,
++        DeskCue.UpdaterPlatform.AuthenticodeVerificationResult status, string sha256)
++    {
++        if (!DeskCue.UpdaterPlatform.DeskCueReleaseTrust.IsUnsignedForkImage(stream, status))
++            return false;
++
++        string name = Path.GetFileName(stream.Name);
++        string[] parts = name.Split('_');
++        return parts.Length == 4 &&
++            DeskCue.UpdaterPlatform.DeskCueReleaseTrust.PublishedAsync(
++                name, parts[2], sha256, stream.Length, CancellationToken.None).GetAwaiter().GetResult();
++    }
++
+     internal static bool VerifyAndLockInstallerBeforeLaunch(
+         string installerPath,
+         string expectedSha256,
+-        Func<string, Microsoft.Win32.SafeHandles.SafeFileHandle?, DeskCue.UpdaterPlatform.AuthenticodeVerificationResult> signatureVerifier,
++        Func<string, Microsoft.Win32.SafeHandles.SafeFileHandle?, DeskCue.UpdaterPlatform.AuthenticodeVerificationResult>? signatureVerifier,
+         out DeskCue.UpdaterPlatform.AuthenticodeVerificationResult verificationResult,
+         out FileStream? lockedInstallerStream)
+     {
+@@ -927,16 +941,17 @@ internal static class Program
+                 return false;
+             }
+ 
+-            verificationResult = signatureVerifier(fullPath, stream.SafeFileHandle);
+-            if (!verificationResult.IsTrustedOfficialRelease)
++            verificationResult = signatureVerifier is null
++                ? DeskCue.UpdaterPlatform.AuthenticodeTrustVerifier.VerifyFile(fullPath, stream.SafeFileHandle)
++                : signatureVerifier(fullPath, stream.SafeFileHandle);
++            // Check the release independently. The caller, filename and hash alone are insufficient.
++            bool trusted = signatureVerifier is null
++                ? VerifyPublishedInstaller(stream, verificationResult, actualSha256)
++                : verificationResult.IsTrustedOfficialRelease;
++            if (!trusted)
+             {
+-                Log(
+-                    $"Refusing to launch installer failing official Authenticode verification: " +
+-                    $"status=0x{verificationResult.WinTrustStatus:X8}, " +
+-                    $"hasValidSig={verificationResult.HasAnyValidAuthenticodeSignature}, " +
+-                    $"cn='{verificationResult.SignerCommonName ?? "none"}', " +
+-                    $"root='{verificationResult.RootThumbprint ?? "none"}', " +
+-                    $"reason={verificationResult.FailureReason}");
++                Log($"Refusing installer without verified DeskCue release provenance " +
++                    $"(WinTrust status=0x{verificationResult.WinTrustStatus:X8}).");
+                 stream.Dispose();
+                 return false;
+             }
+diff --git a/src/DeskCue/Platform/AuthenticodeTrustVerifier.cs b/src/DeskCue/Platform/AuthenticodeTrustVerifier.cs
+index 1d2c725f70e3e2520b7617c704c89f5f375cc84a..20b5681dc76d2889e77896e408cd72f103107743 100644
+--- a/src/DeskCue/Platform/AuthenticodeTrustVerifier.cs
++++ b/src/DeskCue/Platform/AuthenticodeTrustVerifier.cs
+@@ -34,13 +34,16 @@ internal readonly record struct AuthenticodeChainInspection(
+ /// <summary>
+ /// Verifies PE Authenticode signatures via Win32 <c>wintrust.dll</c> and
+ /// <c>crypt32.dll</c>, enforcing DeskCue's official publisher identity
+-/// (<c>CN=Tianyu Zhu, C=CN</c>, Code Signing EKU <c>1.3.6.1.5.5.7.3.3</c>) and
++/// (<c>CN=CyberShadowX, C=CN</c>, Code Signing EKU <c>1.3.6.1.5.5.7.3.3</c>) and
+ /// pinning the validated chain root to Certum's Microsoft-trusted root CAs
+ /// without pinning the annually rotating leaf certificate thumbprint.
+ /// </summary>
+ internal static partial class AuthenticodeTrustVerifier
+ {
+-    internal const string ExpectedSignerCommonName = "Tianyu Zhu";
++    // No signing identity has been enrolled for this fork. Exercise the chain
++    // policy separately and never turn a matching display name into real trust.
++    internal static bool HasEnrolledPublisher => false;
++    internal const string ExpectedSignerCommonName = "CyberShadowX";
+     internal const string ExpectedSignerCountry = "CN";
+     internal const string CodeSigningEkuOid = "1.3.6.1.5.5.7.3.3";
+ 
+@@ -366,7 +369,14 @@ internal static partial class AuthenticodeTrustVerifier
+                             FailureReason: inspectError);
+                     }
+ 
+-                    return EvaluatePolicy(in inspection);
++                    var result = EvaluatePolicy(in inspection);
++                    return result.IsTrustedOfficialRelease && !HasEnrolledPublisher
++                        ? result with
++                        {
++                            IsTrustedOfficialRelease = false,
++                            FailureReason = "No DeskCue Authenticode publisher is enrolled."
++                        }
++                        : result;
+                 }
+                 finally
+                 {
+diff --git a/src/DeskCue/Services/AppDistributionService.cs b/src/DeskCue/Services/AppDistributionService.cs
+index 66372ad055c5ab21ebb92df9ee438d18d799898c..40317ff519e1d282aaa32f86ac4e210d9408d563 100644
+--- a/src/DeskCue/Services/AppDistributionService.cs
++++ b/src/DeskCue/Services/AppDistributionService.cs
+@@ -39,7 +39,7 @@ public sealed class AppDistributionService
+     /// <summary>
+     /// True only when the current process runs inside the Microsoft Store MSIX identity
+     /// (<c>CyberShadowX.DeskCue_*</c>), never when running unpackaged or inside the
+-    /// Direct Sparse shell-extension package (<c>TianyuZhu.DeskCue.Shell_*</c>).
++    /// Direct Sparse shell-extension package (<c>CyberShadowX.DeskCue.Shell_*</c>).
+     /// </summary>
+     public bool IsStorePackageIdentity =>
+         IsPackaged &&
+@@ -48,6 +48,8 @@ public sealed class AppDistributionService
+          PackageFullName.StartsWith(StorePackageFamilyPrefix, StringComparison.OrdinalIgnoreCase));
+ 
+     public bool IsMicrosoftStore => CurrentChannel == AppDistributionChannel.MicrosoftStore;
++    public bool CanOfferExplorerMenu =>
++        IsMicrosoftStore || IsStorePackageIdentity || AuthenticodeTrustVerifier.HasEnrolledPublisher;
+     public string ChannelName => IsMicrosoftStore ? "Microsoft Store" : "Direct";
+ 
+     public string? TryGetPackagedAppUserModelId() =>
+diff --git a/src/DeskCue/Services/AppUpdateService.cs b/src/DeskCue/Services/AppUpdateService.cs
+index e4cb2f550dc77c598fa22dd9d22821f5c332b02e..da78923433626979f1cfcb15fc1651882888073f 100644
+--- a/src/DeskCue/Services/AppUpdateService.cs
++++ b/src/DeskCue/Services/AppUpdateService.cs
+@@ -25,7 +25,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+     private readonly string _githubLatestReleaseApiUrl;
+     private readonly string _updateRootPath;
+     private readonly string _blockedVersionsPath;
+-    private readonly Func<string, AuthenticodeVerificationResult> _installerSignatureVerifier;
++    private readonly Func<string, AuthenticodeVerificationResult>? _installerSignatureVerifier;
+     private readonly object _blockedVersionsGate = new();
+     private HashSet<string>? _cachedBlockedVersions;
+ 
+@@ -117,7 +117,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+             ? DeskCueDataPathService.Current.UpdatesDirectory
+             : updateRootPath;
+         _blockedVersionsPath = Path.Combine(_updateRootPath, BlockedVersionsFileName);
+-        _installerSignatureVerifier = installerSignatureVerifier ?? AuthenticodeTrustVerifier.VerifyFile;
++        _installerSignatureVerifier = installerSignatureVerifier;
+     }
+ 
+     public AppUpdateCheckResult? LastCheckResult { get; private set; }
+@@ -523,7 +523,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+         try
+         {
+             Directory.CreateDirectory(targetDirectory);
+-            if (await TryReuseVerifiedInstallerAsync(targetPath, expectedSha256, progress, cancellationToken).ConfigureAwait(false))
++            if (await TryReuseVerifiedInstallerAsync(targetPath, manifest.Version, expectedSha256, progress, cancellationToken).ConfigureAwait(false))
+             {
+                 return AppUpdateDownloadResult.Completed(targetPath);
+             }
+@@ -542,18 +542,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
+             }
+ 
+             cancellationToken.ThrowIfCancellationRequested();
+-            AuthenticodeVerificationResult sigResult = _installerSignatureVerifier(tempPath);
+-            if (!sigResult.IsTrustedOfficialRelease)
++            if (!await VerifyDownloadSourceAsync(tempPath, fileName, manifest.Version, expectedSha256,
++                    cancellationToken).ConfigureAwait(false))
+             {
+-                App.Log(
+-                    $"[Update] Downloaded installer failed Authenticode publisher verification: " +
+-                    $"status=0x{sigResult.WinTrustStatus:X8} hasValidSig={sigResult.HasAnyValidAuthenticodeSignature} " +
+-                    $"cn='{sigResult.SignerCommonName ?? "none"}' root='{sigResult.RootThumbprint ?? "none"}' " +
+-                    $"reason={sigResult.FailureReason}");
+                 TryDelete(tempPath);
+-                return AppUpdateDownloadResult.Failed(
+-                    AppUpdateDownloadFailureKind.SignatureInvalid,
+-                    sigResult.FailureReason);
++                return AppUpdateDownloadResult.Failed(AppUpdateDownloadFailureKind.SignatureInvalid,
++                    "This installer could not be verified against the DeskCue GitHub release.");
+             }
+ 
+             File.Move(tempPath, targetPath, overwrite: true);
+@@ -578,8 +572,20 @@ public sealed partial class AppUpdateService : IAppUpdateService
+         }
+     }
+ 
++    private async Task<bool> VerifyDownloadSourceAsync(string path, string assetName, string version,
++        string sha256, CancellationToken cancellationToken)
++    {
++        if (_installerSignatureVerifier is not null)
++            return _installerSignatureVerifier(path).IsTrustedOfficialRelease;
++
++        return DeskCueReleaseTrust.CheckLocalImage(path, sha256, out long size) &&
++            await DeskCueReleaseTrust.PublishedAsync(assetName, version, sha256, size, cancellationToken)
++                .ConfigureAwait(false);
++    }
++
+     private async Task<bool> TryReuseVerifiedInstallerAsync(
+         string targetPath,
++        string version,
+         string expectedSha256,
+         IProgress<AppUpdateDownloadProgress>? progress,
+         CancellationToken cancellationToken)
+@@ -608,17 +614,15 @@ public sealed partial class AppUpdateService : IAppUpdateService
+ 
+             if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+             {
+-                TryDelete(targetPath);
++                // Only replace the cache after a new download passes every check.
+                 return false;
+             }
+ 
+-            AuthenticodeVerificationResult sigResult = _installerSignatureVerifier(targetPath);
+-            if (!sigResult.IsTrustedOfficialRelease)
++            if (!await VerifyDownloadSourceAsync(targetPath, Path.GetFileName(targetPath), version,
++                    expectedSha256, cancellationToken).ConfigureAwait(false))
+             {
+-                App.Log(
+-                    $"[Update] Cached installer failed Authenticode verification; discarding cached installer: " +
+-                    $"status=0x{sigResult.WinTrustStatus:X8} reason={sigResult.FailureReason}");
+-                TryDelete(targetPath);
++                App.Log("[Update] Cached installer did not match the published DeskCue release.");
++                // Only replace the cache after a new download passes every check.
+                 return false;
+             }
+ 
+@@ -699,16 +703,18 @@ public sealed partial class AppUpdateService : IAppUpdateService
+                 "The downloaded installer is missing verified SHA-256 metadata. Please download the update again.");
+         }
+ 
+-        AuthenticodeVerificationResult sigResult = _installerSignatureVerifier(resolvedInstaller);
+-        if (!sigResult.IsTrustedOfficialRelease)
++        // The source was authenticated at download. Recheck the actual bytes
++        // here. The detached updater independently checks GitHub under a file lock.
++        bool unchanged = _installerSignatureVerifier is null
++            ? DeskCueReleaseTrust.CheckLocalImage(resolvedInstaller, download.Sha256, out _)
++            : _installerSignatureVerifier(resolvedInstaller).IsTrustedOfficialRelease;
++        if (!unchanged)
+         {
+-            App.Log(
+-                $"[Update] StartInstallerHelper refused: installer failed Authenticode publisher verification " +
+-                $"(status=0x{sigResult.WinTrustStatus:X8}, reason={sigResult.FailureReason}).");
++            App.Log("[Update] Refused an installer that failed release verification.");
+             TryDelete(resolvedInstaller);
+             ClearLastDownloadedInstaller();
+             return AppUpdateInstallResult.Failed(
+-                "The downloaded installer failed publisher signature verification. Please download the update again.");
++                "The installer failed release verification. Please download the update again.");
+         }
+ 
+         if (!IsRemoteVersionNewer(GetCurrentAppVersion(), download.Version) ||
+@@ -1022,9 +1028,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
+             !string.IsNullOrWhiteSpace(manifest.Version) &&
+             Uri.TryCreate(manifest.DownloadUrl, UriKind.Absolute, out Uri? downloadUri) &&
+             IsTrustedInstallerDownloadUri(downloadUri) &&
++            (IsInstallerAssetName(Path.GetFileName(downloadUri.LocalPath), "x64") ||
++             IsInstallerAssetName(Path.GetFileName(downloadUri.LocalPath), "arm64")) &&
+             (string.IsNullOrWhiteSpace(manifest.Arm64DownloadUrl) ||
+                 (Uri.TryCreate(manifest.Arm64DownloadUrl, UriKind.Absolute, out Uri? arm64Uri) &&
+-                    IsTrustedInstallerDownloadUri(arm64Uri)));
++                    IsTrustedInstallerDownloadUri(arm64Uri) &&
++                    IsInstallerAssetName(Path.GetFileName(arm64Uri.LocalPath), "arm64")));
+     }
+ 
+     /// <summary>
+@@ -1172,6 +1181,9 @@ public sealed partial class AppUpdateService : IAppUpdateService
+     /// the body locally for offline viewing. Used when no full manifest is
+     /// reachable or when the published manifest already moved on to a newer
+     /// version than the one that needs showing.
++    /// Known three-part releases predate the fork and keep their original
++    /// upstream notes source. This content-only choice never grants trust
++    /// to upstream installer downloads.
+     /// </summary>
+     public static AppUpdateManifest CreateReleaseNotesOnlyManifest(string version) =>
+         CreateReleaseNotesOnlyManifest(version, AppDistributionService.Current);
+@@ -1180,13 +1192,18 @@ public sealed partial class AppUpdateService : IAppUpdateService
+     {
+         ArgumentException.ThrowIfNullOrWhiteSpace(version);
+         bool isStore = distribution.IsMicrosoftStore || distribution.IsStorePackageIdentity;
++        string normalizedVersion = version.Trim();
++        bool isKnownUpstreamVersion =
++            Version.TryParse(normalizedVersion, out Version? releaseVersion) &&
++            releaseVersion.Revision < 0 &&
++            ReleaseNotesService.KnownReleaseVersions.Contains(normalizedVersion, StringComparer.Ordinal);
++        string repository = isKnownUpstreamVersion ? "Tianyu199509/DeskBox" : "CyberShadowX/DeskCue";
++
+         return new AppUpdateManifest
+         {
+             Channel = isStore ? "store" : "direct",
+-            Version = version.Trim(),
+-            ReleaseNotesUrl = isStore
+-                ? string.Empty
+-                : $"https://github.com/CyberShadowX/DeskCue/releases/tag/v{version.Trim()}",
++            Version = normalizedVersion,
++            ReleaseNotesUrl = isStore ? string.Empty : $"https://github.com/{repository}/releases/tag/{Uri.EscapeDataString($"v{normalizedVersion}")}",
+         };
+     }
+ 
+@@ -1198,16 +1215,13 @@ public sealed partial class AppUpdateService : IAppUpdateService
+     /// </summary>
+     private static bool IsTrustedInstallerDownloadUri(Uri uri)
+     {
+-        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
++        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
++            !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo) ||
++            uri.Query.Length != 0 || uri.Fragment.Length != 0)
+         {
+             return false;
+         }
+ 
+-        if (IsHostOrSubdomain(uri, "deskbox.fun"))
+-        {
+-            return true;
+-        }
+-
+         // GitHub hosts third-party repositories, so trusting the whole domain
+         // would let a tampered manifest point at any attacker repository with
+         // a matching hash. Only this project's own release downloads count;
+@@ -1216,16 +1230,10 @@ public sealed partial class AppUpdateService : IAppUpdateService
+         // which therefore must never be trusted as a manifest origin itself.
+         return string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
+             uri.AbsolutePath.StartsWith(
+-                "/Tianyu199509/DeskCue/releases/download/",
++                "/CyberShadowX/DeskCue/releases/download/",
+                 StringComparison.OrdinalIgnoreCase);
+     }
+ 
+-    private static bool IsHostOrSubdomain(Uri uri, string domain)
+-    {
+-        return uri.Host.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
+-            uri.Host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
+-    }
+-
+     internal static bool TrySelectInstallerForArchitecture(
+         AppUpdateManifest manifest,
+         string architectureSuffix)
+@@ -1522,15 +1530,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
+         }
+ 
+         string fileName = Path.GetFileName(uri.LocalPath);
+-        if (!fileName.StartsWith("DeskCue_Setup_", StringComparison.OrdinalIgnoreCase))
+-        {
+-            // Keep compatibility with a server endpoint that returns a
+-            // redirect or content-disposition filename instead of exposing
+-            // the final installer name in the URL.
+-            return true;
+-        }
+-
+-        return fileName.EndsWith($"_{architectureSuffix}.exe", StringComparison.OrdinalIgnoreCase);
++        return IsInstallerAssetName(fileName, architectureSuffix);
+     }
+ 
+     private static string ExtractSha256FromDigest(string? digest)
+diff --git a/src/DeskCue/Services/BackgroundUpdateCheckPolicy.cs b/src/DeskCue/Services/BackgroundUpdateCheckPolicy.cs
+index 572c8ee881bc3b17f03ffa9e2ed67bd7898137e0..eb1c027a0299935d491b335bfad05835979d606f 100644
+--- a/src/DeskCue/Services/BackgroundUpdateCheckPolicy.cs
++++ b/src/DeskCue/Services/BackgroundUpdateCheckPolicy.cs
+@@ -8,7 +8,7 @@ namespace DeskCue.Services;
+ /// verifiably up to date — waits a full day, while anything that left the
+ /// question open retries in two hours. Invalid manifests retry short too:
+ /// a partially deployed feed self-heals on the next attempt. The short
+-/// retry exists because deskbox.fun DNS blackouts on individual machines
++/// retry exists because GitHub DNS blackouts on individual machines
+ /// are a documented field reality, and a one-shot launch check that fails
+ /// used to silence updates for the whole process lifetime.
+ /// </summary>
+diff --git a/src/DeskCue/Services/ReleaseNotesService.cs b/src/DeskCue/Services/ReleaseNotesService.cs
+index 48bf686c5d61c3b9c20150b0eb2434f8c73af5a8..d8edbb9f982b18725026f275b7e39280bab2d404 100644
+--- a/src/DeskCue/Services/ReleaseNotesService.cs
++++ b/src/DeskCue/Services/ReleaseNotesService.cs
+@@ -25,6 +25,20 @@ public sealed partial class ReleaseNotesService
+     private readonly HttpClient _httpClient;
+     private readonly string _cacheRootPath;
+ 
++    static ReleaseNotesService()
++    {
++        KnownReleaseVersions = MergeKnownReleaseVersions(KnownReleaseVersions);
++    }
++
++    /// <summary>Retains published fork history when branding regenerates the current/upstream list.</summary>
++    internal static IReadOnlyList<string> MergeKnownReleaseVersions(
++        IEnumerable<string> currentAndUpstreamVersions) =>
++        currentAndUpstreamVersions
++            .Concat(["1.6.2.7", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3"])
++            .Distinct(StringComparer.Ordinal)
++            .OrderByDescending(version => version, CachedVersionComparer.Instance)
++            .ToArray();
++
+     public ReleaseNotesService(string? cacheRootPath = null, HttpClient? httpClient = null)
+     {
+         _cacheRootPath = string.IsNullOrWhiteSpace(cacheRootPath)
+diff --git a/src/DeskCue/Services/Updates/UpdateDownloadRoutes.cs b/src/DeskCue/Services/Updates/UpdateDownloadRoutes.cs
+index 6fa4194bc4351e1961cea7c16b6a018dca9ddfd7..6d12a20ab3cecbfd2a7c69de44510d45797b4d8f 100644
+--- a/src/DeskCue/Services/Updates/UpdateDownloadRoutes.cs
++++ b/src/DeskCue/Services/Updates/UpdateDownloadRoutes.cs
+@@ -25,16 +25,11 @@ internal static class UpdateDownloadRoutes
+         List<Uri> routes = [origin];
+         if (!china || origin.Scheme != "https" || origin.Host != "github.com" || !origin.IsDefaultPort ||
+             origin.UserInfo.Length != 0 || origin.Query.Length != 0 || origin.Fragment.Length != 0 ||
+-            !origin.AbsolutePath.StartsWith("/Tianyu199509/DeskCue/releases/download/", StringComparison.OrdinalIgnoreCase))
++            !origin.AbsolutePath.StartsWith("/CyberShadowX/DeskCue/releases/download/", StringComparison.OrdinalIgnoreCase))
+             return routes;
+ 
+-        string? officialUrl = architecture == "arm64" ? manifest.Arm64ChinaDownloadUrl : manifest.ChinaDownloadUrl;
+-        if (Uri.TryCreate(officialUrl, UriKind.Absolute, out var official) && official.Scheme == "https" &&
+-            official.UserInfo.Length == 0 && official.IsDefaultPort &&
+-            (official.Host == "deskbox.fun" || official.Host.EndsWith(".deskbox.fun", StringComparison.OrdinalIgnoreCase)) &&
+-            official.Segments.Last() == origin.Segments.Last())
+-            routes.Add(official);
+-
++        // Only mirror this fork's public GitHub asset. The upstream site's
++        // regional installers are a separate application with a different publisher.
+         foreach (string host in (IEnumerable<string>?)manifest.ChinaMirrorHosts ?? PublicHosts)
+         {
+             if (PublicHosts.Contains(host, StringComparer.Ordinal) && !routes.Any(route => route.Host == host))
+diff --git a/src/DeskCue/ViewModels/SettingsViewModel.AboutAndUpdates.cs b/src/DeskCue/ViewModels/SettingsViewModel.AboutAndUpdates.cs
+index 15f39db76646b5e5b3136512396c29bcce090d38..420ee505958640a61e7e3619b63cb21ab21a91a3 100644
+--- a/src/DeskCue/ViewModels/SettingsViewModel.AboutAndUpdates.cs
++++ b/src/DeskCue/ViewModels/SettingsViewModel.AboutAndUpdates.cs
+@@ -19,16 +19,16 @@ public partial class SettingsViewModel
+         : "Settings.About.Channel.Direct");
+     public string OfficialWebsiteDisplayText => OfficialWebsiteUrl.Replace("https://", string.Empty).TrimEnd('/');
+     public string OfficialWebsiteLink => OfficialWebsiteUrl;
+-    public string MicrosoftStoreLink => SupportBadgeStoreLinks.Web;
+-    public string MicrosoftStoreAppLink => SupportBadgeStoreLinks.App;
+-    public Visibility StoreSupportCardVisibility => IsDirectInstallerUpdateDelivery ? Visibility.Visible : Visibility.Collapsed;
++    public string MicrosoftStoreLink => MicrosoftStoreUrl;
++    public string MicrosoftStoreAppLink => MicrosoftStoreAppUrl;
++    public Visibility StoreSupportCardVisibility => Visibility.Collapsed;
+ 
+     /// <summary>
+     /// Donation QR assets ship only in Direct builds; Store policy forbids
+     /// payment QR codes in the package, so every surface that shows one must
+     /// collapse under the Store channel.
+     /// </summary>
+-    public Visibility DonationQrCodeVisibility => IsDirectInstallerUpdateDelivery ? Visibility.Visible : Visibility.Collapsed;
++    public Visibility DonationQrCodeVisibility => Visibility.Collapsed;
+     public string OpenSourceRepositoryDisplayText =>
+         _localizationService.Format(
+             "Settings.About.Developer",
+diff --git a/src/DeskCue/Views/SettingsWindow.StorageAndUpdates.cs b/src/DeskCue/Views/SettingsWindow.StorageAndUpdates.cs
+index 60ea7c0b6220c1ad2572b71c1baeeb950fb19f59..37469e88f12b25faa435a670c05601cad27e7a4b 100644
+--- a/src/DeskCue/Views/SettingsWindow.StorageAndUpdates.cs
++++ b/src/DeskCue/Views/SettingsWindow.StorageAndUpdates.cs
+@@ -446,7 +446,7 @@ public sealed partial class SettingsWindow
+ 
+     private void OpenPrivacyPolicyButton_Click(object sender, RoutedEventArgs e)
+     {
+-        Services.ShellLaunchService.FireAndForgetOpenPath("https://deskbox.fun/privacy/");
++        Services.ShellLaunchService.FireAndForgetOpenPath("https://github.com/CyberShadowX/DeskCue/blob/main/UPSTREAM.md#privacy-and-network-access");
+     }
+ 
+ #if DESKCUE_STORE
+@@ -512,7 +512,7 @@ public sealed partial class SettingsWindow
+ 
+     private async void OpenMicrosoftStoreButton_Click(object sender, RoutedEventArgs e)
+     {
+-        await LaunchMicrosoftStoreAsync(SettingsViewModel.SupportBadgeStoreLinks);
++        await LaunchMicrosoftStoreAsync((ViewModel.MicrosoftStoreAppLink, ViewModel.MicrosoftStoreLink));
+     }
+ 
+     private async Task LaunchMicrosoftStoreAsync((string App, string Web) links)
+@@ -898,7 +898,7 @@ public sealed partial class SettingsWindow
+         string TitleKey,
+         string BodyKey,
+         bool OfferManualDownload = true,
+-        bool OfferMicrosoftStoreSecondaryAction = false);
++        bool OfferSigningHelp = false);
+ 
+     internal static UpdateInstallResultDialogSpec ResolveUpdateInstallResultDialog(string? outcome)
+     {
+@@ -908,7 +908,7 @@ public sealed partial class SettingsWindow
+                 "Settings.Update.InstallCancelledTitle",
+                 "Settings.Update.InstallCancelledBody",
+                 OfferManualDownload: true,
+-                OfferMicrosoftStoreSecondaryAction: false);
++                OfferSigningHelp: false);
+         }
+ 
+         if (string.Equals(outcome, "blocked-by-policy", StringComparison.OrdinalIgnoreCase))
+@@ -917,7 +917,7 @@ public sealed partial class SettingsWindow
+                 "Settings.Update.InstallBlockedByPolicyTitle",
+                 "Settings.Update.InstallBlockedByPolicyBody",
+                 OfferManualDownload: true,
+-                OfferMicrosoftStoreSecondaryAction: true);
++                OfferSigningHelp: true);
+         }
+ 
+         string body = App.NormalizeUpdateInstallOutcome(outcome) switch
+@@ -942,8 +942,8 @@ public sealed partial class SettingsWindow
+         string primaryButtonText = spec.OfferManualDownload
+             ? ViewModel.UpdateFallbackActionText
+             : string.Empty;
+-        string secondaryButtonText = spec.OfferMicrosoftStoreSecondaryAction
+-            ? _localizationService.T("Settings.Dialog.SupportStoreButton")
++        string secondaryButtonText = spec.OfferSigningHelp
++            ? _localizationService.T("Settings.Update.SigningHelp")
+             : string.Empty;
+ 
+         // Queued from the updater process exit path, so it can land while a
+@@ -968,9 +968,9 @@ public sealed partial class SettingsWindow
+         {
+             OpenManualUpdateDownload();
+         }
+-        else if (choice == ContentDialogResult.Secondary && spec.OfferMicrosoftStoreSecondaryAction)
++        else if (choice == ContentDialogResult.Secondary && spec.OfferSigningHelp)
+         {
+-            await LaunchMicrosoftStoreAsync(SettingsViewModel.UpdatePolicyStoreLinks);
++            Services.ShellLaunchService.FireAndForgetOpenPath("https://github.com/CyberShadowX/DeskCue/blob/main/docs/code-signing.md");
+         }
+     }
+ 
+diff --git a/tests/DeskCue.Tests/AppUpdateManifestMalformedFeedTests.cs b/tests/DeskCue.Tests/AppUpdateManifestMalformedFeedTests.cs
+index 9d0daaf0c13f0990ac832cf18e1eef623ac43def..77c6b1601027bf6e6fcbc590ce74892613d72d37 100644
+--- a/tests/DeskCue.Tests/AppUpdateManifestMalformedFeedTests.cs
++++ b/tests/DeskCue.Tests/AppUpdateManifestMalformedFeedTests.cs
+@@ -14,7 +14,7 @@ namespace DeskCue.Tests;
+ /// </summary>
+ public sealed class AppUpdateManifestMalformedFeedTests : IDisposable
+ {
+-    private const string ManifestUrl = "https://deskbox.fun/update/pr-2-malformed-feed.json";
++    private const string ManifestUrl = "https://example.invalid/update/pr-2-malformed-feed.json";
+     private const string ReleaseNotesUrl =
+         "https://github.com/CyberShadowX/DeskCue/releases/tag/v1.7.0";
+ 
+@@ -61,7 +61,7 @@ public sealed class AppUpdateManifestMalformedFeedTests : IDisposable
+             {
+               "schemaVersion": 1,
+               "version": "1.7.0",
+-              "downloadUrl": "https://deskbox.fun/DeskBox_Setup_1.7.0_{{arch}}.exe",
++              "downloadUrl": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.7.0/DeskCue_Setup_1.7.0_{{arch}}.exe",
+               "sha256": "{{sha256}}",
+               "blockedVersions": {{blockedJson}},
+               "summary": {{summaryJson}},
+diff --git a/tests/DeskCue.Tests/AppUpdateServiceTests.cs b/tests/DeskCue.Tests/AppUpdateServiceTests.cs
+index 371e6e832b366e0ae694dd7a213b33d9ccd9e7e6..52015f4e30df89da627705d93492bb1a7b4ef8f9 100644
+--- a/tests/DeskCue.Tests/AppUpdateServiceTests.cs
++++ b/tests/DeskCue.Tests/AppUpdateServiceTests.cs
+@@ -2,6 +2,8 @@ using System.Net;
+ using System.Security.Cryptography;
+ using System.Runtime.InteropServices;
+ using System.Text;
++using System.Text.Json;
++using System.Text.Json.Serialization;
+ using DeskCue.Models;
+ using DeskCue.Platform;
+ using DeskCue.Services;
+@@ -21,6 +23,38 @@ public sealed class AppUpdateServiceTests : IDisposable
+             SignerCommonName: AuthenticodeTrustVerifier.ExpectedSignerCommonName,
+             RootThumbprint: "D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092",
+             FailureReason: string.Empty);
++    private const string ManifestFixtureJson = """
++        {
++          "ScHeMaVeRsIoN": "1",
++          "version": "1.2.2",
++          "downloadUrl": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_x64.exe",
++          "manualDownloadUrl": "https://pan.quark.cn/s/version-specific",
++          "sha256": "abc",
++          "SiZe": "1234",
++          "arm64DownloadUrl": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_arm64.exe",
++          "arm64Sha256": "abc",
++          "arm64Size": "1234",
++          "summary": { "zh-CN": "修复多屏定位" },
++          "futureManifestField": { "ignored": true }
++        }
++        """;
++
++    [Theory]
++    [InlineData("x64", "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_x64.exe")]
++    [InlineData("arm64", "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_arm64.exe")]
++    public void UpdateResponseFixtures_ContainMetadataForEachSupportedArchitecture(string architecture, string expectedUrl)
++    {
++        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
++        {
++            NumberHandling = JsonNumberHandling.AllowReadingFromString
++        };
++        var manifest = JsonSerializer.Deserialize<AppUpdateManifest>(ManifestFixtureJson, options)!;
++        Assert.True(AppUpdateService.TrySelectInstallerForArchitecture(manifest, architecture));
++        Assert.Equal(expectedUrl, manifest.DownloadUrl);
++        var download = CreateDownloadFixture("abc", 1234);
++        Assert.True(AppUpdateService.TrySelectInstallerForArchitecture(download, architecture));
++        Assert.Equal(expectedUrl, download.DownloadUrl);
++    }
+ 
+     [Fact]
+     public void InstallerAssetSelection_UsesTheCurrentProcessArchitecture()
+@@ -35,12 +69,12 @@ public sealed class AppUpdateServiceTests : IDisposable
+         Assert.False(AppUpdateService.IsInstallerAssetName("DeskCue_Setup_1.4.3_x64_Full.exe", "x64"));
+         Assert.False(AppUpdateService.IsInstallerAssetName("DeskCue_Setup_1.4.3_arm64_Full.exe", "arm64"));
+         Assert.True(AppUpdateService.IsInstallerDownloadCompatibleWithArchitecture(
+-            "https://deskbox.fun/DeskBox_Setup_1.2.4_arm64.exe",
++            "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_arm64.exe",
+             "arm64"));
+         Assert.False(AppUpdateService.IsInstallerDownloadCompatibleWithArchitecture(
+-            "https://deskbox.fun/DeskBox_Setup_1.2.4_x64.exe",
++            "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_x64.exe",
+             "arm64"));
+-        Assert.True(AppUpdateService.IsInstallerDownloadCompatibleWithArchitecture(
++        Assert.False(AppUpdateService.IsInstallerDownloadCompatibleWithArchitecture(
+             "https://example.com/download/latest",
+             "arm64"));
+         Assert.Equal(
+@@ -54,10 +88,10 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var manifest = new AppUpdateManifest
+         {
+             Version = "1.3.8",
+-            DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.3.8_x64.exe",
++            DownloadUrl = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.3.8/DeskCue_Setup_1.3.8_x64.exe",
+             Sha256 = new string('A', 64),
+             Size = 101,
+-            Arm64DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.3.8_arm64.exe",
++            Arm64DownloadUrl = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.3.8/DeskCue_Setup_1.3.8_arm64.exe",
+             Arm64Sha256 = new string('B', 64),
+             Arm64Size = 202
+         };
+@@ -74,10 +108,10 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var manifest = new AppUpdateManifest
+         {
+             Version = "1.3.8",
+-            DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.3.8_x64.exe",
++            DownloadUrl = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.3.8/DeskCue_Setup_1.3.8_x64.exe",
+             Sha256 = new string('A', 64),
+             Size = 101,
+-            Arm64DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.3.8_arm64.exe",
++            Arm64DownloadUrl = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.3.8/DeskCue_Setup_1.3.8_arm64.exe",
+             Arm64Sha256 = new string('B', 64),
+             Arm64Size = 202
+         };
+@@ -135,6 +169,9 @@ public sealed class AppUpdateServiceTests : IDisposable
+     [InlineData("1.6.3", "1.6.3.1", true)]
+     [InlineData("1.2.1", "1.2.0", false)]
+     [InlineData("1.2.1", "not-a-version", false)]
++    [InlineData("1.5.9.1", "v1.5.9.2", true)]
++    [InlineData("1.5.9.1", "v1.5.10.1", true)]
++    [InlineData("1.5.9.2", "1.5.9.1", false)]
+     public void IsRemoteVersionNewer_ComparesSemanticVersionPrefix(string currentVersion, string remoteVersion, bool expected)
+     {
+         Assert.Equal(expected, AppUpdateService.IsRemoteVersionNewer(currentVersion, remoteVersion));
+@@ -146,20 +183,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         using var httpClient = CreateHttpClient(_ => new HttpResponseMessage(HttpStatusCode.OK)
+         {
+             Content = new StringContent(
+-                """
+-                {
+-                  "ScHeMaVeRsIoN": "1",
+-                  "version": "1.2.2",
+-                  "downloadUrl": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskBox_Setup_1.2.2_x64.exe",
+-                  "manualDownloadUrl": "https://pan.quark.cn/s/version-specific",
+-                  "sha256": "abc",
+-                  "SiZe": "1234",
+-                  "summary": {
+-                    "zh-CN": "修复多屏定位"
+-                  },
+-                  "futureManifestField": { "ignored": true }
+-                }
+-                """,
++                ManifestFixtureJson,
+                 Encoding.UTF8,
+                 "application/json")
+         });
+@@ -199,7 +223,13 @@ public sealed class AppUpdateServiceTests : IDisposable
+                       "assets": [
+                         {
+                           "name": "DeskCue_Setup_1.2.4_x64.exe",
+-                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskBox_Setup_1.2.4_x64.exe",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_x64.exe",
++                          "size": 23423211,
++                          "digest": "sha256:8ecb3092ae5bd6883f8a75bbea03d9800251e0c23fdbe1bf4d91fd3a62565561"
++                        },
++                        {
++                          "name": "DeskCue_Setup_1.2.4_arm64.exe",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_arm64.exe",
+                           "size": 23423211,
+                           "digest": "sha256:8ecb3092ae5bd6883f8a75bbea03d9800251e0c23fdbe1bf4d91fd3a62565561"
+                         }
+@@ -222,7 +252,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         Assert.Equal(AppUpdateCheckStatus.UpdateAvailable, result.Status);
+         Assert.NotNull(result.Manifest);
+         Assert.Equal("1.2.4", result.Manifest.Version);
+-        Assert.Equal("https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskBox_Setup_1.2.4_x64.exe", result.Manifest.DownloadUrl);
++        Assert.Equal($"https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe", result.Manifest.DownloadUrl);
+         Assert.Equal("8ECB3092AE5BD6883F8A75BBEA03D9800251E0C23FDBE1BF4D91FD3A62565561", result.Manifest.Sha256);
+         Assert.Equal(23423211, result.Manifest.Size);
+         Assert.Equal("https://github.com/CyberShadowX/DeskCue/releases/tag/v1.2.4", result.Manifest.ReleaseNotesUrl);
+@@ -245,7 +275,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+                 return new HttpResponseMessage(HttpStatusCode.OK)
+                 {
+                     Content = new StringContent(
+-                        "8ECB3092AE5BD6883F8A75BBEA03D9800251E0C23FDBE1BF4D91FD3A62565561  DeskCue_Setup_1.2.4_x64.exe",
++                        $"8ECB3092AE5BD6883F8A75BBEA03D9800251E0C23FDBE1BF4D91FD3A62565561  DeskCue_Setup_1.2.4_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe",
+                         Encoding.UTF8,
+                         "text/plain")
+                 };
+@@ -261,12 +291,22 @@ public sealed class AppUpdateServiceTests : IDisposable
+                       "assets": [
+                         {
+                           "name": "DeskCue_Setup_1.2.4_x64.exe",
+-                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskBox_Setup_1.2.4_x64.exe",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_x64.exe",
+                           "size": 23423211
+                         },
+                         {
+                           "name": "DeskCue_Setup_1.2.4_x64.exe.sha256",
+-                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskBox_Setup_1.2.4_x64.exe.sha256",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_x64.exe.sha256",
++                          "size": 95
++                        },
++                        {
++                          "name": "DeskCue_Setup_1.2.4_arm64.exe",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_arm64.exe",
++                          "size": 23423211
++                        },
++                        {
++                          "name": "DeskCue_Setup_1.2.4_arm64.exe.sha256",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.4/DeskCue_Setup_1.2.4_arm64.exe.sha256",
+                           "size": 95
+                         }
+                       ]
+@@ -299,11 +339,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         });
+         var service = new AppUpdateService(httpClient, updateRootPath: _tempRoot);
+ 
+-        var result = await service.DownloadUpdateAsync(new AppUpdateManifest
+-        {
+-            Version = "1.2.2",
+-            DownloadUrl = "https://deskbox.fun/DeskBox_Setup_1.2.2_x64.exe"
+-        });
++        var result = await service.DownloadUpdateAsync(CreateDownloadFixture());
+ 
+         Assert.False(result.Success);
+         Assert.Equal(AppUpdateDownloadFailureKind.HashMissing, result.FailureKind);
+@@ -325,13 +361,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+             githubLatestReleaseApiUrl: null,
+             installerSignatureVerifier: TrustedSyntheticSignatureVerifier);
+ 
+-        var result = await service.DownloadUpdateAsync(new AppUpdateManifest
+-        {
+-            Version = "1.2.2",
+-            DownloadUrl = $"https://deskbox.fun/DeskBox_Setup_1.2.2_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe",
+-            Sha256 = sha256,
+-            Size = payload.Length
+-        });
++        var result = await service.DownloadUpdateAsync(CreateDownloadFixture(sha256, payload.Length));
+ 
+         Assert.True(result.Success, $"{result.FailureKind}: {result.ErrorMessage}");
+         Assert.True(File.Exists(result.FilePath));
+@@ -355,7 +385,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var result = await service.DownloadUpdateAsync(new AppUpdateManifest
+         {
+             Version = "1.2.2",
+-            DownloadUrl = $"https://deskbox.fun/DeskBox_Setup_1.2.2_{otherArchitecture}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_{otherArchitecture}.exe",
+             Sha256 = sha256,
+             Size = payload.Length
+         });
+@@ -378,7 +408,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var result = await service.DownloadUpdateAsync(new AppUpdateManifest
+         {
+             Version = "1.2.2",
+-            DownloadUrl = $"https://deskbox.fun/DeskBox_Setup_1.2.2_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe",
+             Sha256 = "00"
+         }, cancellationToken: cancellation.Token);
+ 
+@@ -435,7 +465,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         string notesOnlyJson =
+             """{"schemaVersion":1,"channel":"stable","version":"1.5.9","releaseNotesUrl":"https://github.com/CyberShadowX/DeskCue/releases/tag/v1.5.9"}""";
+         string installerOnlyJson =
+-            """{"schemaVersion":1,"channel":"stable","version":"1.5.9","downloadUrl":"https://deskbox.fun/DeskBox_Setup.exe","sha256":"aa"}""";
++            """{"schemaVersion":1,"channel":"stable","version":"1.5.9","downloadUrl":"https://github.com/CyberShadowX/DeskCue/releases/download/v1.5.9/DeskCue_Setup_1.5.9_x64.exe","sha256":"aa"}""";
+ 
+         var notesClient = CreateHttpClient(_ => new HttpResponseMessage(HttpStatusCode.OK)
+         {
+@@ -456,18 +486,75 @@ public sealed class AppUpdateServiceTests : IDisposable
+         Assert.Null(rejected);
+     }
+ 
+-    [Fact]
+-    public void ReleaseNotesOnlyManifest_PointsAtGitHubTagForExactVersion()
++    [Theory]
++    [InlineData("1.6.2")]
++    [InlineData("1.6.0")]
++    [InlineData("1.5.9")]
++    [InlineData("1.5.8")]
++    [InlineData("1.5.7")]
++    [InlineData("1.5.6")]
++    [InlineData("1.5.5")]
++    [InlineData("1.5.4")]
++    [InlineData("1.5.3")]
++    [InlineData("1.5.2")]
++    [InlineData("1.5.1")]
++    [InlineData("1.5.0")]
++    [InlineData("1.4.9")]
++    [InlineData("1.4.8")]
++    [InlineData("1.4.7")]
++    [InlineData("1.4.6")]
++    [InlineData("1.4.3")]
++    [InlineData("1.4.2")]
++    [InlineData("1.4.1")]
++    [InlineData("1.4.0")]
++    public void ReleaseNotesOnlyManifest_KnownUpstreamHistoryUsesReadOnlySource(string version)
+     {
+         var direct = new AppDistributionService(AppDistributionChannel.Direct, false, null);
+-        AppUpdateManifest manifest = AppUpdateService.CreateReleaseNotesOnlyManifest("1.5.9", direct);
++        AppUpdateManifest manifest = AppUpdateService.CreateReleaseNotesOnlyManifest(version, direct);
+ 
+-        Assert.Equal("1.5.9", manifest.Version);
++        Assert.Equal(version, manifest.Version);
+         Assert.Equal(
+-            "https://github.com/CyberShadowX/DeskCue/releases/tag/v1.5.9",
++            $"https://github.com/Tianyu199509/DeskBox/releases/tag/v{version}",
+             manifest.ReleaseNotesUrl);
+         Assert.True(AppUpdateManifest.IsSafeReleaseNotesUrl(manifest.ReleaseNotesUrl));
+         Assert.True(manifest.HasReleaseNotesOrUrl);
++        Assert.Empty(manifest.DownloadUrl);
++        Assert.Empty(manifest.Arm64DownloadUrl);
++        Assert.Empty(manifest.Sha256);
++        Assert.False(AppUpdateService.IsManifestUsable(manifest));
++    }
++
++    [Theory]
++    [InlineData("1.5.9.3")]
++    [InlineData("1.5.8.0")]
++    [InlineData("1.6.2.7")]
++    [InlineData("1.4.4")]
++    [InlineData("1.4.5")]
++    [InlineData("1.5.8-rc1")]
++    public void ReleaseNotesOnlyManifest_DeskCueAndUnknownVersionsStayOnFork(string version)
++    {
++        AppUpdateManifest manifest = AppUpdateService.CreateReleaseNotesOnlyManifest(version);
++
++        Assert.Equal(version, manifest.Version);
++        Assert.Equal(
++            $"https://github.com/CyberShadowX/DeskCue/releases/tag/v{version}",
++            manifest.ReleaseNotesUrl);
++        Assert.False(AppUpdateService.IsManifestUsable(manifest));
++    }
++
++    [Theory]
++    [InlineData("1.5.8/../../latest", "v1.5.8%2F..%2F..%2Flatest")]
++    [InlineData("1.5.8?download=1#latest", "v1.5.8%3Fdownload%3D1%23latest")]
++    public void ReleaseNotesOnlyManifest_MalformedVersionsCannotChangeForkTagPath(string version, string tag)
++    {
++        AppUpdateManifest manifest = AppUpdateService.CreateReleaseNotesOnlyManifest(version);
++
++        Assert.Equal(
++            $"https://github.com/CyberShadowX/DeskCue/releases/tag/{tag}",
++            manifest.ReleaseNotesUrl);
++        var uri = new Uri(manifest.ReleaseNotesUrl);
++        Assert.Empty(uri.Query);
++        Assert.Empty(uri.Fragment);
+         Assert.False(AppUpdateService.IsManifestUsable(manifest));
+     }
+ 
+@@ -479,9 +566,9 @@ public sealed class AppUpdateServiceTests : IDisposable
+         AppDistributionChannel channel, string? packageName, bool store)
+     {
+         var distribution = new AppDistributionService(channel, packageName is not null, packageName);
+-        var manifest = AppUpdateService.CreateReleaseNotesOnlyManifest("1.6.3", distribution);
++        var manifest = AppUpdateService.CreateReleaseNotesOnlyManifest("1.6.2.7", distribution);
+         Assert.Equal(store ? "store" : "direct", manifest.Channel);
+-        Assert.Equal(store ? "" : "https://github.com/CyberShadowX/DeskCue/releases/tag/v1.6.3", manifest.ReleaseNotesUrl);
++        Assert.Equal(store ? "" : "https://github.com/CyberShadowX/DeskCue/releases/tag/v1.6.2.7", manifest.ReleaseNotesUrl);
+     }
+ 
+     public void Dispose()
+@@ -492,6 +579,17 @@ public sealed class AppUpdateServiceTests : IDisposable
+         }
+     }
+ 
++    private static AppUpdateManifest CreateDownloadFixture(string sha256 = "", long size = 0) => new()
++    {
++        Version = "1.2.2",
++        DownloadUrl = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_x64.exe",
++        Sha256 = sha256,
++        Size = size,
++        Arm64DownloadUrl = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.2.2/DeskCue_Setup_1.2.2_arm64.exe",
++        Arm64Sha256 = sha256,
++        Arm64Size = size
++    };
++
+     private static HttpClient CreateHttpClient(Func<HttpRequestMessage, HttpResponseMessage> handler)
+     {
+         return new HttpClient(new StubHttpMessageHandler(handler));
+@@ -513,9 +611,10 @@ public sealed class AppUpdateServiceTests : IDisposable
+     }
+ 
+     [Theory]
+-    [InlineData("https://deskbox.fun/update/DeskBox_Setup.exe", true)]
+-    [InlineData("https://cdn.deskbox.fun/DeskBox_Setup.exe", true)]
+-    [InlineData("https://github.com/CyberShadowX/DeskCue/releases/download/v1.5.2/DeskBox_Setup.exe", true)]
++    [InlineData("https://deskbox.fun/update/DeskBox_Setup.exe", false)]
++    [InlineData("https://cdn.deskbox.fun/DeskBox_Setup.exe", false)]
++    [InlineData("https://github.com/CyberShadowX/DeskCue/releases/download/v1.5.2/DeskCue_Setup_1.5.2_x64.exe", true)]
++    [InlineData("https://github.com/Tianyu199509/DeskBox/releases/download/v1.5.8/DeskCue_Setup_1.5.8_x64.exe", false)]
+     [InlineData("http://deskbox.fun/update/DeskBox_Setup.exe", false)]
+     [InlineData("https://evil.example.com/DeskBox_Setup.exe", false)]
+     [InlineData("https://deskbox.fun.evil.example.com/DeskBox_Setup.exe", false)]
+@@ -542,8 +641,8 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var manifest = new AppUpdateManifest
+         {
+             Version = "1.5.2.0",
+-            DownloadUrl = "https://deskbox.fun/update/DeskBox_Setup_x64.exe",
+-            Arm64DownloadUrl = "http://evil.example.com/DeskBox_Setup_arm64.exe"
++            DownloadUrl = "https://github.com/CyberShadowX/DeskCue/releases/download/v1.5.2.0/DeskCue_Setup_1.5.2.0_x64.exe",
++            Arm64DownloadUrl = "http://evil.example.com/DeskCue_Setup_arm64.exe"
+         };
+ 
+         Assert.False(AppUpdateService.IsManifestUsable(manifest));
+@@ -655,7 +754,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+                       "publicVersion": "1.5.2",
+                       "pushPaused": true,
+                       "serverControlled": true,
+-                      "downloadUrl": "https://deskbox.fun/update/DeskBox_Setup_1.5.2_{{arch}}.exe",
++                      "downloadUrl": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.5.2/DeskCue_Setup_1.5.2_{{arch}}.exe",
+                       "sha256": "8ECB3092AE5BD6883F8A75BBEA03D9800251E0C23FDBE1BF4D91FD3A62565561",
+                       "size": 1024
+                     }
+@@ -711,7 +810,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+                           "channel": "stable",
+                           "version": "1.5.2",
+                           "blockedVersions": ["1.6.0"],
+-                          "downloadUrl": "https://deskbox.fun/update/DeskBox_Setup_1.5.2_{{arch}}.exe",
++                          "downloadUrl": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.5.2/DeskCue_Setup_1.5.2_{{arch}}.exe",
+                           "sha256": "{{sha256}}",
+                           "size": {{installerBytes.Length}}
+                         }
+@@ -731,7 +830,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+                       "assets": [
+                         {
+                           "name": "DeskCue_Setup_1.6.0_{{arch}}.exe",
+-                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.0/DeskBox_Setup_1.6.0_{{arch}}.exe",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.0/DeskCue_Setup_1.6.0_{{arch}}.exe",
+                           "size": {{installerBytes.Length}},
+                           "digest": "sha256:{{sha256}}"
+                         }
+@@ -755,7 +854,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var preDownload = await service.DownloadUpdateAsync(new AppUpdateManifest
+         {
+             Version = "1.6.0",
+-            DownloadUrl = $"https://deskbox.fun/update/DeskBox_Setup_1.6.0_{arch}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.0/DeskCue_Setup_1.6.0_{arch}.exe",
+             Sha256 = sha256,
+             Size = installerBytes.Length
+         });
+@@ -863,7 +962,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         {
+             SchemaVersion = 1,
+             Version = "1.6.1",
+-            DownloadUrl = $"https://deskbox.fun/update/{fileName}",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.1/{fileName}",
+             Sha256 = sha256,
+             Size = installerBytes.Length
+         };
+@@ -986,7 +1085,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+                 var manifest = new AppUpdateManifest
+                 {
+                     Version = $"1.6.{iteration}",
+-                    DownloadUrl = $"https://deskbox.fun/update/DeskBox_Setup_1.6.{iteration}_{arch}.exe",
++                    DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.{iteration}/DeskCue_Setup_1.6.{iteration}_{arch}.exe",
+                     Sha256 = sha256,
+                     Size = payload.Length
+                 };
+@@ -1060,7 +1159,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var manifest = new DeskCue.Models.AppUpdateManifest
+         {
+             Version = "1.6.3",
+-            DownloadUrl = $"https://deskbox.fun/update/DeskBox_Setup_1.6.3_{arch}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.3/DeskCue_Setup_1.6.3_{arch}.exe",
+             Sha256 = sha256,
+             Size = payload.Length
+         };
+@@ -1091,7 +1190,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         AppUpdateDownloadResult result = await service.DownloadUpdateAsync(new AppUpdateManifest
+         {
+             Version = "1.6.3",
+-            DownloadUrl = $"https://deskbox.fun/update/DeskBox_Setup_1.6.3_{arch}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.3/DeskCue_Setup_1.6.3_{arch}.exe",
+             Sha256 = sha256,
+             Size = unsignedPayload.Length
+         });
+@@ -1139,7 +1238,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         {
+             SchemaVersion = 1,
+             Version = "1.6.3",
+-            DownloadUrl = $"https://deskbox.fun/update/{fileName}",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.3/{fileName}",
+             Sha256 = sha256,
+             Size = payload.Length
+         });
+@@ -1154,7 +1253,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+     {
+         byte[] bytes = "initial payload"u8.ToArray();
+         string hash = Convert.ToHexString(SHA256.HashData(bytes));
+-        string url = $"https://deskbox.fun/update/DeskBox_Setup_1.6.4_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe";
++        string url = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.4/DeskCue_Setup_1.6.4_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe";
+         using var http = CreateHttpClient(request => new HttpResponseMessage(HttpStatusCode.OK)
+         {
+             Content = request.RequestUri!.AbsolutePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+@@ -1188,7 +1287,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         var offer = new AppUpdateManifest
+         {
+             SchemaVersion = 1, Version = "1.0.0",
+-            DownloadUrl = $"https://deskbox.fun/update/DeskBox_Setup_1.0.0_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.0.0/DeskCue_Setup_1.0.0_{AppUpdateService.CurrentInstallerArchitectureSuffix}.exe",
+             Sha256 = Convert.ToHexString(SHA256.HashData(bytes)),
+             Size = bytes.Length
+         };
+@@ -1235,7 +1334,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         {
+             SchemaVersion = 1,
+             Version = "1.6.3",
+-            DownloadUrl = $"https://deskbox.fun/update/DeskBox_Setup_1.6.3_{arch}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.3/DeskCue_Setup_1.6.3_{arch}.exe",
+             Sha256 = sha256,
+             Size = payload.Length
+         });
+@@ -1280,12 +1379,12 @@ public sealed class AppUpdateServiceTests : IDisposable
+                       "assets": [
+                         {
+                           "name": "DeskCue_Setup_1.6.3_{{arch}}.exe",
+-                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.3/DeskBox_Setup_1.6.3_{{arch}}.exe",
++                          "browser_download_url": "https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.3/DeskCue_Setup_1.6.3_{{arch}}.exe",
+                           "size": 1024
+                         },
+                         {
+                           "name": "DeskCue_Setup_1.6.3_{{arch}}.exe.sha256",
+-                          "browser_download_url": "https://evil.example.com/DeskBox_Setup_1.6.3_{{arch}}.exe.sha256",
++                          "browser_download_url": "https://evil.example.com/DeskCue_Setup_1.6.3_{{arch}}.exe.sha256",
+                           "size": 95
+                         }
+                       ]
+@@ -1372,7 +1471,7 @@ public sealed class AppUpdateServiceTests : IDisposable
+         return new AppUpdateManifest
+         {
+             Version = "1.6.2",
+-            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.2/DeskBox_Setup_1.6.2_{arch}.exe",
++            DownloadUrl = $"https://github.com/CyberShadowX/DeskCue/releases/download/v1.6.2/DeskCue_Setup_1.6.2_{arch}.exe",
+             Size = bytes.Length,
+             Sha256 = Convert.ToHexString(SHA256.HashData(bytes))
+         };
+@@ -1471,13 +1570,13 @@ public sealed class AppUpdateServiceTests : IDisposable
+     }
+ 
+     [Fact]
+-    public void FeedCanOrderOrDisablePublicRoutesAndDeclareAnArchitectureSpecificOfficialCopy()
++    public void FeedCanOrderOrDisablePublicRoutesButCannotSelectUpstreamBinaries()
+     {
+         var manifest = CreateRoutedManifest([1]);
+         var origin = new Uri(manifest.DownloadUrl);
+         manifest.Arm64ChinaDownloadUrl = "https://cn.deskbox.fun/releases/" + origin.Segments.Last();
+         manifest.ChinaMirrorHosts = ["unknown.example", "ghfast.top", "ghfast.top", "gh-proxy.org"];
+-        Assert.Equal(new[] { "github.com", "cn.deskbox.fun", "ghfast.top", "gh-proxy.org" },
++        Assert.Equal(new[] { "github.com", "ghfast.top", "gh-proxy.org" },
+             UpdateDownloadRoutes.ForInstaller(manifest, origin, true, "arm64").Select(route => route.Host));
+         manifest.ChinaMirrorHosts.Clear();
+         Assert.Equal(new[] { origin }, UpdateDownloadRoutes.ForInstaller(manifest, origin, true, "x64"));
+diff --git a/tests/DeskCue.Tests/AuthenticodeTrustVerifierTests.cs b/tests/DeskCue.Tests/AuthenticodeTrustVerifierTests.cs
+index 26f1577feeacc381a3bee0c48631d9a434301e54..a066f006725e01fa4ea47cea5e3bf95ea8d450a8 100644
+--- a/tests/DeskCue.Tests/AuthenticodeTrustVerifierTests.cs
++++ b/tests/DeskCue.Tests/AuthenticodeTrustVerifierTests.cs
+@@ -75,7 +75,7 @@ public sealed class AuthenticodeTrustVerifierTests : IDisposable
+ 
+         // 1) Official-shaped subject RDN + Code Signing EKU:
+         var officialSubjectRequest = new CertificateRequest(
+-            "CN=Tianyu Zhu, O=Tianyu Zhu, L=Wuhan, S=Hubei, C=CN",
++            "CN=CyberShadowX, O=CyberShadowX, C=CN",
+             rsa,
+             HashAlgorithmName.SHA256,
+             RSASignaturePadding.Pkcs1);
+@@ -87,7 +87,7 @@ public sealed class AuthenticodeTrustVerifierTests : IDisposable
+             DateTimeOffset.UtcNow.AddMinutes(-5),
+             DateTimeOffset.UtcNow.AddDays(1));
+ 
+-        Assert.Equal("Tianyu Zhu", AuthenticodeTrustVerifier.ReadSubjectRdnAttribute(codeSigningCert.Handle, "2.5.4.3\0"u8));
++        Assert.Equal("CyberShadowX", AuthenticodeTrustVerifier.ReadSubjectRdnAttribute(codeSigningCert.Handle, "2.5.4.3\0"u8));
+         Assert.Equal("CN", AuthenticodeTrustVerifier.ReadSubjectRdnAttribute(codeSigningCert.Handle, "2.5.4.6\0"u8));
+         Assert.True(AuthenticodeTrustVerifier.CertificateHasExtendedKeyUsage(
+             codeSigningCert.Handle,
+@@ -98,9 +98,9 @@ public sealed class AuthenticodeTrustVerifierTests : IDisposable
+         Assert.Equal(expectedSpkiSha256, AuthenticodeTrustVerifier.ComputeCertificateSpkiSha256Hex(codeSigningCert.Handle));
+         Assert.Equal(codeSigningCert.Thumbprint, AuthenticodeTrustVerifier.ComputeCertificateSha1Hex(codeSigningCert.Handle));
+ 
+-        // 2) Spoofed O=Tianyu Zhu with CN=Attacker must NOT match CN=="Tianyu Zhu":
++        // 2) Spoofed O=CyberShadowX with CN=Attacker must NOT match CN=="CyberShadowX":
+         var spoofedOrgRequest = new CertificateRequest(
+-            "CN=Someone Else, O=Tianyu Zhu, C=CN",
++            "CN=Someone Else, O=CyberShadowX, C=CN",
+             rsa,
+             HashAlgorithmName.SHA256,
+             RSASignaturePadding.Pkcs1);
+@@ -115,7 +115,7 @@ public sealed class AuthenticodeTrustVerifierTests : IDisposable
+ 
+         // 3) TLS Server Auth EKU without Code Signing EKU must be rejected:
+         var tlsOnlyRequest = new CertificateRequest(
+-            "CN=Tianyu Zhu, C=CN",
++            "CN=CyberShadowX, C=CN",
+             rsa,
+             HashAlgorithmName.SHA256,
+             RSASignaturePadding.Pkcs1);
+@@ -140,7 +140,7 @@ public sealed class AuthenticodeTrustVerifierTests : IDisposable
+             WinTrustStatus: 0,
+             HasCodeSigningEku: true,
+             IsTestRoot: false,
+-            SignerCommonName: "Tianyu Zhu",
++            SignerCommonName: "CyberShadowX",
+             SignerCountry: "CN",
+             RootThumbprintSha1: "D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092",
+             RootSpkiSha256: "6B3B57E9EC88D1BB3D01637FF33C7698B3C9758255E9F01EA9178F3E7F3B2B52");
+@@ -148,7 +148,7 @@ public sealed class AuthenticodeTrustVerifierTests : IDisposable
+         AuthenticodeVerificationResult accepted = AuthenticodeTrustVerifier.EvaluatePolicy(in officialInspection);
+         Assert.True(accepted.IsTrustedOfficialRelease);
+         Assert.True(accepted.HasAnyValidAuthenticodeSignature);
+-        Assert.Equal("Tianyu Zhu", accepted.SignerCommonName);
++        Assert.Equal("CyberShadowX", accepted.SignerCommonName);
+         Assert.Equal("D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092", accepted.RootThumbprint);
+ 
+         // Self-signed untrusted root rejected by WinVerifyTrust:
+diff --git a/tests/DeskCue.Tests/DeskCueUpdaterTests.cs b/tests/DeskCue.Tests/DeskCueUpdaterTests.cs
+index 3c7d6c1be2909c970759b0b646e6b23825dd4bd0..ed4d356e3318e09a4287c310ec4af0f5c70b5157 100644
+--- a/tests/DeskCue.Tests/DeskCueUpdaterTests.cs
++++ b/tests/DeskCue.Tests/DeskCueUpdaterTests.cs
+@@ -272,25 +272,25 @@ public sealed class DeskCueUpdaterTests
+         Assert.Equal("Settings.Update.InstallBlockedByPolicyTitle", policySpec.TitleKey);
+         Assert.Equal("Settings.Update.InstallBlockedByPolicyBody", policySpec.BodyKey);
+         Assert.True(policySpec.OfferManualDownload);
+-        Assert.True(policySpec.OfferMicrosoftStoreSecondaryAction);
++        Assert.True(policySpec.OfferSigningHelp);
+ 
+         var cancelledSpec = DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog("cancelled");
+         Assert.Equal("Settings.Update.InstallCancelledTitle", cancelledSpec.TitleKey);
+         Assert.Equal("Settings.Update.InstallCancelledBody", cancelledSpec.BodyKey);
+         Assert.True(cancelledSpec.OfferManualDownload);
+-        Assert.False(cancelledSpec.OfferMicrosoftStoreSecondaryAction);
++        Assert.False(cancelledSpec.OfferSigningHelp);
+ 
+         var mismatchSpec = DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog("path-mismatch");
+         Assert.Equal("Settings.Update.InstallFailedTitle", mismatchSpec.TitleKey);
+         Assert.Equal("Settings.Update.InstallPathMismatchBody", mismatchSpec.BodyKey);
+         Assert.True(mismatchSpec.OfferManualDownload);
+-        Assert.False(mismatchSpec.OfferMicrosoftStoreSecondaryAction);
++        Assert.False(mismatchSpec.OfferSigningHelp);
+ 
+         var failedSpec = DeskCue.Views.SettingsWindow.ResolveUpdateInstallResultDialog("failed");
+         Assert.Equal("Settings.Update.InstallFailedTitle", failedSpec.TitleKey);
+         Assert.Equal("Settings.Update.InstallFailedBody", failedSpec.BodyKey);
+         Assert.True(failedSpec.OfferManualDownload);
+-        Assert.False(failedSpec.OfferMicrosoftStoreSecondaryAction);
++        Assert.False(failedSpec.OfferSigningHelp);
+     }
+ 
+     [Fact]
+@@ -327,7 +327,7 @@ public sealed class DeskCueUpdaterTests
+                     IsTrustedOfficialRelease: true,
+                     HasAnyValidAuthenticodeSignature: true,
+                     WinTrustStatus: 0,
+-                    SignerCommonName: "Tianyu Zhu",
++                    SignerCommonName: "CyberShadowX",
+                     RootThumbprint: "D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092",
+                     FailureReason: string.Empty);
+ 
+diff --git a/tests/DeskCue.Tests/ReleaseNotesKnownVersionsTests.cs b/tests/DeskCue.Tests/ReleaseNotesKnownVersionsTests.cs
+index 8509819a019d5d2174c6e662a01ee37c405f445d..58265c9a1de2bd2a86a676cbca086199470be68a 100644
+--- a/tests/DeskCue.Tests/ReleaseNotesKnownVersionsTests.cs
++++ b/tests/DeskCue.Tests/ReleaseNotesKnownVersionsTests.cs
+@@ -37,6 +37,53 @@ public sealed class ReleaseNotesKnownVersionsTests
+         Assert.Contains("1.4.0", ReleaseNotesService.KnownReleaseVersions);
+     }
+ 
++    [Fact]
++    public void KnownReleaseVersions_KeepPublishedDeskCueHistoryWithCurrentRelease()
++    {
++        var versions = ReleaseNotesService.KnownReleaseVersions;
++        string current = AppUpdateService.GetCurrentAppVersion();
++
++        Assert.Equal(current, versions[0]);
++        Assert.Contains("1.6.3.7", versions);
++        Assert.Contains("1.6.2.7", versions);
++        Assert.Equal(
++            ["1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3"],
++            versions.Where(version => version is "1.5.9.7" or "1.5.9.6" or "1.5.9.5" or "1.5.9.4" or "1.5.9.3"));
++    }
++
++    [Fact]
++    public void MergeKnownReleaseVersions_PreservesHistoryForFutureCurrentAndUpstreamRelease()
++    {
++        IReadOnlyList<string> versions = ReleaseNotesService.MergeKnownReleaseVersions(
++            ["1.5.10", "1.5.10.1", "1.4.0", "1.5.10.1"]);
++
++        Assert.Equal(
++            ["1.6.2.7", "1.5.10.1", "1.5.10", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.4.0"],
++            versions);
++    }
++
++    [Fact]
++    public void MergeKnownReleaseVersions_FutureRevisionRetainsForkHistoryWithoutCache()
++    {
++        IReadOnlyList<string> versions = ReleaseNotesService.MergeKnownReleaseVersions(
++            ["1.6.2.8", "1.5.9", "1.6.2.8"]);
++
++        Assert.Equal(
++            ["1.6.2.8", "1.6.2.7", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.5.9"],
++            versions);
++    }
++
++    [Fact]
++    public void MergeKnownReleaseVersions_CurrentRevisionIsDeduplicatedAgainstForkHistory()
++    {
++        IReadOnlyList<string> versions = ReleaseNotesService.MergeKnownReleaseVersions(
++            ["1.6.2.7", "1.5.9", "1.6.2.7"]);
++
++        Assert.Equal(
++            ["1.6.2.7", "1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3", "1.5.9"],
++            versions);
++    }
++
+     [Fact]
+     public void KnownReleaseVersions_NewestMatchesCurrentRelease()
+     {
+diff --git a/tests/DeskCue.Tests/ReleaseNotesTests.cs b/tests/DeskCue.Tests/ReleaseNotesTests.cs
+index 0dac191a9d797689b646cc6e8dd9d5a7922263a8..f85a7c6056f2b4c26faf9bea69909cac393a5ff8 100644
+--- a/tests/DeskCue.Tests/ReleaseNotesTests.cs
++++ b/tests/DeskCue.Tests/ReleaseNotesTests.cs
+@@ -155,6 +155,73 @@ public sealed class ReleaseNotesTests : IDisposable
+         Assert.Equal("## Latest\n- Fixed update content", result.Content);
+     }
+ 
++    [Fact]
++    public async Task ReleaseNotesService_SelectedUpstreamHistoryLoadsApiBodyAndPersistsForOfflineViewing()
++    {
++        const string notes = "## DeskBox v1.5.8\n- Historical upstream release";
++        using var onlineClient = new HttpClient(new StubHttpMessageHandler(request =>
++        {
++            if (request.RequestUri?.AbsoluteUri !=
++                "https://api.github.com/repos/Tianyu199509/DeskBox/releases/tags/v1.5.8")
++            {
++                return new HttpResponseMessage(HttpStatusCode.NotFound);
++            }
++
++            return new HttpResponseMessage(HttpStatusCode.OK)
++            {
++                Content = new StringContent(
++                    JsonSerializer.Serialize(new { tag_name = "v1.5.8", body = notes }),
++                    Encoding.UTF8,
++                    "application/json")
++            };
++        }));
++        var onlineService = new ReleaseNotesService(_cacheRoot, onlineClient);
++
++        ReleaseNotesLoadResult online = await onlineService.LoadAsync(
++            AppUpdateService.CreateReleaseNotesOnlyManifest("1.5.8"));
++
++        Assert.Equal(notes, online.Content);
++        Assert.False(online.IsFromCache);
++        Assert.Null(online.ErrorMessage);
++        Assert.Equal(notes, await File.ReadAllTextAsync(Path.Combine(_cacheRoot, "1.5.8.all.md")));
++
++        using var offlineClient = new HttpClient(new StubHttpMessageHandler(_ =>
++            throw new HttpRequestException("Offline")));
++        var offlineService = new ReleaseNotesService(_cacheRoot, offlineClient);
++
++        ReleaseNotesLoadResult offline = await offlineService.LoadAsync(
++            AppUpdateService.CreateReleaseNotesOnlyManifest("1.5.8"));
++
++        Assert.Equal(notes, offline.Content);
++        Assert.True(offline.IsFromCache);
++        Assert.Null(offline.ErrorMessage);
++        Assert.Contains("1.5.8", offlineService.GetCachedVersions());
++    }
++
++    [Fact]
++    public async Task ReleaseNotesService_SelectedDeskCueVersionLoadsOwnGitHubApiBody()
++    {
++        using var httpClient = new HttpClient(new StubHttpMessageHandler(request =>
++            request.RequestUri?.AbsoluteUri ==
++                "https://api.github.com/repos/CyberShadowX/DeskCue/releases/tags/v1.5.9.3"
++                ? new HttpResponseMessage(HttpStatusCode.OK)
++                {
++                    Content = new StringContent(
++                        """{"tag_name":"v1.5.9.3","body":"## DeskCue release"}""",
++                        Encoding.UTF8,
++                        "application/json")
++                }
++                : new HttpResponseMessage(HttpStatusCode.NotFound)));
++        var service = new ReleaseNotesService(_cacheRoot, httpClient);
++
++        ReleaseNotesLoadResult result = await service.LoadAsync(
++            AppUpdateService.CreateReleaseNotesOnlyManifest("1.5.9.3"));
++
++        Assert.Equal("## DeskCue release", result.Content);
++        Assert.False(result.IsFromCache);
++        Assert.Null(result.ErrorMessage);
++    }
++
+     public void Dispose()
+     {
+         try

@@ -20,6 +20,13 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+if __package__:
+    from . import fork_replay
+else:
+    import fork_replay
+
+DeliveryError = fork_replay.DeliveryError
+ReplayConflict = fork_replay.ReplayConflict
 
 OWN_REPOSITORY = "CyberShadowX/DeskCue"
 UPSTREAM_REPOSITORY = "Tianyu199509/DeskBox"
@@ -39,8 +46,7 @@ PROVENANCE_KEYS = ("repository", "upstreamRepository", "upstreamRef", "upstreamC
                    "upstreamVersion", "brandingRevision", "sourceCommit", "version", "forkPatches")
 
 
-class DeliveryError(RuntimeError):
-    """A failed delivery gate; never recover by overwriting a release or source."""
+SOURCE_EOL = ("-c", "core.autocrlf=false", "-c", "core.eol=lf")
 
 
 def git(root, *args, data=None, env=None):
@@ -508,6 +514,75 @@ def bundle_candidate(root, commit, destination):
         git(bare, "-c", "pack.threads=1", "-c", "pack.window=0", "bundle", "create", str(destination), CANDIDATE_REF)
 
 
+def write_overlay(destination, relative, data):
+    target = destination / safe_relative(relative)
+    if any(is_link(parent) for parent in (target, *target.parents)):
+        raise DeliveryError("Overlay target traverses a symlink.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+
+
+def previous_versions(config, target):
+    # A newer upstream is considered only after detect verified publication
+    # of the current source. Never promote an unshipped pending revision here.
+    previous = config.get("previousVersions", [])
+    if not isinstance(previous, list):
+        raise DeliveryError("Invalid published version history.")
+    versions = {name: version_parts(name, 4) for name in previous + [config["productVersion"]]}
+    current = version_parts(target, 4)
+    return sorted((v for v, parts in versions.items() if parts < current), key=versions.get, reverse=True)
+
+
+def staged_tree(destination):
+    git(destination, *SOURCE_EOL, "add", "--all")
+    return git_text(destination, "write-tree")
+
+
+def run_brand(recipe, destination, configuration, brand_runner):
+    command = [sys.executable, str(recipe), "--root", str(destination), "--config", str(configuration)]
+    if brand_runner:
+        brand_runner(command)
+    else:
+        result = subprocess.run(command, capture_output=True)
+        if result.returncode:
+            # Show repository-relative contract failures in Actions without logging arbitrary child output.
+            reason = result.stderr.decode("utf-8", errors="replace").strip().removeprefix("branding error: ")
+            contract_error = re.fullmatch(r"(?:missing critical upstream anchor|missing or ambiguous [a-z ]+ anchor|"
+                                          r"unexpected project version override|unsupported project version declaration|"
+                                          r"all four project version properties|project version in |invalid project XML in )"
+                                          r"[a-zA-Z0-9 ./:_-]{0,220}", reason)
+            detail = f": {reason}" if contract_error else ""
+            raise DeliveryError(f"Branding recipe failed (exit {result.returncode}){detail}.")
+
+
+def patch_baseline(root, manifest, config, incoming, recipe, output_dir, brand_runner):
+    """Rebuild the pinned merge base on a fresh runner, using only the trusted recipe."""
+    pin = manifest["base"]
+    if set(pin) != {"upstreamCommit", "upstreamVersion", "brandingRevision", "previousVersions"}:
+        raise DeliveryError("Invalid fork patch base.")
+    source, version = pin["upstreamCommit"], pin["upstreamVersion"]
+    anchor = {**config, **pin, "upstreamReleaseCommit": source, "upstreamRef": "v" + version,
+              "productVersion": f"{version}.{pin['brandingRevision']}"}
+    validate_identity(anchor)
+    if anchor == config:
+        return incoming
+    # Both commits must belong to the fetched upstream lineage. Missing
+    # history, a moved tag, or a mismatched recipe must never fall back to
+    # applying fuzzy context or to any blob present in a local object cache.
+    git(root, "merge-base", "--is-ancestor", source, config["upstreamCommit"])
+    with tempfile.TemporaryDirectory(prefix="base-", dir=output_dir) as temp:
+        directory = Path(temp)
+        config_path = directory / "config.json"
+        config_path.write_bytes(json_bytes(anchor))
+        worktree = directory / "source"
+        git(root, *SOURCE_EOL, "worktree", "add", "--detach", worktree, source)
+        try:
+            run_brand(recipe, worktree, config_path, brand_runner)
+            return staged_tree(worktree)
+        finally:
+            git(root, "worktree", "remove", "--force", worktree)
+
+
 def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_runner=None, api=None):
     root = clean_repository(root)
     if not plan.get("build") or plan.get("mode") not in {"head", "upstream", "resume"}:
@@ -524,6 +599,9 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
         raise DeliveryError("Candidate output cannot be inside its mutable source checkout.")
     config = head_config(root)
     patch_hashes = patch_inventory(root, base, config)
+    if plan.get("forkPatches") != config["forkPatches"]:
+        raise DeliveryError("Source plan changed the reviewed fork patch inventory.")
+    manifest = fork_replay.manifest_at(git, root, base, config)
     if plan["mode"] == "head" and any(plan.get(key) != config.get(key) for key in PROVENANCE_KEYS if key in config):
         raise DeliveryError("Current HEAD does not match the pending source plan.")
     output_dir.mkdir(parents=True)
@@ -543,10 +621,11 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             for raw_path in incoming_workflows.split(b"\0"):
                 if raw_path and raw_path.decode("utf-8") not in owned_paths:
                     raise DeliveryError("New upstream workflow requires fork review: " + ascii(raw_path.decode("utf-8")))
-        source_eol = ("-c", "core.autocrlf=false", "-c", "core.eol=lf")
-        git(root, *source_eol, "worktree", "add", "--detach", str(destination), source)
+        git(root, *SOURCE_EOL, "worktree", "add", "--detach", str(destination), source)
         created_worktree = True
         if plan["mode"] == "upstream":
+            if manifest:
+                config["previousVersions"] = previous_versions(config, plan["version"])
             config.update({key: plan[key] for key in PROVENANCE_KEYS if key in plan and key != "sourceCommit"})
             config.pop("version", None)
             config["productVersion"] = plan["version"]
@@ -555,35 +634,30 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             recipe.write_bytes(git(root, "show", f"{base}:deskcue/brand.py"))
             configuration = output_dir / "config.json"
             configuration.write_bytes(json_bytes(config))
-            command = [sys.executable, str(recipe), "--root", str(destination), "--config", str(configuration)]
-            if brand_runner:
-                brand_runner(command)
-            else:
-                result = subprocess.run(command, capture_output=True)
-                if result.returncode:
-                    # Show repository-relative contract failures in Actions without logging arbitrary child output.
-                    reason = result.stderr.decode("utf-8", errors="replace").strip().removeprefix("branding error: ")
-                    contract_error = re.fullmatch(r"(?:missing critical upstream anchor|missing or ambiguous [a-z ]+ anchor|"
-                                                  r"unexpected project version override|unsupported project version declaration|"
-                                                  r"all four project version properties|project version in |invalid project XML in )"
-                                                  r"[a-zA-Z0-9 ./:_-]{0,220}", reason)
-                    detail = f": {reason}" if contract_error else ""
-                    raise DeliveryError(f"Branding recipe failed (exit {result.returncode}){detail}.")
+            run_brand(recipe, destination, configuration, brand_runner)
+            edits = {}
+            if manifest:
+                incoming = staged_tree(destination)
+                baseline = patch_baseline(root, manifest, config, incoming, recipe, output_dir, brand_runner)
+                patches = {name: git(root, "show", f"{base}:deskcue/patches/{name}")
+                           for name in config["forkPatches"]}
+                edits = fork_replay.combine(git, root, base, baseline, incoming, patches, manifest,
+                                            owned_paths, output_dir)
+                for path, content in edits.items():
+                    write_overlay(destination, path, content)
             for path, blob in overlay:
-                target = destination / path
-                if any(is_link(parent) for parent in (target, *target.parents)):
-                    raise DeliveryError("Overlay target traverses a symlink.")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(git(root, "cat-file", "blob", blob))
+                write_overlay(destination, path, git(root, "cat-file", "blob", blob))
             (destination / "deskcue/config.json").write_bytes(json_bytes(config))
             for name in config["forkPatches"]:
                 patch = destination / "deskcue/patches" / name
                 if sha256(patch) != patch_hashes[name]:
                     raise DeliveryError("Required fork patch changed during candidate replay.")
-                git(destination, *source_eol, "apply", "--check", str(patch))
-                git(destination, *source_eol, "apply", str(patch))
-            git(destination, *source_eol, "add", "--all")
-            tree = git_text(destination, "write-tree")
+                if not manifest:
+                    git(destination, *SOURCE_EOL, "apply", "--check", str(patch))
+                    git(destination, *SOURCE_EOL, "apply", str(patch))
+            tree = staged_tree(destination)
+            if manifest:
+                fork_replay.check_staged(git, root, tree, edits)
             seconds = max(int(git_text(root, "show", "-s", "--format=%ct", base)),
                           int(git_text(root, "show", "-s", "--format=%ct", source))) + 1
             environment = {**os.environ, "GIT_AUTHOR_NAME": "DeskCue Source Builder",
@@ -594,7 +668,7 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             message = f"Adopt {UPSTREAM_REPOSITORY} {plan['upstreamRef']} as DeskCue {plan['version']}\n"
             source = git_text(destination, "commit-tree", tree, "-p", base, "-p", source,
                               data=message.encode("utf-8"), env=environment)
-            git(destination, *source_eol, "checkout", "--detach", source)
+            git(destination, *SOURCE_EOL, "checkout", "--detach", source)
         provenance = destination / "deskcue/provenance.json"
         provenance_value = read_json(provenance)
         validate_identity(provenance_value)
@@ -649,12 +723,26 @@ def verify_candidate(metadata, bundle):
             if git_text(bare, "show", "-s", "--format=%P", ref).split() != [metadata["baseCommit"], metadata["upstreamCommit"]]:
                 raise DeliveryError("Reconstructed candidate must retain fork/upstream parents.")
         config = json.loads(git(bare, "show", f"{ref}:deskcue/config.json"))
-        if patch_inventory(bare, ref, config) != metadata.get("forkPatchSha256"):
+        inventory = patch_inventory(bare, ref, config)
+        if inventory != metadata.get("forkPatchSha256"):
             raise DeliveryError("Candidate required fork patch inventory/SHA256 mismatch.")
+        base = metadata["baseCommit"]
+        reviewed = json.loads(git(bare, "show", f"{base}:deskcue/config.json"))
+        if (config.get("forkManifestSha256") != reviewed.get("forkManifestSha256") or
+                config["forkPatches"] != reviewed.get("forkPatches") or
+                inventory != patch_inventory(bare, base, reviewed)):
+            raise DeliveryError("Candidate changed the reviewed fork recipe.")
+        manifest = fork_replay.manifest_at(git, bare, ref, config)
+        if manifest:
+            fork_replay.owned_files(git, bare, ref, manifest)
+            if config["previousVersions"] != previous_versions(reviewed, config["productVersion"]):
+                raise DeliveryError("Candidate changed the published release history.")
         provenance_bytes = git(bare, "show", f"{ref}:deskcue/provenance.json")
         provenance = json.loads(provenance_bytes)
         if hashlib.sha256(provenance_bytes).hexdigest() != metadata.get("provenanceSha256"):
             raise DeliveryError("Source provenance hash mismatch.")
+        if any(provenance.get(key) != value for key, value in config.items()):
+            raise DeliveryError("Candidate configuration differs from its branding provenance.")
         for record in (config, provenance):
             validate_identity(record)
             for key in PROVENANCE_KEYS:

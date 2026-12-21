@@ -1,0 +1,1405 @@
+diff --git a/src/DeskCue/Platform/StorageMigrationNativeMethods.cs b/src/DeskCue/Platform/StorageMigrationNativeMethods.cs
+index 7238644b57336f2b4ebb374bcd19699fac7617ff..edcb2455cd69e71f54d0048ef6070773e3867ce0 100644
+--- a/src/DeskCue/Platform/StorageMigrationNativeMethods.cs
++++ b/src/DeskCue/Platform/StorageMigrationNativeMethods.cs
+@@ -445,56 +445,21 @@ internal static partial class StorageMigrationNativeMethods
+         TryPruneEmptyMigrationWorkspace(temporaryDirectory);
+     }
+ 
+-    internal static bool TryDeleteEmptyDirectory(string path)
++    internal static bool TryDeleteEmptyDirectory(string path, bool allowTransactions = true,
++        CancellationToken token = default)
+     {
+-        if (string.IsNullOrWhiteSpace(path))
+-        {
+-            return false;
+-        }
+-
++        if (string.IsNullOrWhiteSpace(path) || token.IsCancellationRequested) return false;
+         string extended = Extended(path);
+-        if (!Directory.Exists(extended))
+-        {
+-            return true;
+-        }
+-
+-        FileAttributes originalAttributes;
+         try
+         {
+-            originalAttributes = File.GetAttributes(extended);
+-            if ((originalAttributes & FileAttributes.ReparsePoint) != 0 ||
+-                Directory.EnumerateFileSystemEntries(extended).Any())
+-            {
+-                return false;
+-            }
+-        }
+-        catch
+-        {
+-            return false;
+-        }
+-
+-        bool clearedReadOnly = false;
+-        try
+-        {
+-            if ((originalAttributes & FileAttributes.ReadOnly) != 0)
+-            {
+-                File.SetAttributes(extended, originalAttributes & ~FileAttributes.ReadOnly);
+-                clearedReadOnly = true;
+-            }
+-
+-            Directory.Delete(extended, recursive: false);
+-            return true;
+-        }
+-        catch
+-        {
+-            if (clearedReadOnly)
+-            {
+-                try { File.SetAttributes(extended, originalAttributes); }
+-                catch { }
+-            }
+-
+-            return false;
++            if (!File.GetAttributes(extended).HasFlag(FileAttributes.Directory)) return false;
++            return TryDeleteStorageItem(path, directory: true, _ => !token.IsCancellationRequested &&
++                !Directory.EnumerateFileSystemEntries(extended).Any() && ReadStreams(path).Count == 0 &&
++                !token.IsCancellationRequested, allowTransactions);
+         }
++        catch (FileNotFoundException) { return true; }
++        catch (DirectoryNotFoundException) { return true; }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+     }
+ 
+     private const uint FileReadAttributes = 0x0080u;
+@@ -533,8 +498,8 @@ internal static partial class StorageMigrationNativeMethods
+ 
+     /// <summary>
+     /// Reads the monotonic NTFS/ReFS MFT Update Sequence Number (<c>FSCTL_READ_FILE_USN_DATA</c>)
+-    /// without requiring elevation. Any data, alternate stream, or metadata mutation bumps USN
+-    /// even when timestamps and file size are restored.
++    /// without requiring elevation. A positive change number can flag a modification.
++    /// The journal may be absent or may coalesce records for multiple writes.
+     /// </summary>
+     internal static unsafe bool TryReadFileUsn(string path, out long usn)
+     {
+@@ -622,13 +587,7 @@ internal static partial class StorageMigrationNativeMethods
+         DateTime creationUtc = File.GetCreationTimeUtc(extendedSource);
+         DateTime lastWriteUtc = File.GetLastWriteTimeUtc(extendedSource);
+ 
+-        var streams = ReadStreams(source)
+-            .OrderBy(static s => s.Name, StringComparer.Ordinal)
+-            .ToList();
+-        if (streams.Count == 0)
+-        {
+-            streams.Add(("::$DATA", 0));
+-        }
++        var streams = ReadOrderedStorageStreams(source);
+ 
+         // Exclusively reserve the base file first (matching COPY_FILE_FAIL_IF_EXISTS)
+         // before opening any alternate stream that might sort lexically before "::$DATA".
+@@ -787,6 +746,14 @@ internal static partial class StorageMigrationNativeMethods
+     [return: MarshalAs(UnmanagedType.Bool)]
+     private static partial bool FindClose(IntPtr find);
+ 
++    internal static IReadOnlyList<(string Name, long Length)> ReadOrderedStorageStreams(string path)
++    {
++        var streams = ReadStreams(path);
++        return streams.Count == 0
++            ? [("::$DATA", new FileInfo(Extended(path)).Length)]
++            : streams.OrderBy(static s => s.Name, StringComparer.Ordinal).ToArray();
++    }
++
+     internal static IReadOnlyList<(string Name, long Length)> ReadStreams(string path)
+     {
+         var result = new List<(string, long)>();
+@@ -794,9 +761,10 @@ internal static partial class StorageMigrationNativeMethods
+         if (find == new IntPtr(-1))
+         {
+             int error = Marshal.GetLastWin32Error();
+-            // 1/50/87/123: non-NTFS or virtual volumes do not support stream
+-            // enumeration; 38: EOF (no named data stream).
+-            if (error is 1 or 38 or 50 or 87 or 123) return result;
++            // EOF is a successful empty inventory. Other unsupported-operation errors
++            // are only equivalent to an empty list on a volume known to have no named streams.
++            if (error == 38 || (error is 1 or 50 or 87 or 123 && SupportsNamedStreams(path) == false))
++                return result;
+             throw new IOException($"Cannot inspect file streams: '{path}'.", new Win32Exception(error));
+         }
+         try
+diff --git a/src/DeskCue/Services/DeskCueDataPathService.cs b/src/DeskCue/Services/DeskCueDataPathService.cs
+index 86aa79f4f74b4159049c153f3a50cfb99b3297ce..9cb2179198071365d30664f1f9726a324ae8df6e 100644
+--- a/src/DeskCue/Services/DeskCueDataPathService.cs
++++ b/src/DeskCue/Services/DeskCueDataPathService.cs
+@@ -15,7 +15,6 @@ public sealed class DeskCueDataPathService
+     private const string ProductionInstanceScope = "0F10D29D";
+ 
+     private static readonly object s_currentGate = new();
+-    private static string? s_testRootOverride;
+     private static DeskCueDataPathService? s_current;
+ 
+     private readonly string _recoveryDirectory;
+@@ -27,24 +26,6 @@ public sealed class DeskCueDataPathService
+     private readonly string _legacyStoreRecoveryRoot;
+     private readonly bool _isMicrosoftStore;
+ 
+-    /// <summary>
+-    /// Test seam: isolates <see cref="Current"/> under a throwaway root in both
+-    /// Debug and Release test hosts without opening environment-variable
+-    /// overrides in shipped Release binaries.
+-    /// </summary>
+-    internal static string? TestRootOverride
+-    {
+-        get => Volatile.Read(ref s_testRootOverride);
+-        set
+-        {
+-            lock (s_currentGate)
+-            {
+-                Volatile.Write(ref s_testRootOverride, value);
+-                Volatile.Write(ref s_current, null);
+-            }
+-        }
+-    }
+-
+     internal static void ResetCurrentInstance()
+     {
+         lock (s_currentGate)
+@@ -81,6 +62,33 @@ public sealed class DeskCueDataPathService
+         }
+     }
+ 
++    // Called once by the friend test assembly's module initializer, before
++    // App or a service can capture any process-wide storage paths. Retail
++    // environment-variable behavior remains unchanged.
++    internal static void InitializeForTests(string rootPath)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(rootPath);
++        SetTestPaths(new DeskCueDataPathService(rootPath, deferStoreMigration: true, useBootstrapStore: false));
++    }
++
++    internal static void SetTestPaths(DeskCueDataPathService paths)
++    {
++        if (!paths.IsDevelopmentRoot)
++        {
++            throw new ArgumentException("Tests require an isolated application root.", nameof(paths));
++        }
++
++        lock (s_currentGate)
++        {
++            if (s_current is not null)
++            {
++                throw new InvalidOperationException("Application data paths have already been initialized.");
++            }
++
++            Volatile.Write(ref s_current, paths);
++        }
++    }
++
+     public DeskCueDataPathService(string? rootPath = null)
+         : this(rootPath, deferStoreMigration: false, useBootstrapStore: false)
+     {
+@@ -276,12 +284,6 @@ public sealed class DeskCueDataPathService
+ 
+     private static string? ResolveConfiguredRoot()
+     {
+-        string? testOverride = Volatile.Read(ref s_testRootOverride);
+-        if (!string.IsNullOrWhiteSpace(testOverride))
+-        {
+-            return testOverride;
+-        }
+-
+ #if DEBUG
+         return Environment.GetEnvironmentVariable(DevelopmentRootEnvironmentVariable);
+ #elif DESKCUE_AOT_SMOKE_HARNESS || DESKCUE_PGO_INSTRUMENTATION
+diff --git a/src/DeskCue/Services/FileService.StorageCopy.cs b/src/DeskCue/Services/FileService.StorageCopy.cs
+index 9dc1ae01825fb4baeaee0457e08de5ff0f07c736..a3b88136b034408ee8ace1ace28961c642debe94 100644
+--- a/src/DeskCue/Services/FileService.StorageCopy.cs
++++ b/src/DeskCue/Services/FileService.StorageCopy.cs
+@@ -76,23 +76,33 @@ public sealed partial class FileService
+     }
+ 
+     internal static string HashStorageFile(string path, CancellationToken token, Action<long>? progress = null)
++        => HashStorageFile(path, token, progress, out _);
++
++    internal static string HashStorageFile(
++        string path, CancellationToken token, Action<long>? progress, out FileTransferSourceIdentity? identity)
++    {
++        using var handles = new StorageReadHandles();
++        string hash = HashStorageFile(path, token, progress, FileShare.Read, handles);
++        identity = IdentityFromHandle(handles.Primary.SafeFileHandle);
++        return hash;
++    }
++
++    private static string HashStorageFile(
++        string path, CancellationToken token, Action<long>? progress, FileShare sharing, StorageReadHandles handles)
+     {
+         RequireStoragePath(path, directory: false);
+         string extendedPath = StorageMigrationNativeMethods.Extended(path);
+-        using var lease = new FileStream(extendedPath, FileMode.Open, FileAccess.Read, FileShare.Read);
++        FileStream primary = handles.Open(extendedPath, sharing);
+         using var aggregate = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+         byte[] buffer = ArrayPool<byte>.Shared.Rent(1024 * 1024);
+         try
+         {
+-            var streams = StorageMigrationNativeMethods.ReadStreams(path).OrderBy(s => s.Name, StringComparer.Ordinal).ToList();
+-            if (streams.Count == 0) streams.Add(("::$DATA", 0));
++            var streams = StorageMigrationNativeMethods.ReadOrderedStorageStreams(path);
+             foreach (var stream in streams)
+             {
+                 token.ThrowIfCancellationRequested();
+                 aggregate.AppendData(Encoding.UTF8.GetBytes(stream.Name + "\0" + stream.Length + "\0"));
+-                string streamPath = stream.Name == "::$DATA" ? extendedPath : extendedPath + stream.Name;
+-                using var input = new FileStream(streamPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+-                    buffer.Length, FileOptions.SequentialScan);
++                FileStream input = stream.Name == "::$DATA" ? primary : handles.Open(extendedPath + stream.Name, sharing);
+                 int read;
+                 while ((read = input.Read(buffer)) != 0)
+                 {
+@@ -101,11 +111,75 @@ public sealed partial class FileService
+                     progress?.Invoke(read);
+                 }
+             }
++            // Existing streams are read-locked. A new named stream can still be
++            // created while a different stream is being read.
++            if (!streams.SequenceEqual(StorageMigrationNativeMethods.ReadOrderedStorageStreams(path)))
++                throw new IOException($"File streams changed during storage verification: '{path}'.");
++            handles.Inventory = streams;
+             return Convert.ToHexString(aggregate.GetHashAndReset());
+         }
+         finally { ArrayPool<byte>.Shared.Return(buffer); }
+     }
+ 
++    internal static bool TryDeleteVerifiedStorageSource(
++        string source, FileTransferSourceIdentity sourceIdentity,
++        string destination, FileTransferSourceIdentity destinationIdentity,
++        string verifiedHash, CancellationToken token, bool allowTransactions)
++    {
++        using var handles = new StorageReadHandles();
++        try
++        {
++            // Keep the verified destination data and its original pathname available until the source deletion commits.
++            if (HashStorageFile(destination, token, null, FileShare.Read, handles) != verifiedHash ||
++                IdentityFromHandle(handles.Primary.SafeFileHandle) is not { } current ||
++                !SourceIdentityMatches(current, destinationIdentity))
++                return false;
++
++            return TryDeleteVerifiedStorageFile(source, sourceIdentity, verifiedHash, token, allowTransactions,
++                () => handles.Inventory.SequenceEqual(StorageMigrationNativeMethods.ReadOrderedStorageStreams(destination)));
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
++        {
++            return false;
++        }
++    }
++
++    internal static bool TryDeleteVerifiedStorageFile(string path, FileTransferSourceIdentity identity,
++        string verifiedHash, CancellationToken token, bool allowTransactions, Func<bool>? verifyOtherCopy = null)
++    {
++        return StorageMigrationNativeMethods.TryDeleteStorageItem(path, directory: false, target =>
++        {
++            if (IdentityFromHandle(target) is not { } current || !SourceIdentityMatches(current, identity))
++                return false;
++
++            using var handles = new StorageReadHandles();
++            return HashStorageFile(path, token, null, FileShare.ReadWrite | FileShare.Delete, handles) == verifiedHash &&
++                IdentityFromHandle(handles.Primary.SafeFileHandle) is { } hashed && SourceIdentityMatches(hashed, identity) &&
++                (verifyOtherCopy?.Invoke() ?? true) && !token.IsCancellationRequested;
++        }, allowTransactions);
++    }
++
++    private sealed class StorageReadHandles : IDisposable
++    {
++        private readonly List<FileStream> _streams = [];
++        public FileStream Primary => _streams[0];
++        public IReadOnlyList<(string Name, long Length)> Inventory { get; set; } = [];
++
++        public FileStream Open(string path, FileShare sharing)
++        {
++            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, sharing,
++                bufferSize: 1, FileOptions.SequentialScan);
++            _streams.Add(stream);
++            return stream;
++        }
++
++        public void Dispose()
++        {
++            foreach (FileStream stream in _streams)
++                stream.Dispose();
++        }
++    }
++
+     internal static string CopyStorageFileVerified(
+         string source, string temporaryDestination, CancellationToken token, Action<long> copyProgress,
+         Action<long>? verificationProgress = null, bool verifyDestinationImmediately = true)
+diff --git a/src/DeskCue/Services/ManagedStorageMigrationModels.cs b/src/DeskCue/Services/ManagedStorageMigrationModels.cs
+index 70444dab96bfc9279d11b1a5c10288386b7b90c6..64a1bd2181da3980a00d2c10ca5913d5152d12fc 100644
+--- a/src/DeskCue/Services/ManagedStorageMigrationModels.cs
++++ b/src/DeskCue/Services/ManagedStorageMigrationModels.cs
+@@ -101,6 +101,7 @@ internal sealed class StorageMigrationEntry
+     public FileAttributes Attributes { get; set; }
+     public FileService.FileTransferSourceIdentity? SourceIdentity { get; set; }
+     public long? SourceUsn { get; set; }
++    public string? VerifiedContentHash { get; set; }
+     public FileService.FileTransferSourceIdentity? DestinationIdentity { get; set; }
+ }
+ 
+diff --git a/src/DeskCue/Services/ManagedStorageMigrationService.cs b/src/DeskCue/Services/ManagedStorageMigrationService.cs
+index cb80d4b9f7700f65c0eb62b476bd7257d7c2ada7..91abe59017a937713238794986d1e888901e0a01 100644
+--- a/src/DeskCue/Services/ManagedStorageMigrationService.cs
++++ b/src/DeskCue/Services/ManagedStorageMigrationService.cs
+@@ -22,8 +22,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+     internal Action<ManagedStorageMigrationPhase>? PhaseObserver { get; set; }
+     internal Func<string, long?> AvailableSpace { get; set; } = GetAvailableSpace;
+     internal Func<string, ulong?> VolumeIdentity { get; set; } = ReadVolumeIdentity;
++    internal Func<string, long?> ReadFileUsn { get; set; } =
++        static path => StorageMigrationNativeMethods.TryReadFileUsn(path, out long usn) ? usn : null;
+     internal Func<string, string, bool>? SameVolumePredicate { get; set; }
+     internal bool ForceCrossVolumeForTesting { get; set; }
++    internal bool AllowTransactionalCleanup { get; set; } = true;
++    internal Func<string, bool, CancellationToken, bool> DeleteEmptyDirectory { get; set; } =
++        StorageMigrationNativeMethods.TryDeleteEmptyDirectory;
+ 
+     internal string JournalDirectory { get; } = journalDirectory;
+     private ManagedStorageMigrationDiagnostic? _diagnostic;
+@@ -507,8 +512,6 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+             CheckSpace(newRoot, files.Except(existing).Sum(e => e.Length));
+             int completed = 0;
+             long copied = 0;
+-            var verifiedHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+-            var verifiedSourceUsns = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+             var rateTracker = new TransferRateTracker();
+ 
+             if (existing.Count > 0)
+@@ -537,17 +540,19 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                             copied + read / 2, existingBytes, source, rateTracker.BytesPerSecond, 1, totalSteps);
+                     }
+                     string hash = FileService.HashStorageFile(source, token, Checked);
+-                    if (StorageMigrationNativeMethods.TryReadFileUsn(source, out long existingUsn))
+-                    {
+-                        verifiedSourceUsns[source] = existingUsn;
+-                        entry.SourceUsn = existingUsn;
+-                    }
+-                    if (hash != FileService.HashStorageFile(destination, token, Checked))
++                    if (entry.VerifiedContentHash is { } savedHash && hash != savedHash)
++                        throw new StorageMigrationException(StorageMigrationProblem.SourceChanged,
++                            $"The source differs from its previously verified copy: '{source}'.", blockingPath: source);
++                    entry.SourceUsn = ReadFileUsn(source);
++                    if (hash != FileService.HashStorageFile(destination, token, Checked, out var destinationIdentity) ||
++                        (entry.DestinationIdentity is { FileId: not null } savedIdentity &&
++                         (destinationIdentity is not { } currentIdentity ||
++                          !FileService.SourceIdentityMatches(currentIdentity, savedIdentity))))
+                         throw new StorageMigrationException(StorageMigrationProblem.DestinationConflict,
+-                            $"The existing destination differs from its source: '{destination}'.",
++                            $"The existing destination differs from the verified copy: '{destination}'.",
+                             blockingPath: destination);
+-                    entry.DestinationIdentity = FileService.TryCaptureSourceIdentity(destination);
+-                    verifiedHashes.Add(destination, hash);
++                    entry.DestinationIdentity = destinationIdentity;
++                    entry.VerifiedContentHash = hash;
+                     copied += entry.Length;
+                     Report(ManagedStorageMigrationPhase.CheckingExisting, ++completed, existing.Count, copied, existingBytes,
+                         source, rateTracker.BytesPerSecond, 1, totalSteps);
+@@ -595,12 +600,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                             verificationProgress: null,
+                             verifyDestinationImmediately: false);
+                         RequireUnchangedFile(entry, source);
+-                        if (StorageMigrationNativeMethods.TryReadFileUsn(source, out long copiedUsn))
+-                        {
+-                            verifiedSourceUsns[source] = copiedUsn;
+-                            entry.SourceUsn = copiedUsn;
+-                        }
++                        entry.SourceUsn = ReadFileUsn(source);
++                        // Publishing is a same-volume rename. Bind the receipt to
++                        // the file we created before it can be replaced at its final path.
++                        var destinationIdentity = FileService.TryCaptureSourceIdentity(temporary);
+                         FileService.PublishStorageCopy(temporary, destination);
++                        entry.DestinationIdentity = destinationIdentity;
++                        entry.VerifiedContentHash = hash;
+                     }
+                     catch
+                     {
+@@ -608,8 +614,6 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                         throw;
+                     }
+                 }
+-                entry.DestinationIdentity = FileService.TryCaptureSourceIdentity(destination);
+-                verifiedHashes.Add(destination, hash);
+                 copied += entry.Length;
+                 completed++;
+                 copiedSincePersist++;
+@@ -636,11 +640,8 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                 string source = Source(journal, entry);
+                 string destination = Destination(journal, entry);
+                 RequireUnchangedFile(entry, source);
+-                string expected = verifiedHashes[destination];
+-                bool sourceUsnUnchanged =
+-                    verifiedSourceUsns.TryGetValue(source, out long expectedUsn) &&
+-                    StorageMigrationNativeMethods.TryReadFileUsn(source, out long currentUsn) &&
+-                    currentUsn == expectedUsn;
++                string expected = entry.VerifiedContentHash ??
++                    throw new IOException($"The copied content digest is missing for '{destination}'.");
+                 long checkedBytes = 0;
+                 long lastProgress = Environment.TickCount64;
+                 void OnVerifiedBytes(long bytes)
+@@ -649,15 +650,15 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                     rateTracker.RecordBytes(bytes);
+                     if (Environment.TickCount64 - lastProgress < 150) return;
+                     lastProgress = Environment.TickCount64;
+-                    long delta = sourceUsnUnchanged ? checkedBytes : checkedBytes / 2;
++                    long delta = checkedBytes / 2;
+                     options.Progress?.Report(new(ManagedStorageMigrationPhase.Verifying, completed, files.Count,
+                         verified + delta, journal.TotalBytes, source,
+                         CheckingCurrentFile: false, BytesPerSecond: rateTracker.BytesPerSecond,
+                         StepIndex: 2, TotalSteps: totalSteps));
+                 }
+-                // Only re-read source bytes when MFT USN changed or USN is unavailable:
+-                // any content/stream edit bumps USN even if size and mtime were restored.
+-                if (!sourceUsnUnchanged && FileService.HashStorageFile(source, token, OnVerifiedBytes) != expected)
++                // A file can report the same USN after a write. Compare both complete
++                // stream sets with the bytes observed during the original copy.
++                if (FileService.HashStorageFile(source, token, OnVerifiedBytes) != expected)
+                     throw new StorageMigrationException(StorageMigrationProblem.SourceChanged,
+                         $"The source changed during verification: '{source}'.",
+                         blockingPath: source);
+@@ -740,10 +741,13 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                 {
+                     removed = true;
+                 }
+-                else if (CanSafelyDeleteVerifiedSource(entry, source) &&
+-                         entry.SourceIdentity is { } expectedId)
++                else if (entry.VerifiedContentHash is { } verifiedHash &&
++                         entry.SourceIdentity is { } sourceIdentity &&
++                         entry.DestinationIdentity is { } destinationIdentity &&
++                         SourceMetadataMatches(entry, source))
+                 {
+-                    removed = FileService.TryDeleteFileByIdentity(source, expectedId);
++                    removed = FileService.TryDeleteVerifiedStorageSource(
++                        source, sourceIdentity, Destination(journal, entry), destinationIdentity, verifiedHash, token, AllowTransactionalCleanup);
+                 }
+ 
+                 if (removed)
+@@ -765,17 +769,22 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                 }
+             }
+ 
+-            PruneEmptySourceDirectories(journal);
+-
++            int remaining = remainingEntries.Count;
++            try { remaining += PruneEmptySourceDirectories(journal, token); }
++            catch (OperationCanceledException) when (token.IsCancellationRequested)
++            {
++                // Directory discovery was interrupted. Keep the previous pending count until a complete retry.
++                remaining = Math.Max(Math.Max(1, remaining), journal.RemainingSourceFiles - cleanedCount);
++            }
+             journal.Entries = remainingEntries;
+-            journal.RemainingSourceFiles = remainingEntries.Count;
+-            journal.CleanupPending = remainingEntries.Count > 0;
++            journal.RemainingSourceFiles = remaining;
++            journal.CleanupPending = remaining > 0;
+             try { await SaveAsync(journal); }
+             catch (Exception ex) { App.Log($"[ManagedStorageMigration] Post-cleanup journal save failed: {ex.Message}"); }
+ 
+             return new ManagedStorageMigrationCleanupResult(
+                 cleanedCount,
+-                remainingEntries.Count,
++                remaining,
+                 freedBytes,
+                 Directory.Exists(StorageMigrationNativeMethods.Extended(journal.OldRootPath)));
+         }, CancellationToken.None);
+@@ -786,7 +795,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+         CancellationToken token)
+     {
+         StorageMigrationJournal? journal = await ReadAsync(GetJournalPath(newRootPath), repair: false);
+-        if (journal is null || journal.State != "Committed" || !journal.CleanupPending || journal.Entries.Count == 0)
++        if (journal is null || journal.State != "Committed" || !journal.CleanupPending)
+         {
+             bool exists = journal is not null && Directory.Exists(StorageMigrationNativeMethods.Extended(journal.OldRootPath));
+             return new ManagedStorageMigrationCleanupResult(0, 0, 0, exists);
+@@ -826,6 +835,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+ 
+             ValidateJournal(saved);
+             RequireDestinationVolume(saved);
++            token.ThrowIfCancellationRequested();
+             StorageMigrationNativeMethods.TryCleanTaskTemporaryFiles(saved.TemporaryDirectory);
+ 
+             int cleaned = 0;
+@@ -847,27 +857,11 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                     continue;
+                 }
+ 
+-                bool deleted = false;
+-                if (entry.DestinationIdentity is { } expectedDestId)
+-                {
+-                    deleted = FileService.TryDeleteFileByIdentity(destination, expectedDestId);
+-                }
+-                else
+-                {
+-                    // Legacy interrupted journal without recorded destination identity:
+-                    // only remove if destination is proven byte-identical to unchanged source.
+-                    string source = Source(saved, entry);
+-                    if (PathPresent(source) &&
+-                        CanSafelyDeleteVerifiedSource(entry, source) &&
+-                        FileService.TryCaptureSourceIdentity(destination) is { } destId &&
+-                        string.Equals(
+-                            FileService.HashStorageFile(source, token),
+-                            FileService.HashStorageFile(destination, token),
+-                            StringComparison.Ordinal))
+-                    {
+-                        deleted = FileService.TryDeleteFileByIdentity(destination, destId);
+-                    }
+-                }
++                // The source may have changed since this copy was made. Only a
++                // recorded destination identity and matching original digest authorize removal.
++                bool deleted = entry.DestinationIdentity is { } expectedDestId &&
++                    entry.VerifiedContentHash is { } copiedHash &&
++                    FileService.TryDeleteVerifiedStorageFile(destination, expectedDestId, copiedHash, token, AllowTransactionalCleanup);
+ 
+                 if (deleted)
+                 {
+@@ -883,18 +877,21 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+             // Prune only empty subdirectories inside identity-verified destination folders.
+             for (int i = 0; i < saved.Folders.Count; i++)
+             {
++                token.ThrowIfCancellationRequested();
+                 if (i >= saved.DestinationIdentities.Count || !DestinationFolderMatchesIdentity(saved, i))
+                 {
+                     continue;
+                 }
+ 
+                 string destFolder = saved.Folders[i].DestinationFolder;
+-                PruneEmptySubdirectoriesBottomUp(destFolder);
+-                StorageMigrationNativeMethods.TryDeleteEmptyDirectory(destFolder);
++                remaining += PruneEmptySubdirectoriesBottomUp(destFolder, token);
++                remaining += PruneIfEmpty(destFolder, token);
+             }
+ 
++            token.ThrowIfCancellationRequested();
+             StorageMigrationNativeMethods.TryCleanTaskTemporaryFiles(saved.TemporaryDirectory);
+ 
++            token.ThrowIfCancellationRequested();
+             if (remaining == 0)
+             {
+                 saved.LastOutcome = "Abandoned";
+@@ -1116,7 +1113,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                     FileAttributes attributes = File.GetAttributes(extendedEntry);
+                     bool isDirectory = attributes.HasFlag(FileAttributes.Directory);
+                     FileService.RequireStoragePath(path, isDirectory);
+-                    long size = isDirectory ? 0 : StorageMigrationNativeMethods.ReadStreams(path).Sum(s => s.Length);
++                    long size = isDirectory ? 0 : StorageMigrationNativeMethods.ReadOrderedStorageStreams(path).Sum(s => s.Length);
+                     var identity = FileService.TryCaptureSourceIdentity(path)
+                         ?? throw new StorageMigrationException(
+                             StorageMigrationProblem.InUse,
+@@ -1167,7 +1164,7 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                 blockingPath: source);
+     }
+ 
+-    private static bool CanSafelyDeleteVerifiedSource(StorageMigrationEntry entry, string source)
++    private bool SourceMetadataMatches(StorageMigrationEntry entry, string source)
+     {
+         try
+         {
+@@ -1181,14 +1178,9 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+                 return false;
+             }
+ 
+-            if (entry.SourceUsn is { } expectedUsn)
+-            {
+-                if (!StorageMigrationNativeMethods.TryReadFileUsn(source, out long currentUsn) ||
+-                    currentUsn != expectedUsn)
+-                {
+-                    return false;
+-                }
+-            }
++            if (entry.SourceUsn is long expectedUsn && expectedUsn > 0 &&
++                ReadFileUsn(source) is long currentUsn && currentUsn > 0 && currentUsn != expectedUsn)
++                return false;
+ 
+             string extended = StorageMigrationNativeMethods.Extended(source);
+             FileAttributes currentAttrs = File.GetAttributes(extended);
+@@ -1207,63 +1199,77 @@ internal sealed class ManagedStorageMigrationService(string journalDirectory)
+         }
+     }
+ 
+-    private static void PruneEmptySourceDirectories(StorageMigrationJournal journal)
++    private int PruneEmptySourceDirectories(StorageMigrationJournal journal, CancellationToken token)
+     {
++        int remaining = 0;
+         foreach (var folder in journal.Folders)
+         {
++            token.ThrowIfCancellationRequested();
++            if (!PathPresent(folder.SourceFolder)) continue;
++            remaining += PruneEmptySubdirectoriesBottomUp(folder.SourceFolder, token);
++            remaining += PruneIfEmpty(folder.SourceFolder, token);
+             if (!PathPresent(folder.SourceFolder))
+-            {
+-                continue;
+-            }
++                ManagedStorageOwnershipFileOps.UnregisterRemovedOrphanFolder(journal.OldRootPath, folder.ManagedFolderName);
++        }
+ 
+-            PruneEmptySubdirectoriesBottomUp(folder.SourceFolder);
+-            if (StorageMigrationNativeMethods.TryDeleteEmptyDirectory(folder.SourceFolder))
+-            {
+-                ManagedStorageOwnershipFileOps.UnregisterRemovedOrphanFolder(
+-                    journal.OldRootPath,
+-                    folder.ManagedFolderName);
+-            }
++        // The ownership manifest can keep the old root nonempty until the final independent pruning pass.
++        // Data attached to the directory itself must keep the journal available for retry.
++        token.ThrowIfCancellationRequested();
++        try
++        {
++            if (PathPresent(journal.OldRootPath) && StorageMigrationNativeMethods.ReadStreams(journal.OldRootPath).Count != 0)
++                remaining++;
++        }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { remaining++; }
++        return remaining;
++    }
++
++    private int PruneIfEmpty(string path, CancellationToken token)
++    {
++        try
++        {
++            token.ThrowIfCancellationRequested();
++            string extended = StorageMigrationNativeMethods.Extended(path);
++            if (!PathPresent(path) || Directory.EnumerateFileSystemEntries(extended).Any()) return 0;
++            bool deleted = DeleteEmptyDirectory(path, AllowTransactionalCleanup, token);
++            token.ThrowIfCancellationRequested();
++            return deleted ? 0 : 1;
+         }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 1; }
+     }
+ 
+-    private static void PruneEmptySubdirectoriesBottomUp(string rootDirectory)
++    private int PruneEmptySubdirectoriesBottomUp(string rootDirectory, CancellationToken token)
+     {
++        int remaining = 0;
+         try
+         {
++            token.ThrowIfCancellationRequested();
+             string extendedRoot = StorageMigrationNativeMethods.Extended(rootDirectory);
+             if (!Directory.Exists(extendedRoot) ||
+                 (File.GetAttributes(extendedRoot) & FileAttributes.ReparsePoint) != 0)
+-            {
+-                return;
+-            }
++                return 0;
+ 
+             var directories = new List<string>();
+             var pending = new Stack<string>();
+             pending.Push(rootDirectory);
+             while (pending.TryPop(out string? current))
+             {
++                token.ThrowIfCancellationRequested();
+                 foreach (string extendedChild in Directory.EnumerateDirectories(StorageMigrationNativeMethods.Extended(current)))
+                 {
++                    token.ThrowIfCancellationRequested();
++                    if ((File.GetAttributes(extendedChild) & FileAttributes.ReparsePoint) != 0) continue;
+                     string child = DriveMediaInterop.StripExtendedPathPrefix(extendedChild);
+-                    if ((File.GetAttributes(extendedChild) & FileAttributes.ReparsePoint) != 0)
+-                    {
+-                        continue;
+-                    }
+-
+                     directories.Add(child);
+                     pending.Push(child);
+                 }
+             }
+ 
+             foreach (string directory in directories.OrderByDescending(static d => d.Length))
+-            {
+-                StorageMigrationNativeMethods.TryDeleteEmptyDirectory(directory);
+-            }
+-        }
+-        catch
+-        {
+-            // Non-empty or locked subdirectories remain intact.
++                remaining += PruneIfEmpty(directory, token);
+         }
++        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { remaining++; }
++        return remaining;
+     }
+ 
+     private static void MoveDirectoryAtomicWithRetry(string source, string destination, CancellationToken token)
+diff --git a/src/DeskCue/Services/WidgetTitleIconAssetStore.cs b/src/DeskCue/Services/WidgetTitleIconAssetStore.cs
+index 7d5f0f532b914627a4cf31e5e936a14b8eb520ed..59b48addb7665c219bb68a0d74531fe0a02f0bea 100644
+--- a/src/DeskCue/Services/WidgetTitleIconAssetStore.cs
++++ b/src/DeskCue/Services/WidgetTitleIconAssetStore.cs
+@@ -39,6 +39,8 @@ public enum WidgetTitleIconAssetResult
+ /// </summary>
+ public sealed class WidgetTitleIconAssetStore
+ {
++    static WidgetTitleIconAssetStore() { }
++
+     public const int MaxRecentEmojis = 12;
+ 
+     private static readonly WidgetTitleIconAssetStore s_default = new(
+diff --git a/tests/DeskCue.Tests/DeskCueDataPathIsolationTests.cs b/tests/DeskCue.Tests/DeskCueDataPathIsolationTests.cs
+index 76bb66418434552d2cd3ec678a596d36bfb7c010..2a383595b8be6462d49eb13cd1249ee9332858c5 100644
+--- a/tests/DeskCue.Tests/DeskCueDataPathIsolationTests.cs
++++ b/tests/DeskCue.Tests/DeskCueDataPathIsolationTests.cs
+@@ -5,16 +5,76 @@ namespace DeskCue.Tests;
+ public sealed class DeskCueDataPathIsolationTests
+ {
+     [Fact]
+-    public void ProductionRoot_PreservesLegacyInstanceNamesAndRecoveryLocation()
++    public async Task TestHostCurrent_IsIsolatedBeforeAnyApplicationPathsAreCaptured()
+     {
+-        var service = new DeskCueDataPathService();
++        var paths = DeskCueDataPathService.Current;
++        Assert.True(paths.IsDevelopmentRoot);
++        Assert.Equal(TestEnvironment.ApplicationRoot, paths.RootPath);
++        Assert.StartsWith(paths.RootPath, paths.DataDirectory, StringComparison.OrdinalIgnoreCase);
++        Assert.StartsWith(paths.RootPath, paths.UpdatesDirectory, StringComparison.OrdinalIgnoreCase);
++        Assert.StartsWith(paths.RootPath, paths.LogFilePath, StringComparison.OrdinalIgnoreCase);
++        Assert.Equal($"{paths.RootPath}-Recovery", paths.RecoveryDirectory);
++        string probe = Path.Combine(paths.DataDirectory, "test-host-isolation-probe.txt");
++        Directory.CreateDirectory(paths.DataDirectory);
++        File.WriteAllText(probe, "isolated");
++        Assert.Equal("isolated", File.ReadAllText(probe));
++        File.Delete(probe);
+ 
++        string marker = $"test-host-log-{Guid.NewGuid():N}";
++        App.Log(marker);
++        bool found = false;
++        for (int attempt = 0; attempt < 100 && !found; attempt++)
++        {
++            try
++            {
++                if (File.Exists(paths.LogFilePath))
++                {
++                    // Poll without denying the logger's concurrent append or
++                    // rotation. File.ReadAllText's sharing mode can cause the
++                    // logger to drop the very batch this assertion awaits.
++                    using var stream = new FileStream(paths.LogFilePath,
++                        FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
++                    using var reader = new StreamReader(stream);
++                    found = reader.ReadToEnd().Contains(marker, StringComparison.Ordinal);
++                }
++            }
++            catch (IOException) { }
++            if (!found) await Task.Delay(50);
++        }
++        Assert.True(found, "App.Log must write to the isolated test root.");
++    }
++
++    [Fact]
++    public void TestHostRoot_CannotBeReplacedAfterInitialization()
++    {
++        var before = DeskCueDataPathService.Current;
++        Assert.Throws<InvalidOperationException>(() => DeskCueDataPathService.InitializeForTests(
++            TestEnvironment.ApplicationRoot + "-replacement"));
++        Assert.Same(before, DeskCueDataPathService.Current);
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public void ProductionRoots_PreserveChannelPathsAndCannotBeUsedForTestStorage(bool store)
++    {
++        string sandbox = Path.Combine(TestEnvironment.ApplicationRoot, "channel-paths", Guid.NewGuid().ToString("N"));
++        string localAppData = Path.Combine(sandbox, "LocalAppData");
++        string profile = Path.Combine(sandbox, "UserProfile");
++        var service = new DeskCueDataPathService(rootPath: null, isMicrosoftStore: store,
++            localAppDataPath: localAppData, userProfilePath: profile, deferStoreMigration: true);
++
++        Assert.Equal(store ? Path.Combine(profile, ".deskcue") : Path.Combine(localAppData, "DeskCue"),
++            service.RootPath);
+         Assert.False(service.IsDevelopmentRoot);
+         Assert.Equal("DeskCue_Activate_Event_0F10D29D", service.ActivationEventName);
+         Assert.Equal("DeskCue_SingleInstance_Mutex_0F10D29D", service.SingleInstanceMutexName);
+-        Assert.Equal(
+-            Path.Combine(Path.GetDirectoryName(service.RootPath)!, "DeskCue-Recovery"),
++        Assert.Equal(store ? Path.Combine(profile, ".deskcue-recovery") : Path.Combine(localAppData, "DeskCue-Recovery"),
+             service.RecoveryDirectory);
++        var before = DeskCueDataPathService.Current;
++        Assert.Throws<ArgumentException>(() => DeskCueDataPathService.SetTestPaths(service));
++        Assert.Same(before, DeskCueDataPathService.Current);
++        Assert.False(Directory.Exists(sandbox));
+     }
+ 
+     [Fact]
+@@ -109,14 +169,17 @@ public sealed class DeskCueDataPathIsolationTests
+     public void TestHost_IsolatesSharedDataRootOffProductionProfile()
+     {
+         DeskCueDataPathService current = DeskCueDataPathService.Current;
+-        string productionRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(
+-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+-            "DeskCue")));
+-        string tempRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
++        string directRoot = Path.GetFullPath(Path.Combine(
++            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskCue"));
++        string storeRoot = Path.GetFullPath(Path.Combine(
++            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "DeskCue", ".appdata"));
++        string fixtureDirectory = Path.GetFullPath(TestPaths.FromRepository(".artifacts/test-data"));
+         string actualRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.RootPath));
+ 
+         Assert.True(current.IsDevelopmentRoot);
+-        Assert.StartsWith(tempRoot + Path.DirectorySeparatorChar, actualRoot, StringComparison.OrdinalIgnoreCase);
+-        Assert.NotEqual(productionRoot, actualRoot, StringComparer.OrdinalIgnoreCase);
++        Assert.StartsWith(fixtureDirectory + Path.DirectorySeparatorChar, actualRoot, StringComparison.OrdinalIgnoreCase);
++        Assert.Equal(TestEnvironment.ApplicationRoot, actualRoot, StringComparer.OrdinalIgnoreCase);
++        Assert.NotEqual(directRoot, actualRoot, StringComparer.OrdinalIgnoreCase);
++        Assert.NotEqual(storeRoot, actualRoot, StringComparer.OrdinalIgnoreCase);
+     }
+ }
+diff --git a/tests/DeskCue.Tests/DesktopAutoOrganizationWatcherDelayTests.cs b/tests/DeskCue.Tests/DesktopAutoOrganizationWatcherDelayTests.cs
+index 9e813ffbb83c52242b30071b2e4ba0a78729aa66..86cb3802c12fcf01f0f18e1c82fa8021e917fee4 100644
+--- a/tests/DeskCue.Tests/DesktopAutoOrganizationWatcherDelayTests.cs
++++ b/tests/DeskCue.Tests/DesktopAutoOrganizationWatcherDelayTests.cs
+@@ -1,4 +1,5 @@
+ using System.Collections.Concurrent;
++using System.Reflection;
+ using DeskCue.Models;
+ using DeskCue.Services;
+ 
+@@ -42,10 +43,16 @@ public sealed class DesktopAutoOrganizationWatcherDelayTests : IDisposable
+     public async Task LongerPresets_HoldTheFileUntilTheConfiguredIntervalElapses(
+         int delaySeconds)
+     {
+-        using var harness = WatcherHarness.Create(_root, delaySeconds);
++        using var harness = WatcherHarness.Create(_root, delaySeconds, controlledNotifications: true);
+         string desktopFile = Path.Combine(harness.DesktopPath, "note.txt");
+         File.WriteAllText(desktopFile, "content");
+ 
++        // Deliver the complete initial Created/Changed pair before advancing
++        // hours on the manual clock. One requested delay is not an OS-event
++        // barrier: a late initial Changed correctly re-arms another full wait.
++        // The other delay tests continue to exercise the live OS watcher.
++        harness.ObserveCreatedFile(desktopFile);
++
+         var interval = TimeSpan.FromSeconds(delaySeconds);
+         await WaitUntilAsync(() => harness.RequestedDelays.Any(d => d >= interval));
+         // Let any synchronous OS FileSystemWatcher Changed follow-up settle at T0 before advancing virtual clock.
+@@ -211,7 +218,8 @@ public sealed class DesktopAutoOrganizationWatcherDelayTests : IDisposable
+         public static WatcherHarness Create(
+             string root,
+             int delaySeconds,
+-            Func<bool>? isDesktopRenameActive = null)
++            Func<bool>? isDesktopRenameActive = null,
++            bool controlledNotifications = false)
+         {
+             string desktopPath = Directory.CreateDirectory(
+                 Path.Combine(root, "desktop")).FullName;
+@@ -266,6 +274,15 @@ public sealed class DesktopAutoOrganizationWatcherDelayTests : IDisposable
+                 isDesktopRenameActive);
+             watcher.ItemOrganized += completed.Enqueue;
+             watcher.Start();
++            if (controlledNotifications)
++            {
++                // Keep production processing intact and control only the OS
++                // notification boundary for the multi-hour clock contract.
++                var eventSource = (FileSystemWatcher)typeof(DesktopAutoOrganizationWatcher)
++                    .GetField("_watcher", BindingFlags.Instance | BindingFlags.NonPublic)!
++                    .GetValue(watcher)!;
++                eventSource.EnableRaisingEvents = false;
++            }
+ 
+             return new WatcherHarness(
+                 desktopPath,
+@@ -276,6 +293,17 @@ public sealed class DesktopAutoOrganizationWatcherDelayTests : IDisposable
+                 completed);
+         }
+ 
++        public void ObserveCreatedFile(string path)
++        {
++            FileSystemEventHandler observe = typeof(DesktopAutoOrganizationWatcher)
++                .GetMethod("OnCreatedOrChanged", BindingFlags.Instance | BindingFlags.NonPublic)!
++                .CreateDelegate<FileSystemEventHandler>(_watcher);
++            foreach (WatcherChangeTypes change in new[] { WatcherChangeTypes.Created, WatcherChangeTypes.Changed })
++            {
++                observe(_watcher, new FileSystemEventArgs(change, DesktopPath, Path.GetFileName(path)));
++            }
++        }
++
+         public void Dispose() => _watcher.Dispose();
+     }
+ 
+diff --git a/tests/DeskCue.Tests/DesktopOrganizationRecoveryAbandonTests.cs b/tests/DeskCue.Tests/DesktopOrganizationRecoveryAbandonTests.cs
+index 16009a54c8c9430034a6bbcf1058862bae024697..ab74f88c689c22a8d32190e85642b0651380298b 100644
+--- a/tests/DeskCue.Tests/DesktopOrganizationRecoveryAbandonTests.cs
++++ b/tests/DeskCue.Tests/DesktopOrganizationRecoveryAbandonTests.cs
+@@ -345,11 +345,13 @@ public sealed class DesktopOrganizationRecoveryAbandonTests : IDisposable
+             () => transaction.ExecuteAsync(plan));
+     }
+ 
+-    [Fact]
+-    public void ComputeRequiredSpaceByDrive_ExemptsSameVolumeMoves()
++    [Theory]
++    [InlineData(@"C:\", @"D:\")]
++    [InlineData(@"D:\", @"C:\")]
++    public void ComputeRequiredSpaceByDrive_ExemptsSameVolumeMoves(
++        string root,
++        string otherRoot)
+     {
+-        string root = Path.GetPathRoot(Path.GetFullPath(_root))!;
+-        string otherRoot = string.Equals(root, @"D:\", StringComparison.OrdinalIgnoreCase) ? @"C:\" : @"D:\";
+         var sameVolumePlan = new DesktopOrganizationPlan
+         {
+             Targets =
+@@ -387,11 +389,13 @@ public sealed class DesktopOrganizationRecoveryAbandonTests : IDisposable
+         Assert.Equal(150, requirement.Value);
+     }
+ 
+-    [Fact]
+-    public void ValidateAvailableSpace_ThrowsOnlyForCrossVolumeShortfall()
++    [Theory]
++    [InlineData(@"C:\", @"D:\")]
++    [InlineData(@"D:\", @"C:\")]
++    public void ValidateAvailableSpace_ThrowsOnlyForCrossVolumeShortfall(
++        string root,
++        string otherRoot)
+     {
+-        string root = Path.GetPathRoot(Path.GetFullPath(_root))!;
+-        string otherRoot = string.Equals(root, @"D:\", StringComparison.OrdinalIgnoreCase) ? @"C:\" : @"D:\";
+         var sameVolumePlan = new DesktopOrganizationPlan
+         {
+             Targets =
+diff --git a/tests/DeskCue.Tests/ExternalWidgetFolderRenameSyncTests.cs b/tests/DeskCue.Tests/ExternalWidgetFolderRenameSyncTests.cs
+index c1f2141247e50ef53a9c9fb5a9b57ef6291f9dde..2cab6768e8e7b29be1245f0f49448b3c682f2c0b 100644
+--- a/tests/DeskCue.Tests/ExternalWidgetFolderRenameSyncTests.cs
++++ b/tests/DeskCue.Tests/ExternalWidgetFolderRenameSyncTests.cs
+@@ -20,7 +20,8 @@ public sealed class ExternalWidgetFolderRenameSyncTests : IDisposable
+ 
+     public ExternalWidgetFolderRenameSyncTests()
+     {
+-        _tempRoot = Path.Combine(Path.GetTempPath(), "DeskCue.ExtRenameTests", Guid.NewGuid().ToString("N"));
++        // .deskcue-tools is deliberately rejected as an internal path by the rename guard.
++        _tempRoot = Path.Combine(TestPaths.FromRepository(".artifacts/test-data"), "rename-" + Guid.NewGuid().ToString("N"));
+         _storageRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "storage")).FullName;
+         _desktopRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "desktop")).FullName;
+ 
+diff --git a/tests/DeskCue.Tests/FileMenuPreferencesTests.cs b/tests/DeskCue.Tests/FileMenuPreferencesTests.cs
+index 2e397834d868c51fe0a0e5187a0d11e5901ac930..692d60beb530bd8874490db194360a1a1e32a851 100644
+--- a/tests/DeskCue.Tests/FileMenuPreferencesTests.cs
++++ b/tests/DeskCue.Tests/FileMenuPreferencesTests.cs
+@@ -99,8 +99,8 @@ public sealed class FileMenuPreferencesTests
+         var parsed = ShellContextMenuProxy.ParseExtensions([
+             "1\t0\t0\tA\tpreviousversions\t",
+             "2\t0\t0\tB\t\t0102",
+-            "3\t0\t0\tC\t{8a7e4c10-5b92-4d3e-9a11-2f6c8b40e101}\t0102",
+-            "4\t0\t0\tD\t{8A7E4C20-5B92-4D3E-9A11-2F6C8B40E201}\t0102",
++            "3\t0\t0\tC\t{4995ec9c-59ce-554a-955b-17ad08f8ccb4}\t0102",
++            "4\t0\t0\tD\t{6516C25F-C95A-5425-87B7-6817F08968B8}\t0102",
+             "5\t0\t0\tE\twindows.share\t",
+             "6\t0\t0\tF\tlegacy\t0102",
+             "7\t0\t0\tG\t{318aceb2-a8b4-4790-aa38-1cc85b96facc}\t",
+diff --git a/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs b/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs
+index fe55c28d77e6f51003971e645ad0338c6f581cda..460f31b9f980d8d99b128a559c76e914d079dba8 100644
+--- a/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs
++++ b/tests/DeskCue.Tests/FileStackPopoverAndGroupDropRoutingTests.cs
+@@ -1,5 +1,6 @@
+ using DeskCue.Controls;
+ using DeskCue.Controls.WidgetContents;
++using DeskCue.Helpers;
+ using DeskCue.Models;
+ using DeskCue.Platform;
+ using DeskCue.Services;
+@@ -296,10 +297,11 @@ public sealed class FileStackPopoverAndGroupDropRoutingTests
+             int feedbackCount = 0;
+             adapter.FeedbackRequested += (_, _) => feedbackCount++;
+ 
++            // Supply the resolved gesture independently of the desktop modifier keys.
+             bool imported = await adapter.ImportNativeDroppedFilesAsync(
+                 [sourceFile],
+                 containsTemporaryFiles: false,
+-                copyWhenMapped: true);
++                forcedIntent: FileDropIntent.Copy);
+ 
+             Assert.True(imported);
+             Assert.False(adapter.HasMaterializedView);
+diff --git a/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs b/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs
+index 35604d5bf5b79f32f12e94499f4d0672835ff0fc..88c731a67cfa9bef9e555c4f093a030bb13cbd34 100644
+--- a/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs
++++ b/tests/DeskCue.Tests/ManagedStorageCopyMigrationTests.cs
+@@ -1,5 +1,7 @@
+ using System.Text.Json;
++using System.Text.Json.Nodes;
+ using DeskCue.Models;
++using DeskCue.Platform;
+ using DeskCue.Services;
+ 
+ namespace DeskCue.Tests;
+@@ -161,9 +163,13 @@ public sealed class ManagedStorageCopyMigrationTests : IDisposable
+         Assert.Equal(2, result.AffectedWidgetCount);
+     }
+ 
+-    [Fact]
+-    public async Task SameLengthTimestampSourceEditIsDetectedByContentHash()
++    [Theory]
++    [InlineData(null)]
++    [InlineData(0L)]
++    [InlineData(45309L)]
++    public async Task SameLengthTimestampSourceEditIsDetectedByContentHash(long? repeatedUsn)
+     {
++        _manager.StorageMigration.ReadFileUsn = _ => repeatedUsn;
+         string file = Path.Combine(Source, "file.txt");
+         File.WriteAllText(file, "original");
+         bool changed = false;
+@@ -589,9 +595,13 @@ public sealed class ManagedStorageCopyMigrationTests : IDisposable
+         Assert.False(Directory.Exists(Old));
+     }
+ 
+-    [Fact]
+-    public async Task CrossVolumeCleanup_NeverDeletesLateOrModifiedSourceFile()
++    [Theory]
++    [InlineData(null)]
++    [InlineData(0L)]
++    [InlineData(45309L)]
++    public async Task CrossVolumeCleanup_NeverDeletesLateOrModifiedSourceFile(long? repeatedUsn)
+     {
++        _manager.StorageMigration.ReadFileUsn = _ => repeatedUsn;
+         string tracked = Path.Combine(Source, "tracked.txt");
+         File.WriteAllText(tracked, "original");
+         string lateFile = Path.Combine(Source, "late-arrival.txt");
+@@ -600,7 +610,7 @@ public sealed class ManagedStorageCopyMigrationTests : IDisposable
+         {
+             File.WriteAllText(lateFile, "created right after verify");
+             DateTime oldWrite = File.GetLastWriteTimeUtc(tracked);
+-            File.WriteAllText(tracked, "modified"); // same length, restored mtime -> USN changed!
++            File.WriteAllText(tracked, "modified");
+             File.SetLastWriteTimeUtc(tracked, oldWrite);
+             return Task.CompletedTask;
+         };
+@@ -614,6 +624,61 @@ public sealed class ManagedStorageCopyMigrationTests : IDisposable
+         Assert.Equal("original", File.ReadAllText(Path.Combine(Destination, "tracked.txt")));
+     }
+ 
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public async Task CrossVolumeCleanup_PreservesSourceWhenAnAlternateStreamChanges(bool changeSource)
++    {
++        _manager.StorageMigration.ReadFileUsn = _ => 45309;
++        string sourceFile = Path.Combine(Source, "tracked.txt");
++        string destinationFile = Path.Combine(Destination, "tracked.txt");
++        File.WriteAllText(sourceFile, "document");
++        File.WriteAllText(sourceFile + ":details", "original");
++        _manager.PostManagedStorageMigrationCommitAsync = (_, _) =>
++        {
++            string file = changeSource ? sourceFile : destinationFile;
++            DateTime stamp = File.GetLastWriteTimeUtc(file);
++            File.WriteAllText(file + ":details", "modified");
++            File.SetLastWriteTimeUtc(file, stamp);
++            return Task.CompletedTask;
++        };
++
++        var result = await _manager.UpdateDefaultManagedStorageRootAsync(New);
++        Assert.Equal(0, result.CleanedSourceFileCount);
++        Assert.Equal(1, result.RemainingSourceFileCount);
++        var retry = await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(0, retry.CleanedFileCount);
++        Assert.Equal(1, retry.RemainingFileCount);
++        Assert.Equal(changeSource ? "modified" : "original", File.ReadAllText(sourceFile + ":details"));
++        Assert.Equal(changeSource ? "original" : "modified", File.ReadAllText(destinationFile + ":details"));
++    }
++
++    [Fact]
++    public async Task LegacyCleanupJournalWithoutContentHashKeepsOriginal()
++    {
++        string sourceFile = Path.Combine(Source, "file.txt");
++        File.WriteAllText(sourceFile, "original");
++        var service = _manager.StorageMigration;
++        var folder = new ManagedStorageMigrationFolder(Widget.Id, Widget.Name, "A",
++            Source, Destination, Widget.ManagedFolderName, Widget.MappedFolderPath);
++        var (journal, _) = await service.CopyAsync(Old, New, [folder], RetainOptions());
++        journal.State = "Committed";
++        journal.CleanupPending = true;
++        journal.RemainingSourceFiles = 1;
++        await service.SaveAsync(journal);
++
++        string path = Assert.Single(Directory.GetFiles(_settings.ManagedStorageMigrationDirectory, "*.json"));
++        JsonNode oldJournal = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
++        Assert.True(Assert.Single(oldJournal["entries"]!.AsArray())!.AsObject().Remove("verifiedContentHash"));
++        await File.WriteAllTextAsync(path, oldJournal.ToJsonString());
++
++        var retry = await service.RetrySourceCleanupAsync(New, CancellationToken.None);
++        Assert.Equal(0, retry.CleanedFileCount);
++        Assert.Equal(1, retry.RemainingFileCount);
++        Assert.Equal("original", await File.ReadAllTextAsync(sourceFile));
++        Assert.Equal("original", await File.ReadAllTextAsync(Path.Combine(Destination, "file.txt")));
++    }
++
+     [Fact]
+     public async Task CleanupInterruptedCopies_RemovesOnlyJournalVerifiedCopiesAndUnblocksAfterSourceChange()
+     {
+@@ -650,6 +715,232 @@ public sealed class ManagedStorageCopyMigrationTests : IDisposable
+         Assert.Equal("edited-after-stop", File.ReadAllText(Path.Combine(Destination, "one.txt")));
+     }
+ 
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task CleanupInterruptedCopies_PreservesUserEditedDestination(bool namedStream)
++    {
++        await StopAfterFirstCopyAsync();
++        string destination = Assert.Single(Directory.GetFiles(Destination));
++        var evidence = Assert.Single(ReadJournal().Entries, e => e.DestinationIdentity is not null);
++        Assert.NotNull(evidence.VerifiedContentHash);
++        DateTime timestamp = File.GetLastWriteTimeUtc(destination);
++        string changed = namedStream ? destination + ":user" : destination;
++        File.WriteAllText(changed, "xyz");
++        File.SetLastWriteTimeUtc(destination, timestamp);
++
++        var result = await _manager.CleanupInterruptedMigrationCopiesAsync(New);
++        Assert.Equal(0, result.CleanedFileCount);
++        Assert.Equal(1, result.RemainingFileCount);
++        Assert.NotNull(ReadJournal());
++        Assert.Equal("xyz", File.ReadAllText(changed));
++        Assert.Equal("one", File.ReadAllText(Path.Combine(Source, "one.txt")));
++    }
++
++    [Fact]
++    public async Task CleanupInterruptedCopies_PreservesLegacyCopyWithoutContentEvidence()
++    {
++        await StopAfterFirstCopyAsync();
++        string journalFile = Assert.Single(Directory.GetFiles(_settings.ManagedStorageMigrationDirectory, "*.json"));
++        var legacy = JsonNode.Parse(await File.ReadAllTextAsync(journalFile))!;
++        var copied = Assert.Single(legacy["entries"]!.AsArray(), e => e!["destinationIdentity"] is not null)!;
++        Assert.True(copied.AsObject().Remove("verifiedContentHash"));
++        await File.WriteAllTextAsync(journalFile, legacy.ToJsonString());
++
++        var result = await _manager.CleanupInterruptedMigrationCopiesAsync(New);
++        Assert.Equal(0, result.CleanedFileCount);
++        Assert.Equal(1, result.RemainingFileCount);
++        Assert.Equal("one", File.ReadAllText(Path.Combine(Destination, "one.txt")));
++        Assert.Equal("one", File.ReadAllText(Path.Combine(Source, "one.txt")));
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task ResumingKeepsOriginalReceiptWhenBothCopiesChangeOrDestinationIsReplaced(bool replaceDestination)
++    {
++        await StopAfterFirstCopyAsync();
++        string source = Path.Combine(Source, "one.txt");
++        string destination = Path.Combine(Destination, "one.txt");
++        var receipt = Assert.Single(ReadJournal().Entries, e => e.VerifiedContentHash is not null);
++        if (replaceDestination)
++        {
++            string replacement = Path.Combine(_root, "new-file.txt");
++            File.WriteAllText(replacement, "one");
++            File.SetLastWriteTimeUtc(replacement, File.GetLastWriteTimeUtc(destination));
++            File.Move(replacement, destination, overwrite: true);
++        }
++        else
++        {
++            foreach (string path in new[] { source, destination })
++            {
++                DateTime stamp = File.GetLastWriteTimeUtc(path);
++                File.WriteAllText(path, "new");
++                File.SetLastWriteTimeUtc(path, stamp);
++            }
++        }
++
++        var error = await Assert.ThrowsAsync<StorageMigrationException>(() =>
++            _manager.UpdateDefaultManagedStorageRootAsync(New, RetainOptions()));
++        Assert.Equal(replaceDestination ? StorageMigrationProblem.DestinationConflict : StorageMigrationProblem.SourceChanged,
++            error.Problem);
++        var saved = Assert.Single(ReadJournal().Entries, e => e.VerifiedContentHash is not null);
++        Assert.Equal(receipt.VerifiedContentHash, saved.VerifiedContentHash);
++        Assert.Equal(receipt.DestinationIdentity, saved.DestinationIdentity);
++        Assert.Equal(replaceDestination ? "one" : "new", File.ReadAllText(source));
++        Assert.Equal(File.ReadAllText(source), File.ReadAllText(destination));
++    }
++
++    [Fact]
++    public async Task CrossVolumeCleanup_PreservesLateDirectoryStreamsAndCanRetryWithOnlyDirectoriesLeft()
++    {
++        string known = Directory.CreateDirectory(Path.Combine(Source, "folder")).FullName;
++        string late = Path.Combine(Source, "late");
++        File.WriteAllText(Path.Combine(Source, "file.txt"), "copy");
++        _manager.PostManagedStorageMigrationCommitAsync = (_, _) =>
++        {
++            Directory.CreateDirectory(late);
++            foreach (string path in new[] { known, late, Old })
++                File.WriteAllText(path + ":details", "directory data");
++            return Task.CompletedTask;
++        };
++        var result = await _manager.UpdateDefaultManagedStorageRootAsync(New);
++        Assert.Equal(1, result.CleanedSourceFileCount);
++        Assert.Equal(3, result.RemainingSourceFileCount);
++        Assert.Equal("copy", File.ReadAllText(Path.Combine(Destination, "file.txt")));
++        var retry = await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(3, retry.RemainingFileCount);
++        Assert.Empty(ReadJournal().Entries);
++        foreach (string path in new[] { known, late, Old })
++        {
++            Assert.Equal("directory data", File.ReadAllText(path + ":details"));
++            File.Delete(path + ":details");
++        }
++        var complete = await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(0, complete.RemainingFileCount);
++        Assert.False(Directory.Exists(Old));
++    }
++
++    [Fact]
++    public async Task CrossVolumeCleanup_UnavailableTransactionsRetainOriginalUntilRetry()
++    {
++        string original = Path.Combine(Source, "local.txt");
++        File.WriteAllText(original, "local contents");
++        Assert.True(StorageMigrationNativeMethods.SupportsNamedStreams(original));
++        _manager.StorageMigration.AllowTransactionalCleanup = false;
++
++        var pending = await _manager.UpdateDefaultManagedStorageRootAsync(New);
++        Assert.Equal(0, pending.CleanedSourceFileCount);
++        Assert.Equal(1, pending.RemainingSourceFileCount);
++        Assert.True(ReadJournal().CleanupPending);
++        Assert.Equal("local contents", File.ReadAllText(original));
++        Assert.Equal("local contents", File.ReadAllText(Path.Combine(Destination, "local.txt")));
++
++        _manager.StorageMigration.AllowTransactionalCleanup = true;
++        var retry = await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(1, retry.CleanedFileCount);
++        Assert.Equal(0, retry.RemainingFileCount);
++        Assert.False(File.Exists(original));
++    }
++
++    [Fact]
++    public async Task CancelledDirectoryOnlyRetryRetainsJournalAndDirectory()
++    {
++        string pending = Directory.CreateDirectory(Path.Combine(Source, "pending")).FullName;
++        File.WriteAllText(Path.Combine(Source, "file.txt"), "copy");
++        _manager.PostManagedStorageMigrationCommitAsync = (_, _) =>
++        {
++            File.WriteAllText(pending + ":details", "preserve");
++            return Task.CompletedTask;
++        };
++        var initial = await _manager.UpdateDefaultManagedStorageRootAsync(New);
++        Assert.Equal(1, initial.RemainingSourceFileCount);
++        Assert.Empty(ReadJournal().Entries);
++        File.Delete(pending + ":details");
++
++        var cancelled = await _manager.StorageMigration.RetrySourceCleanupAsync(New, new CancellationToken(canceled: true));
++        Assert.Equal(1, cancelled.RemainingFileCount);
++        Assert.True(Directory.Exists(pending));
++        Assert.True(ReadJournal().CleanupPending);
++        var finished = await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(0, finished.RemainingFileCount);
++        Assert.False(Directory.Exists(pending));
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task CancellingDuringDirectoryCleanupLeavesRemainingDirectoryAndPermitsRetry(bool interruptedDestination)
++    {
++        Directory.CreateDirectory(Path.Combine(Source, "longer-first"));
++        Directory.CreateDirectory(Path.Combine(Source, "next"));
++        if (interruptedDestination) await StopAfterFirstCopyAsync();
++        else File.WriteAllText(Path.Combine(Source, "file.txt"), "copy");
++
++        string[] directories = ["longer-first", "next"];
++        string root = interruptedDestination ? Destination : Source;
++        using var cancellation = new CancellationTokenSource();
++        _manager.StorageMigration.DeleteEmptyDirectory = (path, allowTransactions, token) =>
++        {
++            if (path == Path.Combine(root, directories[1])) cancellation.Cancel();
++            return StorageMigrationNativeMethods.TryDeleteEmptyDirectory(path, allowTransactions, token);
++        };
++
++        if (interruptedDestination)
++            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
++                _manager.StorageMigration.CleanupInterruptedDestinationCopiesAsync(New, cancellation.Token));
++        else
++        {
++            var result = await _manager.UpdateDefaultManagedStorageRootAsync(New,
++                new ManagedStorageMigrationOptions(CancellationToken: cancellation.Token));
++            Assert.True(result.RemainingSourceFileCount > 0);
++            Assert.True(ReadJournal().CleanupPending);
++        }
++        Assert.True(cancellation.IsCancellationRequested);
++        Assert.False(Directory.Exists(Path.Combine(root, directories[0])));
++        Assert.True(Directory.Exists(Path.Combine(root, directories[1])));
++        Assert.NotNull(ReadJournal());
++
++        var retry = interruptedDestination
++            ? await _manager.CleanupInterruptedMigrationCopiesAsync(New)
++            : await _manager.RetryManagedStorageSourceCleanupAsync(New);
++        Assert.Equal(0, retry.RemainingFileCount);
++        Assert.False(Directory.Exists(Path.Combine(root, directories[1])));
++        string retained = interruptedDestination ? Path.Combine(Source, "one.txt") : Path.Combine(Destination, "file.txt");
++        Assert.Equal(interruptedDestination ? "one" : "copy", File.ReadAllText(retained));
++    }
++
++    [Theory]
++    [InlineData(false, false)]
++    [InlineData(false, true)]
++    [InlineData(true, false)]
++    [InlineData(true, true)]
++    public void TransactionalCleanup_RejectsNewStreamsAndRestoresAttributesOnAbort(bool directory, bool readOnly)
++    {
++        string target = Path.Combine(Source, "owned");
++        if (directory) Directory.CreateDirectory(target);
++        else File.WriteAllText(target, "payload");
++        if (readOnly) File.SetAttributes(target, File.GetAttributes(target) | FileAttributes.ReadOnly);
++        var originalAttributes = File.GetAttributes(target);
++        bool observedGuard = false;
++        Assert.False(StorageMigrationNativeMethods.TryDeleteStorageItem(target, directory, _ =>
++        {
++            observedGuard = true;
++            Exception? error = Record.Exception(() =>
++            {
++                using var writer = new FileStream(target + ":new", FileMode.CreateNew, FileAccess.Write,
++                    FileShare.ReadWrite | FileShare.Delete);
++            });
++            Assert.True(error is IOException or UnauthorizedAccessException);
++            return false;
++        }));
++        Assert.True(observedGuard);
++        Assert.Equal(originalAttributes, File.GetAttributes(target));
++        if (!directory) Assert.Equal("payload", File.ReadAllText(target));
++        Assert.True(StorageMigrationNativeMethods.TryDeleteStorageItem(target, directory, _ => true));
++        Assert.False(File.Exists(target) || Directory.Exists(target));
++    }
++
+     [Fact]
+     public async Task SameVolumeMove_InstantlyMovesDirectoriesAndPrunesEmptyOriginRoot()
+     {
+diff --git a/tests/DeskCue.Tests/StorageMigrationAndFolderWatcherBurstTests.cs b/tests/DeskCue.Tests/StorageMigrationAndFolderWatcherBurstTests.cs
+index 3176305b7f62a355a2d01a90bcf97ab0c28941a4..892474a5e2bf5f6dbf1f3785d1cb785723b65274 100644
+--- a/tests/DeskCue.Tests/StorageMigrationAndFolderWatcherBurstTests.cs
++++ b/tests/DeskCue.Tests/StorageMigrationAndFolderWatcherBurstTests.cs
+@@ -78,6 +78,23 @@ public sealed class StorageMigrationAndFolderWatcherBurstTests : IDisposable
+         Assert.Equal(fixedWriteUtc, File.GetLastWriteTimeUtc(destFile));
+     }
+ 
++    [Fact]
++    public void HashStorageFile_DetectsNamedStreamAddedDuringRead()
++    {
++        string file = Path.Combine(_tempRoot, "stream-inventory.txt");
++        File.WriteAllText(file, "original");
++        bool added = false;
++        Assert.Throws<IOException>(() => FileService.HashStorageFile(file, CancellationToken.None, _ =>
++        {
++            if (added) return;
++            File.WriteAllText(file + ":late", "arrived while reading");
++            added = true;
++        }));
++        Assert.True(added);
++        Assert.Equal("original", File.ReadAllText(file));
++        Assert.Equal("arrived while reading", File.ReadAllText(file + ":late"));
++    }
++
+     [Fact]
+     public async Task ManagedStorageMigration_UsnAcceleratedCopyCommitsAndDetectsSameSizeSourceMutation()
+     {
+@@ -90,7 +107,7 @@ public sealed class StorageMigrationAndFolderWatcherBurstTests : IDisposable
+         string filePath = Path.Combine(srcWidgetDir, "notes.txt");
+         File.WriteAllText(filePath, "AAAA-BBBB-CCCC-DDDD", Encoding.UTF8);
+ 
+-        var service = new ManagedStorageMigrationService(journalDir);
++        var service = new ManagedStorageMigrationService(journalDir) { ReadFileUsn = _ => 45309 };
+         var folders = new[]
+         {
+             new ManagedStorageMigrationFolder("box-1", "Box 1", "Box1", srcWidgetDir, dstWidgetDir, "Box1", srcWidgetDir)
+@@ -111,10 +128,10 @@ public sealed class StorageMigrationAndFolderWatcherBurstTests : IDisposable
+         Assert.Equal("AAAA-BBBB-CCCC-DDDD", await File.ReadAllTextAsync(Path.Combine(dstWidgetDir, "notes.txt")));
+         Assert.False(Directory.Exists(journal.TemporaryDirectory));
+ 
+-        // Now verify same-length + restored-timestamp tamper during Verifying is still caught via USN/hash check.
++        // Replay a filesystem that returns the same USN before and after a write.
+         string newRootTamper = Directory.CreateDirectory(Path.Combine(_tempRoot, "NewManagedTamper")).FullName;
+         string dstTamperDir = Path.Combine(newRootTamper, "Box1");
+-        var tamperService = new ManagedStorageMigrationService(journalDir);
++        var tamperService = new ManagedStorageMigrationService(journalDir) { ReadFileUsn = _ => 45309 };
+         DateTime originalWriteUtc = File.GetLastWriteTimeUtc(filePath);
+         bool mutatedDuringVerify = false;
+         tamperService.PhaseObserver = phase =>

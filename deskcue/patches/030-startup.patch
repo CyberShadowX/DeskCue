@@ -1,0 +1,1179 @@
+diff --git a/src/DeskCue/App.Startup.cs b/src/DeskCue/App.Startup.cs
+index 687f3c186d7db734d0a5ca30b5bdfa2c66e687bc..c80806d10267c691d2d027c785a036a3ef8e5c64 100644
+--- a/src/DeskCue/App.Startup.cs
++++ b/src/DeskCue/App.Startup.cs
+@@ -285,13 +285,14 @@ public partial class App
+     /// </summary>
+     private void WatchShellAboveAppTrayFailure(Task<bool>? trayCreation)
+     {
+-        if (trayCreation is null ||
+-            _startupElevationAssessment.Mismatch != ShellIntegrityMismatch.ShellAboveApp)
++        if (trayCreation is null)
+         {
+             return;
+         }
+ 
+-        _ = ShowShellElevationNoticeWhenTrayFailsAsync(trayCreation);
++        SafeFireAndForget(
++            () => ShowShellElevationNoticeWhenTrayFailsAsync(trayCreation),
++            "shell-elevation-notice");
+     }
+ 
+     /// <summary>
+diff --git a/src/DeskCue/App.xaml.cs b/src/DeskCue/App.xaml.cs
+index bf6007db81431b223072b7b7d2b5d226888ca6dc..c2acc8a50860a35e1375fd59c1933a7aa716989c 100644
+--- a/src/DeskCue/App.xaml.cs
++++ b/src/DeskCue/App.xaml.cs
+@@ -40,6 +40,10 @@ namespace DeskCue;
+ /// </summary>
+ public partial class App : Application
+ {
++    // Avoid beforefieldinit: test hosts must inject their isolated data paths
++    // before the runtime captures the process-wide log/activation locations.
++    static App() { }
++
+     private const double TrayMenuItemWidth = 176;
+     private const int TrayContextMenuFallbackOffsetPixels = 24;
+     private const int TrayContextMenuEstimatedWidth = (int)TrayMenuItemWidth + 16;
+@@ -226,10 +230,12 @@ public partial class App : Application
+     private bool _externalActivationHandling;
+     private DateTimeOffset? _lastBareExternalActivationAtUtc;
+     private readonly bool _processStartupLaunchDetected;
+-    private readonly StartupElevationAssessment _startupElevationAssessment = new(false, false, false, false);
++    private StartupElevationAssessment _startupElevationAssessment = new(false, null, false, false);
++    private readonly CancellationTokenSource _startupElevationCancellation = new();
+ 
+     /// <summary>
+-    /// Cached launch-time elevation snapshot. Same-level fully-elevated
++    /// Latest startup elevation assessment. Unknown shell state is retained
++    /// until a bounded asynchronous reassessment completes. Fully-elevated
+     /// sessions read <see cref="ShellIntegrityMismatch.None"/> here; surface
+     /// code uses the mismatch leg to tell "drag-in is blocked" (app above
+     /// shell) apart from same-level sessions where drag-in works.
+@@ -482,56 +488,24 @@ public partial class App : Application
+         _startupElevationAssessment = DragDropPermissionService.AssessStartupElevation();
+         if (_startupElevationAssessment.IsCurrentProcessElevated)
+         {
+-            Log(
+-                $"[Elevation] Elevated launch detected " +
+-                $"uacDisabled={_startupElevationAssessment.IsUacDisabled} " +
+-                $"explorerElevated={_startupElevationAssessment.IsExplorerElevated} " +
+-                $"canRelaunch={_startupElevationAssessment.CanRelaunchUnelevated} " +
+-                $"mismatch={_startupElevationAssessment.Mismatch}");
+-            if (_startupElevationAssessment.Mismatch == ShellIntegrityMismatch.AppAboveShell)
++            // Explorer may not have created its desktop at logon. Only probe
++            // before the mutex, never replay an activation. If still unknown,
++            // the existing asynchronous check runs before widget creation.
++            if (_processStartupLaunchDetected && !SkipAutomaticElevationRepair &&
++                !_startupElevationAssessment.ExplorerTokenKnown)
+             {
+-                _ = DragDropPermissionService.ClearElevationCompatibilityFlags();
+-                _ = DragDropPermissionService.ClearShortcutRunAsFlags();
+-
+-                bool alreadyRelaunchedForElevation =
+-                    TryGetAwaitParentExitProcessId(commandLineArgs) is not null;
+-                bool automatedHarnessLaunch = IsAutomatedProbeOrSmokeLaunch(commandLineArgs);
+-                if (_startupElevationAssessment.CanRelaunchUnelevated &&
+-                    !alreadyRelaunchedForElevation &&
+-                    !notificationLaunch &&
+-                    !automatedHarnessLaunch)
+-                {
+-                    string? packagedProtocolUri = DeskCueProtocolActivationService.TryExtractProtocolUri(
+-                        null,
+-                        SingleInstanceAndActivationInterop.TryGetPackagedProtocolUri(Log));
+-                    string relaunchArguments = BuildUnelevatedRelaunchArguments(
+-                        commandLineArgs,
+-                        Environment.ProcessId,
+-                        includeStartupFlagWhenMissing: _processStartupLaunchDetected,
+-                        packagedProtocolUri);
+-                    if (DragDropPermissionService.TryRelaunchAsExplorerUser(
+-                            relaunchArguments, waitForShell: _processStartupLaunchDetected))
+-                    {
+-                        Log(
+-                            $"[Elevation] Pre-mutex launch relaunched unelevated " +
+-                            $"(startup={_processStartupLaunchDetected}); exiting elevated instance");
+-                        StartupHealth.Cancel();
+-                        _startupSessionLedger?.MarkCleanExit();
+-                        DrainLogQueue();
+-                        Environment.Exit(0);
+-                    }
++                _ = ShellUnelevatedLaunch.CanRelaunchThroughDesktop(waitForShell: true, Log);
++                _startupElevationAssessment = DragDropPermissionService.AssessStartupElevation();
++            }
+ 
+-                    Log("[Elevation] Pre-mutex unelevated relaunch failed; ordinary launches require Explorer.");
+-                }
+-                else
+-                {
+-                    Log(
+-                        "[Elevation] Pre-mutex unelevated relaunch skipped " +
+-                        $"(canRelaunch={_startupElevationAssessment.CanRelaunchUnelevated}, " +
+-                        $"alreadyRelaunched={alreadyRelaunchedForElevation}, " +
+-                        $"notification={notificationLaunch}, " +
+-                        $"harness={automatedHarnessLaunch}); continuing elevated");
+-                }
++            LogStartupElevationAssessment();
++            if (TryRelaunchForStartupElevation())
++            {
++                Log($"[Elevation] Pre-mutex unelevated handoff started (startup={_processStartupLaunchDetected})");
++                StartupHealth.Cancel();
++                // No startup ledger or single-instance objects exist until after this handoff.
++                DrainLogQueue();
++                Environment.Exit(0);
+             }
+         }
+ 
+@@ -1322,6 +1296,15 @@ public partial class App : Application
+             });
+ 
+             InitializeStartupWindowLifetime();
++            // Empty FileSurfaceContent views capture elevation in their
++            // constructor. Publish the bounded initial assessment before any
++            // restored/default widget can be constructed, not just before the
++            // final notice. Later decision/tray paths still probe afresh.
++            await RunOptionalStartupStepAsync("elevation-assessment", RefreshStartupElevationAsync);
++            if (IsShuttingDown)
++            {
++                return;
++            }
+ 
+             // The diagnostic report walks a snapshot of every process on the
+             // machine plus several registry hives; none of it gates startup,
+@@ -2088,7 +2071,11 @@ public partial class App : Application
+ 
+             await EnsureStartupProducedUsableSurfaceAsync();
+ 
+-            RunOptionalStartupStep("elevation-notice", ShowElevationNoticeIfNeeded);
++            await RunOptionalStartupStepAsync("elevation-notice", HandleStartupElevationAsync);
++            if (IsShuttingDown)
++            {
++                return;
++            }
+ 
+             CompleteStartupTracking();
+             RunOptionalStartupStep("crash-recovery", StartCrashRecovery);
+@@ -5356,8 +5343,8 @@ public partial class App : Application
+ 
+     /// <summary>
+     /// Shows the elevation notice once startup has produced a usable
+-    /// surface. Skipped for unattended launches (the constructor already
+-    /// attempted a silent unelevated relaunch; nobody is watching a dialog)
++    /// surface. Skipped for unattended mismatches (the async startup handler
++    /// attempted a verified unelevated relaunch; nobody is watching a dialog)
+     /// and on shutdown. The asymmetric mismatch keeps its every-time notice
+     /// (self-healable, the user should act each elevated launch); since
+     /// 2026-10-22 the same-level elevated desktop — silent for years — gets
+@@ -5370,7 +5357,8 @@ public partial class App : Application
+     private void ShowElevationNoticeIfNeeded()
+     {
+ #if !DESKCUE_PGO_INSTRUMENTATION
+-        if (!_startupElevationAssessment.IsCurrentProcessElevated ||
++        if (UiDispatch.Phase != UiDispatch.PhaseKind.Ready || !UiDispatch.HasAccess ||
++            !_startupElevationAssessment.IsCurrentProcessElevated ||
+             IsShuttingDown ||
+             _elevationNoticeWindow is not null)
+         {
+@@ -5383,7 +5371,7 @@ public partial class App : Application
+             {
+                 // Do not steal focus at logon. Recheck a shell that may have
+                 // finished starting since the pre-mutex assessment.
+-                if (ShellUnelevatedLaunch.IsShellWindowElevated() != true)
++                if (!SkipAutomaticElevationRepair && ShellUnelevatedLaunch.IsShellWindowElevated() == false)
+                 {
+                     bool shown = ShowSettingsNotification(
+                         "Startup.ElevationNotice.Title", "Tray.StartupElevationMismatch.Message",
+@@ -5397,8 +5385,12 @@ public partial class App : Application
+             // DeskCue elevated, so scrub them while the notice is up — whether
+             // the user exits via the button or the window X, their next normal
+             // launch must be able to land unelevated. Failures log only.
+-            _ = DragDropPermissionService.ClearElevationCompatibilityFlags();
+-            _ = DragDropPermissionService.ClearShortcutRunAsFlags();
++            if (StartupElevationPolicy.ShouldRepairCompatibilityFlags(
++                    _startupElevationAssessment, SkipAutomaticElevationRepair))
++            {
++                _ = DragDropPermissionService.ClearElevationCompatibilityFlags();
++                _ = DragDropPermissionService.ClearShortcutRunAsFlags();
++            }
+ 
+             var elevatedWindow = CreateTrackedElevationNoticeWindow();
+             _elevationNoticeWindow = elevatedWindow;
+@@ -5488,20 +5480,43 @@ public partial class App : Application
+             trayCreated = false;
+         }
+ 
+-        if (trayCreated ||
+-            IsStartupMode ||
+-            IsShuttingDown ||
+-            _elevationNoticeWindow is not null)
++        if (trayCreated || IsShuttingDown || UiDispatch.Phase != UiDispatch.PhaseKind.Ready)
+         {
+             return;
+         }
+ 
+-        var shellNoticeWindow = CreateTrackedElevationNoticeWindow();
+-        _elevationNoticeWindow = shellNoticeWindow;
+-        SubscribeWindowClosedOnce(shellNoticeWindow, () => { if (ReferenceEquals(_elevationNoticeWindow, shellNoticeWindow)) _elevationNoticeWindow = null; });
+-        ThemeService.TrackWindow(_elevationNoticeWindow);
+-        _elevationNoticeWindow.Activate();
+-        Log("[Elevation] Notice shown for shell-above-app tray failure");
++        try
++        {
++            await UiDispatch.RunAsync(() =>
++            {
++                if (!IsShuttingDown && !IsStartupMode && _elevationNoticeWindow is null)
++                {
++                    // A tray retry can outlive the original assessment or a
++                    // shell restart. Revalidate before showing any explanation.
++                    _startupElevationAssessment = DragDropPermissionService.AssessStartupElevation();
++                    if (_startupElevationAssessment.Mismatch == ShellIntegrityMismatch.ShellAboveApp)
++                    {
++                        var shellNoticeWindow = CreateTrackedElevationNoticeWindow();
++                        _elevationNoticeWindow = shellNoticeWindow;
++                        SubscribeWindowClosedOnce(shellNoticeWindow, () =>
++                        {
++                            if (ReferenceEquals(_elevationNoticeWindow, shellNoticeWindow))
++                            {
++                                _elevationNoticeWindow = null;
++                            }
++                        });
++                        ThemeService.TrackWindow(shellNoticeWindow);
++                        shellNoticeWindow.Activate();
++                        Log("[Elevation] Notice shown for shell-above-app tray failure");
++                    }
++                }
++                return Task.CompletedTask;
++            });
++        }
++        catch (OperationCanceledException) when (IsShuttingDown || UiDispatch.Phase != UiDispatch.PhaseKind.Ready)
++        {
++            // Dispatcher teardown cancels delayed UI work.
++        }
+     }
+ 
+     public void ShowOnboarding(bool resumeProgress = false)
+@@ -7208,6 +7223,7 @@ public partial class App : Application
+     private async Task<bool> ShutdownCoreAsync()
+     {
+         Interlocked.Exchange(ref s_shutdownRequested, 1);
++        _startupElevationCancellation.Cancel();
+         // The canonical shutdown moment for UI dispatch: drop pending
+         // deferrals and refuse further dispatch so nothing replays post-exit.
+         DeskCue.Platform.UiDispatch.MarkShutdown();
+diff --git a/src/DeskCue/Platform/PackagedUnelevatedRelaunch.cs b/src/DeskCue/Platform/PackagedUnelevatedRelaunch.cs
+index 9fed51311758e3d05cb8d39ffdfe35ecd04c3575..937f5e28b3e10b8b9fa7d7e28cce6b8c3ee5f804 100644
+--- a/src/DeskCue/Platform/PackagedUnelevatedRelaunch.cs
++++ b/src/DeskCue/Platform/PackagedUnelevatedRelaunch.cs
+@@ -14,10 +14,8 @@ namespace DeskCue.Platform;
+ #endif
+ 
+ /// <summary>
+-/// Relaunches a packaged (MSIX / Microsoft Store) application at Explorer's
+-/// Medium integrity by delegating <c>shell:AppsFolder\&lt;AUMID&gt;</c>
+-/// activation (with command-line arguments) through the desktop Explorer's
+-/// hosted <c>IShellDispatch2::ShellExecute</c> automation object.
++/// Delegates executable launches and packaged AppsFolder activations to the
++/// desktop Explorer's <c>IShellDispatch2::ShellExecute</c> automation object.
+ /// </summary>
+ internal static unsafe partial class PackagedUnelevatedRelaunch
+ {
+@@ -91,28 +89,11 @@ internal static unsafe partial class PackagedUnelevatedRelaunch
+     [LibraryImport("oleaut32.dll")]
+     private static partial int VariantClear(ref NativeVariant pvarg);
+ 
+-    public static bool TryRelaunchPackagedAppViaExplorer(
+-        string appUserModelId,
+-        string? arguments,
+-        Action<string>? log = null)
+-    {
+-        if (!TryFormatAppsFolderTarget(appUserModelId, out string appsFolderTarget))
+-        {
+-            log?.Invoke("[PackagedUnelevatedRelaunch] Invalid AUMID for AppsFolder relaunch");
+-            return false;
+-        }
+-
+-        return RunShellExecuteOnStaWorker(
+-            appsFolderTarget,
+-            arguments ?? string.Empty,
+-            string.Empty,
+-            log);
+-    }
+-
+     /// <summary>
+     /// Launches an executable or shell target at Explorer's Medium integrity via
+     /// the desktop shell's <c>IShellDispatch2::ShellExecute</c> automation
+-    /// object. A null verb preserves the target's default action.
++    /// object. A null verb preserves the default action. The desktop must
++    /// still belong to the verified standard-user shell at dispatch.
+     /// </summary>
+     public static bool TryShellExecuteViaExplorer(
+         string filePath,
+@@ -256,6 +237,14 @@ internal static unsafe partial class PackagedUnelevatedRelaunch
+                 return false;
+             }
+ 
++            if (desktopHwnd == 0 ||
++                !ShellUnelevatedLaunch.CanUseDesktopAutomation(
++                    ShellUnelevatedLaunch.IsShellWindowElevated(new IntPtr(desktopHwnd))))
++            {
++                log?.Invoke("[PackagedUnelevatedRelaunch] Desktop automation owner is not a verified standard-user shell");
++                return false;
++            }
++
+             _ = CoAllowSetForegroundWindow(shellDispatch, 0);
+             return InvokeShellExecute(shellDispatch, appsFolderTarget, arguments, workingDirectory, log, verb, beginDispatch);
+         }
+diff --git a/src/DeskCue/Platform/ShellUnelevatedLaunch.cs b/src/DeskCue/Platform/ShellUnelevatedLaunch.cs
+index b961b97013d0c58ccea71888b70e4c4e1925a2a9..d73a4d0c028bb43ed071c4f8e8d53c562264887d 100644
+--- a/src/DeskCue/Platform/ShellUnelevatedLaunch.cs
++++ b/src/DeskCue/Platform/ShellUnelevatedLaunch.cs
+@@ -76,9 +76,10 @@ internal static class ShellUnelevatedLaunch
+     /// cannot be probed (mid-restart, or no shell window exists). Callers
+     /// pick their own conservative fallback for the null case.
+     /// </summary>
+-    public static bool? IsShellWindowElevated() => ProbeShell(out _);
++    public static bool? IsShellWindowElevated(IntPtr expectedDesktopWindow = default) =>
++        ProbeShell(out _, expectedDesktopWindow);
+ 
+-    private static bool? ProbeShell(out int error)
++    private static bool? ProbeShell(out int error, IntPtr expectedDesktopWindow = default)
+     {
+         error = 0;
+         IntPtr shellWindow = GetShellWindow();
+@@ -96,7 +97,23 @@ internal static class ShellUnelevatedLaunch
+             return null;
+         }
+ 
+-        try { return ReadProcessElevation(process, out error); }
++        try
++        {
++            bool? elevated = ReadProcessElevation(process, out error);
++            // Explorer can restart while probing. An earlier COM object may
++            // still answer even though it no longer owns the current desktop.
++            if (GetShellWindow() != shellWindow ||
++                GetWindowThreadProcessId(shellWindow, out uint currentShellPid) == 0 ||
++                currentShellPid != explorerProcessId ||
++                (expectedDesktopWindow != IntPtr.Zero &&
++                 (GetWindowThreadProcessId(expectedDesktopWindow, out uint desktopPid) == 0 ||
++                  desktopPid != explorerProcessId)))
++            {
++                return null;
++            }
++
++            return elevated;
++        }
+         finally { CloseHandle(process); }
+     }
+ 
+@@ -167,4 +184,6 @@ internal static class ShellUnelevatedLaunch
+     /// </summary>
+     internal static bool DecideRestartAtShellIntegrity(bool callerElevated, bool? shellElevated) =>
+         callerElevated && shellElevated == false;
++
++    internal static bool CanUseDesktopAutomation(bool? shellElevated) => shellElevated == false;
+ }
+diff --git a/src/DeskCue/Services/DragDropPermissionService.cs b/src/DeskCue/Services/DragDropPermissionService.cs
+index da6fa0fbe400fb7748aea066cb21375bb6233944..e5aa683079229847db253d603d08ce4f09d158dc 100644
+--- a/src/DeskCue/Services/DragDropPermissionService.cs
++++ b/src/DeskCue/Services/DragDropPermissionService.cs
+@@ -1,4 +1,5 @@
+ using System.Diagnostics;
++using System.Globalization;
+ using System.Runtime.InteropServices;
+ using System.Security.Principal;
+ using DeskCue.Helpers;
+@@ -82,7 +83,11 @@ public enum ShellIntegrityMismatch
+     /// <summary>Explorer is elevated while DeskCue is not: UIPI blocks tray
+     /// creation and cross-level drag. Not self-healable (the app cannot
+     /// change the shell's token); degrade and explain instead.</summary>
+-    ShellAboveApp
++    ShellAboveApp,
++
++    /// <summary>The shell is absent, changing, or its token cannot be read.
++    /// This is not evidence of an integrity mismatch.</summary>
++    Unknown
+ }
+ 
+ public sealed record DragDropPermissionDiagnostic(
+@@ -97,7 +102,7 @@ public sealed record DragDropPermissionDiagnostic(
+     string StartupStatus,
+     string ShortcutStatus,
+     bool IsCurrentProcessElevated,
+-    bool IsExplorerElevated,
++    bool? IsExplorerElevated,
+     bool IsUacDisabled,
+     bool HasAppCompatIssue,
+     bool HasStartupIssue,
+@@ -119,7 +124,7 @@ public sealed record DragDropPermissionRepairResult(
+ /// </summary>
+ public sealed record StartupElevationAssessment(
+     bool IsCurrentProcessElevated,
+-    bool IsExplorerElevated,
++    bool? IsExplorerElevated,
+     bool IsUacDisabled,
+     bool CanRelaunchUnelevated,
+     bool IsBuiltInAdminAccount = false,
+@@ -132,7 +137,9 @@ public sealed record StartupElevationAssessment(
+     /// way.
+     /// </summary>
+     public ShellIntegrityMismatch Mismatch =>
+-        IsCurrentProcessElevated == IsExplorerElevated
++        IsExplorerElevated is null
++            ? ShellIntegrityMismatch.Unknown
++            : IsCurrentProcessElevated == IsExplorerElevated
+             ? ShellIntegrityMismatch.None
+             : IsCurrentProcessElevated
+                 ? ShellIntegrityMismatch.AppAboveShell
+@@ -148,7 +155,7 @@ public sealed record StartupElevationAssessment(
+     public FullyElevatedSessionAttribution FullyElevatedAttribution =>
+         DragDropPermissionService.DecideFullyElevatedSessionAttribution(
+             IsCurrentProcessElevated,
+-            IsExplorerElevated,
++            IsExplorerElevated == true,
+             IsUacDisabled,
+             IsBuiltInAdminAccount);
+ }
+@@ -204,16 +211,16 @@ public static class DragDropPermissionService
+         // literal (`IsElevated == false`) at one call site — named locals
+         // keep every consumer on the same polarity.
+         bool isCurrentElevated = currentToken.IsElevated == true;
+-        bool isExplorerElevated = explorerToken.IsElevated == true;
+-        bool permissionMismatch = isCurrentElevated && !isExplorerElevated;
++        bool? isExplorerElevated = explorerToken.IsElevated;
++        bool permissionMismatch = isCurrentElevated && isExplorerElevated == false;
+         // Reverse asymmetry (Medium app under an elevated desktop): UIPI
+         // blocks tray creation and cross-level drag here too, but the fix
+         // is on the shell side, not a DeskCue relaunch.
+-        bool shellAboveApp = !isCurrentElevated && isExplorerElevated;
++        bool shellAboveApp = !isCurrentElevated && isExplorerElevated == true;
+         FullyElevatedSessionAttribution fullyElevatedAttribution =
+             DecideFullyElevatedSessionAttribution(
+                 isCurrentElevated,
+-                isExplorerElevated,
++                isExplorerElevated == true,
+                 isUacDisabled,
+                 DetectBuiltInAdminAccount());
+         // Diagnostic-facing form of ComputeCanRelaunchUnelevated: "needs
+@@ -332,7 +339,7 @@ public static class DragDropPermissionService
+                 localizationService),
+             FormatShortcutStatus(shortcutProbes, localizationService),
+             currentToken.IsElevated == true,
+-            explorerToken.IsElevated == true,
++            explorerToken.IsElevated,
+             isUacDisabled,
+             hasAppCompatIssue,
+             hasStartupIssue,
+@@ -469,14 +476,13 @@ public static class DragDropPermissionService
+     public static StartupElevationAssessment AssessStartupElevation()
+     {
+         ProcessTokenSnapshot currentToken = GetCurrentProcessTokenSnapshot();
+-        // The snapshot also informs tray and drag diagnostics. Relaunch
+-        // verifies the actual shell HWND again rather than trusting a
+-        // same-session Explorer process observed during logon.
++        // A failed probe stays unknown: absence during logon is not a
++        // standard-user token and must never offer an unelevated restart.
+         ProcessTokenSnapshot explorerToken = GetExplorerTokenSnapshot();
+         UacPolicySnapshot uacPolicy = GetUacPolicySnapshot();
+         bool isUacDisabled = uacPolicy.EnableLua == 0;
+         bool isCurrentElevated = currentToken.IsElevated == true;
+-        bool isExplorerElevated = explorerToken.IsElevated == true;
++        bool? isExplorerElevated = explorerToken.IsElevated;
+         var assessment = new StartupElevationAssessment(
+             isCurrentElevated,
+             isExplorerElevated,
+@@ -495,9 +501,9 @@ public static class DragDropPermissionService
+     /// a shell handover would spawn another elevated instance,
+     /// so the notice must explain instead of offering a restart.
+     /// </summary>
+-    public static bool ComputeCanRelaunchUnelevated(bool isUacDisabled, bool isExplorerElevated)
++    public static bool ComputeCanRelaunchUnelevated(bool isUacDisabled, bool? isExplorerElevated)
+     {
+-        return !isUacDisabled && !isExplorerElevated;
++        return !isUacDisabled && isExplorerElevated == false;
+     }
+ 
+     /// <summary>
+@@ -510,9 +516,9 @@ public static class DragDropPermissionService
+     internal static bool ComputeNeedsRelaunchDiagnostic(
+         bool isCurrentProcessElevated,
+         bool isUacDisabled,
+-        bool isExplorerElevated)
++        bool? isExplorerElevated)
+     {
+-        return isCurrentProcessElevated && !isUacDisabled && !isExplorerElevated;
++        return isCurrentProcessElevated && !isUacDisabled && isExplorerElevated == false;
+     }
+ 
+     /// <summary>
+@@ -765,31 +771,46 @@ public static class DragDropPermissionService
+     private const string AwaitParentExitMarkerFileName = ".await-parent-exit.pid";
+     private static readonly TimeSpan AwaitParentExitMarkerTtl = TimeSpan.FromSeconds(15);
+ 
+-    internal static void WriteAwaitParentExitFallbackMarker(string additionalArguments, string? rootPathOverride = null)
++    // Explorer may discard AppsFolder arguments. Only the PID can travel separately.
++    internal static bool TryActivateAppsFolder(
++        string arguments,
++        Func<bool> activateViaShell,
++        string? rootPathOverride = null)
+     {
+-        if (string.IsNullOrWhiteSpace(additionalArguments))
++        string[] tokens = arguments.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
++        if (tokens.Length != 0)
+         {
+-            return;
+-        }
+-
+-        string[] tokens = additionalArguments.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+-        int parentPid = 0;
+-        for (int i = 0; i < tokens.Length - 1; i++)
+-        {
+-            if (string.Equals(tokens[i], "--await-parent-exit", StringComparison.OrdinalIgnoreCase) &&
+-                int.TryParse(tokens[i + 1], out int parsedPid) &&
+-                parsedPid > 0)
++            const string parentFlag = "--await-parent-exit";
++            string? pidText = tokens switch
++            {
++                [string flag, string value] when flag.Equals(parentFlag, StringComparison.OrdinalIgnoreCase) => value,
++                [string flag] when flag.StartsWith(parentFlag + "=", StringComparison.OrdinalIgnoreCase) => flag[(parentFlag.Length + 1)..],
++                _ => null
++            };
++            if (!int.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out int parentPid) ||
++                parentPid <= 0 || !TryWriteAwaitParentExitFallbackMarker(parentPid, rootPathOverride))
+             {
+-                parentPid = parsedPid;
+-                break;
++                return false;
+             }
+         }
+ 
+-        if (parentPid <= 0)
++        bool activated = false;
++        try
+         {
+-            return;
++            activated = activateViaShell();
++            return activated;
+         }
++        finally
++        {
++            if (!activated && tokens.Length != 0)
++            {
++                DeleteAwaitParentExitFallbackMarker(rootPathOverride);
++            }
++        }
++    }
+ 
++    private static bool TryWriteAwaitParentExitFallbackMarker(int parentPid, string? rootPathOverride)
++    {
+         try
+         {
+             string root = string.IsNullOrWhiteSpace(rootPathOverride)
+@@ -798,13 +819,15 @@ public static class DragDropPermissionService
+             Directory.CreateDirectory(root);
+             string markerPath = Path.Combine(root, AwaitParentExitMarkerFileName);
+             File.WriteAllText(markerPath, $"{parentPid}|{DateTimeOffset.UtcNow.UtcTicks}", System.Text.Encoding.UTF8);
++            return true;
+         }
+         catch
+         {
++            return false;
+         }
+     }
+ 
+-    internal static void DeleteAwaitParentExitFallbackMarker(string? rootPathOverride = null)
++    private static void DeleteAwaitParentExitFallbackMarker(string? rootPathOverride)
+     {
+         try
+         {
+@@ -864,11 +887,28 @@ public static class DragDropPermissionService
+     /// <c>shell:AppsFolder\&lt;AUMID&gt;</c> is used on Store builds).
+     /// </summary>
+     public static bool TryRelaunchAsExplorerUser(string additionalArguments = "") =>
+-        TryRelaunchAsExplorerUser(additionalArguments, waitForShell: false);
++        ShellUnelevatedLaunch.CanRelaunchThroughDesktop(waitForShell: false, App.Log) &&
++        TryRelaunchAsExplorerUser(AssessStartupElevation(), GetCurrentExePath(), additionalArguments,
++            TryStartReplacementAtShellIntegrity);
++
++    internal static bool TryRelaunchAsExplorerUser(
++        StartupElevationAssessment assessment,
++        string exePath,
++        string additionalArguments,
++        Func<string, string, bool> startAtShellIntegrity)
++    {
++        if (!assessment.CanRelaunchUnelevated ||
++            assessment.IsUacDisabled ||
++            assessment.Mismatch != ShellIntegrityMismatch.AppAboveShell)
++        {
++            return false;
++        }
++
++        return startAtShellIntegrity(exePath, additionalArguments);
++    }
+ 
+-    internal static bool TryRelaunchAsExplorerUser(string additionalArguments, bool waitForShell)
++    private static bool TryStartReplacementAtShellIntegrity(string exePath, string additionalArguments)
+     {
+-        bool standardDesktop = ShellUnelevatedLaunch.CanRelaunchThroughDesktop(waitForShell, App.Log);
+         if (AppDistributionService.Current.IsMicrosoftStore &&
+             AppDistributionService.Current.TryGetPackagedAppUserModelId() is { Length: > 0 } aumid)
+         {
+@@ -876,65 +916,43 @@ public static class DragDropPermissionService
+             // when Explorer is unelevated: launching the alias preserves package
+             // identity AND passes command-line arguments cleanly, whereas
+             // shell:AppsFolder\<AUMID> activation drops CLI arguments.
+-            if (standardDesktop)
++            foreach (string aliasCandidate in GetPackagedExecutionAliasCandidates(aumid))
+             {
+-                foreach (string aliasCandidate in GetPackagedExecutionAliasCandidates(aumid))
+-                {
+-                    if (File.Exists(aliasCandidate) &&
+-                        PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
+-                            aliasCandidate,
+-                            additionalArguments,
+-                            Path.GetDirectoryName(aliasCandidate),
+-                            App.Log))
+-                    {
+-                        return true;
+-                    }
+-                }
+-
+-                WriteAwaitParentExitFallbackMarker(additionalArguments);
+-                if (PackagedUnelevatedRelaunch.TryRelaunchPackagedAppViaExplorer(
+-                        aumid,
++                if (File.Exists(aliasCandidate) &&
++                    PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
++                        aliasCandidate,
+                         additionalArguments,
++                        Path.GetDirectoryName(aliasCandidate),
+                         App.Log))
+                 {
+                     return true;
+                 }
++            }
+ 
+-                DeleteAwaitParentExitFallbackMarker();
++            if (!PackagedUnelevatedRelaunch.TryFormatAppsFolderTarget(aumid, out string appsFolderTarget))
++            {
++                return false;
+             }
+ 
+-            return false;
++            return TryActivateAppsFolder(
++                additionalArguments,
++                () => PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
++                    appsFolderTarget, arguments: null, log: App.Log));
+         }
+ 
+-        string exePath = GetCurrentExePath();
+         if (!File.Exists(exePath))
+         {
+             App.Log("[Elevation] Relaunch skipped: application path unavailable.");
+             return false;
+         }
+ 
+-        // Delegate ShellExecute to Explorer's hosted IShellDispatch2 object
+-        // whenever Explorer runs unelevated so the relaunched process runs
+-        // at Explorer's Medium integrity without PPID spoofing.
+-        if (standardDesktop &&
+-            PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
+-                exePath,
+-                additionalArguments,
+-                Path.GetDirectoryName(exePath),
+-                App.Log))
+-        {
+-            return true;
+-        }
+-
+-        // Never fall back to plain in-process ShellExecute while elevated: it
+-        // inherits the elevated token (re-triggering the elevation gate loop)
+-        // instead of landing at Explorer's Medium integrity.
+-        if (IsCurrentProcessElevated())
+-        {
+-            return false;
+-        }
+-
+-        return TryShellExecute(exePath, additionalArguments);
++        // The desktop automation object verifies its owning shell process.
++        // A failed handoff leaves this instance available for the user.
++        return PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
++            exePath,
++            additionalArguments,
++            Path.GetDirectoryName(exePath),
++            App.Log);
+     }
+ 
+     internal static string ResolveUserAccountControlSettingsLauncherPath(
+@@ -963,26 +981,6 @@ public static class DragDropPermissionService
+         return Win32Helper.OpenFile(ownerWindow, target);
+     }
+ 
+-    private static bool TryShellExecute(string exePath, string additionalArguments = "")
+-    {
+-        try
+-        {
+-            Process.Start(new ProcessStartInfo
+-            {
+-                FileName = exePath,
+-                Arguments = additionalArguments,
+-                UseShellExecute = true,
+-                WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory
+-            });
+-            return true;
+-        }
+-        catch (Exception ex)
+-        {
+-            App.Log($"[DragDropPermission] Relaunch failed: {ex}");
+-            return false;
+-        }
+-    }
+-
+     private static string GetCurrentExePath()
+     {
+         return AppExecutablePath.ResolveMainExecutablePath()
+@@ -1717,68 +1715,52 @@ public static class DragDropPermissionService
+     {
+         try
+         {
+-            uint explorerPid = 0;
+             IntPtr shellWindow = DragDropPermissionNativeMethods.GetShellWindow();
+-            if (shellWindow != IntPtr.Zero)
++            if (shellWindow == IntPtr.Zero)
+             {
+-                _ = DragDropPermissionNativeMethods.GetWindowThreadProcessId(shellWindow, out explorerPid);
++                return ProcessTokenSnapshot.Unknown(0, "explorer", "no-shell-window");
+             }
+ 
+-            if (explorerPid == 0)
++            _ = DragDropPermissionNativeMethods.GetWindowThreadProcessId(shellWindow, out uint shellProcessId);
++            if (shellProcessId == 0)
+             {
+-                Process[] explorers = Process.GetProcessesByName("explorer");
+-                try
+-                {
+-                    int currentSessionId = Process.GetCurrentProcess().SessionId;
+-                    foreach (Process candidate in explorers)
+-                    {
+-                        try
+-                        {
+-                            if (candidate.SessionId == currentSessionId)
+-                            {
+-                                explorerPid = (uint)candidate.Id;
+-                                break;
+-                            }
+-
+-                            if (explorerPid == 0)
+-                            {
+-                                explorerPid = (uint)candidate.Id;
+-                            }
+-                        }
+-                        catch
+-                        {
+-                        }
+-                    }
+-                }
+-                finally
+-                {
+-                    foreach (Process candidate in explorers)
+-                    {
+-                        candidate.Dispose();
+-                    }
+-                }
++                return ProcessTokenSnapshot.Unknown(0, "explorer", "no-shell-process");
+             }
+ 
+-            if (explorerPid == 0)
++            using Process explorer = Process.GetProcessById(checked((int)shellProcessId));
++            using Process currentProcess = Process.GetCurrentProcess();
++            if (explorer.SessionId != currentProcess.SessionId)
+             {
+-                return ProcessTokenSnapshot.Unknown(0, "explorer", "not-running");
++                return ProcessTokenSnapshot.Unknown(explorer.Id, "explorer", "different-session");
+             }
+ 
+             IntPtr processHandle = DragDropPermissionNativeMethods.OpenProcess(
+                 ProcessQueryLimitedInformation,
+                 false,
+-                explorerPid);
++                shellProcessId);
+             if (processHandle == IntPtr.Zero)
+             {
+                 return ProcessTokenSnapshot.Unknown(
+-                    (int)explorerPid,
++                    (int)shellProcessId,
+                     "explorer",
+                     $"open-error:{Marshal.GetLastWin32Error()}");
+             }
+ 
+             try
+             {
+-                return CreateProcessTokenSnapshot((int)explorerPid, "explorer", null, processHandle);
++                ProcessTokenSnapshot snapshot = CreateProcessTokenSnapshot(explorer.Id, "explorer", null, processHandle);
++                // Do not cache a token belonging to a shell that restarted
++                // during the probe, even if another Explorer is still alive.
++                IntPtr currentShellWindow = DragDropPermissionNativeMethods.GetShellWindow();
++                _ = DragDropPermissionNativeMethods.GetWindowThreadProcessId(currentShellWindow, out uint currentShellProcessId);
++                // Query the same limited-access handle. Process.HasExited requests
++                // synchronize access, which can fail when the shell runs elevated.
++                const uint stillActive = 259;
++                return currentShellWindow == shellWindow && currentShellProcessId == shellProcessId &&
++                       DragDropPermissionNativeMethods.GetExitCodeProcess(processHandle, out uint exitCode) &&
++                       exitCode == stillActive
++                    ? snapshot
++                    : ProcessTokenSnapshot.Unknown(explorer.Id, "explorer", "shell-changed");
+             }
+             finally
+             {
+diff --git a/tests/DeskCue.StartupUnicodeProbe/Program.cs b/tests/DeskCue.StartupUnicodeProbe/Program.cs
+index 6b2a9ea6f9166a919728ef3b88a054197041e762..640f71eb31ecbc162a9328ec54ac4ad673d93ba2 100644
+--- a/tests/DeskCue.StartupUnicodeProbe/Program.cs
++++ b/tests/DeskCue.StartupUnicodeProbe/Program.cs
+@@ -1,5 +1,8 @@
+ using System.Runtime.InteropServices;
+ using System.Security.Principal;
++using System.Text;
++using System.Text.Json;
++using System.Xml;
+ using System.Xml.Linq;
+ using DeskCue.Services;
+ 
+@@ -8,8 +11,14 @@ using DeskCue.Services;
+ // Never calls Enable/TryRegister, which would change the user's real startup task.
+ internal static partial class Program
+ {
+-    private static int Main()
++    private static int Main(string[] args)
+     {
++        // Pure repair-tool modes MUST return before ACP/native/task integration.
++        // Any unknown argument also fails closed instead of running the probe.
++        if (args.Length != 0)
++        {
++            return RunPureMode(args);
++        }
+         string taskName = $"DeskCue Unicode Probe-小-{Guid.NewGuid():N}";
+         bool registered = false;
+         try
+@@ -103,6 +112,116 @@ internal static partial class Program
+         }
+     }
+ 
++    private static int RunPureMode(string[] args)
++    {
++        Console.OutputEncoding = new UTF8Encoding(false);
++        try
++        {
++            bool emit = args[0] == "--emit-startup-contract" && args.Length == 2;
++            bool validate = args[0] == "--validate-startup-contract" && args.Length == 4;
++            Check(emit || validate, "Expected a recognized pure contract mode and its exact arguments.");
++            using WindowsIdentity identity = WindowsIdentity.GetCurrent();
++            string sid = identity.User?.Value ?? throw new InvalidOperationException("User SID unavailable.");
++            string executable = args[1];
++            CheckNormalPath(executable, executable);
++            if (emit)
++            {
++                using var writer = new Utf8JsonWriter(Console.OpenStandardOutput());
++                writer.WriteStartObject();
++                writer.WriteString("TaskName", DirectStartupTaskBackend.GetTaskName(sid));
++                writer.WriteString("Arguments", DirectStartupTaskBackend.StartupArguments);
++                writer.WriteString("Xml", DirectStartupTaskBackend.BuildTaskXml(executable, sid));
++                writer.WriteEndObject();
++                writer.Flush();
++                return 0;
++            }
++
++            string xml = File.ReadAllText(args[3], Encoding.UTF8);
++            ValidateStrictShape(xml, executable, sid, identity.Name, args[2]);
++            DirectStartupTaskRegistration registration = DirectStartupTaskBackend.ParseTaskXml(xml)
++                with { TaskName = args[2] }; // Query identity, not the optional XML URI.
++            Check(new DirectStartupTaskBackend().IsPreferred(registration, executable),
++                DirectStartupTaskBackend.DescribePreferenceCheckResults(registration, executable));
++            Console.WriteLine("{\"Valid\":true}");
++            return 0;
++        }
++        catch (Exception ex)
++        {
++            Console.Error.WriteLine(ex.Message);
++            return 1;
++        }
++    }
++
++    private static void CheckNormalPath(string candidate, string expected)
++    {
++        Check(Path.IsPathFullyQualified(candidate) && !candidate.StartsWith(@"\\", StringComparison.Ordinal) &&
++              candidate.IndexOfAny(['"', '%', '~', '/']) < 0 &&
++              string.Equals(Path.GetFullPath(candidate), candidate, StringComparison.OrdinalIgnoreCase) &&
++              string.Equals(candidate, expected, StringComparison.OrdinalIgnoreCase), "Unnormalized or aliased task path.");
++        for (string? part = candidate; part is not null; part = Path.GetDirectoryName(part))
++        {
++            if (File.Exists(part) || Directory.Exists(part))
++            {
++                Check((File.GetAttributes(part) & FileAttributes.ReparsePoint) == 0, "Task path contains a reparse point.");
++            }
++        }
++    }
++
++    private static void ValidateStrictShape(string xml, string executable, string sid, string user, string taskName)
++    {
++        using var reader = XmlReader.Create(new StringReader(xml), new XmlReaderSettings
++        {
++            DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null
++        });
++        XDocument document = XDocument.Load(reader);
++        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
++        XElement root = document.Root ?? throw new InvalidDataException("No task root.");
++        Check(root.Name == ns + "Task", "Unexpected task root/namespace.");
++        foreach (XElement node in root.DescendantsAndSelf())
++        {
++            Check(node.Name.Namespace == ns && node.Elements().GroupBy(e => e.Name).All(g => g.Count() == 1),
++                "Foreign namespace or duplicate task element.");
++        }
++        static XElement One(XElement parent, XName name) => parent.Elements(name).Single();
++        static string Value(XElement parent, XName name) => parent.Element(name)?.Value ?? "";
++        XElement registration = One(root, ns + "RegistrationInfo");
++        XElement settings = One(root, ns + "Settings");
++        XElement principals = One(root, ns + "Principals");
++        XElement principal = One(principals, ns + "Principal");
++        XElement triggers = One(root, ns + "Triggers");
++        XElement trigger = One(triggers, ns + "LogonTrigger");
++        XElement actions = One(root, ns + "Actions");
++        XElement action = One(actions, ns + "Exec");
++        Check(principals.Elements().Count() == 1 && triggers.Elements().Count() == 1 && actions.Elements().Count() == 1,
++            "Extra principal, trigger or action.");
++        foreach (string tag in new[] { "Principal", "LogonTrigger", "Exec" })
++        {
++            Check(root.Descendants(ns + tag).Count() == 1, "Nested or extra principal/trigger/action.");
++        }
++        Check(!root.Descendants(ns + "GroupId").Any(), "Group principal not allowed.");
++        bool CurrentUser(string value) => string.Equals(value, sid, StringComparison.OrdinalIgnoreCase) ||
++                                          string.Equals(value, user, StringComparison.OrdinalIgnoreCase);
++        Check(CurrentUser(Value(principal, ns + "UserId")) && CurrentUser(Value(trigger, ns + "UserId")), "Foreign user.");
++        Check(Value(principal, ns + "LogonType") == "InteractiveToken" &&
++              Value(principal, ns + "RunLevel") is "" or "LeastPrivilege", "Unexpected principal type/privilege.");
++        foreach (XElement parent in new[] { settings, trigger })
++        {
++            Check(parent.Element(ns + "Enabled") is not { } enabled || enabled.Value is "true" or "1", "Task disabled.");
++        }
++        Check(Value(trigger, ns + "Delay") is "" or "PT0S" &&
++              trigger.Elements().All(e => e.Name.LocalName is "UserId" or "Enabled" or "Delay"), "Unexpected logon trigger.");
++        Check(taskName == DirectStartupTaskBackend.GetTaskName(sid) && Value(registration, ns + "Source") == "DeskCue",
++            "Foreign task identity/source.");
++        string uri = Value(registration, ns + "URI");
++        Check(uri.Length == 0 || uri == "\\" + taskName, "Foreign task URI.");
++        Check(action.Elements().All(e => e.Name.LocalName is "Command" or "Arguments" or "WorkingDirectory"),
++            "Unexpected Exec element.");
++        CheckNormalPath(Value(action, ns + "Command"), executable);
++        Check(Value(action, ns + "Arguments") == DirectStartupTaskBackend.StartupArguments, "Unexpected arguments.");
++        string directory = Value(action, ns + "WorkingDirectory");
++        if (directory.Length != 0) { CheckNormalPath(directory, Path.GetDirectoryName(executable)!); }
++    }
++
+     private static void Check(bool condition, string message)
+     {
+         if (!condition)
+diff --git a/tests/DeskCue.Tests/StartupElevationGateTests.cs b/tests/DeskCue.Tests/StartupElevationGateTests.cs
+index ffc9a9b828fdd0456175ca902dfc3fdb388adfae..54d30273f30a8c7e8631a0c2ba090f820c86c9a1 100644
+--- a/tests/DeskCue.Tests/StartupElevationGateTests.cs
++++ b/tests/DeskCue.Tests/StartupElevationGateTests.cs
+@@ -5,6 +5,88 @@ namespace DeskCue.Tests;
+ 
+ public sealed class StartupElevationGateTests
+ {
++    [Fact]
++    public void InitialAssessment_IsAwaitedBeforeAnyStartupWidgetConstruction()
++    {
++        // FileSurfaceContent initializes its empty-state warning only once in
++        // its constructor. A late assessment can get the final notice right
++        // while every restored/default widget retains the initial Unknown.
++        // Inspect the real App integration: invoking that WinUI lifecycle in
++        // a headless unit host would create windows and use machine state.
++        string source = File.ReadAllText(TestPaths.FromRepository("src/DeskCue/App.xaml.cs"));
++        int launchStart = source.IndexOf("protected override async void OnLaunched", StringComparison.Ordinal);
++        int launchEnd = source.IndexOf("FailStartup(\"exception during startup\", ex);", launchStart, StringComparison.Ordinal);
++        string launch = source[launchStart..launchEnd];
++        var awaitedAssessment = System.Text.RegularExpressions.Regex.Match(launch,
++            @"await\s+RunOptionalStartupStepAsync\s*\(\s*""elevation-assessment""\s*,\s*RefreshStartupElevationAsync\s*\)");
++
++        Assert.True(awaitedAssessment.Success, "Initial elevation publication must complete before constructing widget consumers.");
++        foreach (string consumer in new[] { "WidgetManager = new WidgetManager", "widgetManager.RestoreWidgetsAsync", "EnsureInitialFileWidgetSetupAsync" })
++        {
++            int consumerPosition = launch.IndexOf(consumer, StringComparison.Ordinal);
++            Assert.True(consumerPosition > awaitedAssessment.Index + awaitedAssessment.Length,
++                $"{consumer} must not capture startup elevation before the initial assessment completes.");
++        }
++    }
++
++    [Fact]
++    public void EarlyLogonWait_OnlyProbesAndReassessesBeforeTheSingleHandoff()
++    {
++        string app = File.ReadAllText(TestPaths.FromRepository("src/DeskCue/App.xaml.cs"));
++        int wait = app.IndexOf("CanRelaunchThroughDesktop(waitForShell: true", StringComparison.Ordinal);
++        Assert.True(wait > 0);
++        int refreshed = app.IndexOf("DragDropPermissionService.AssessStartupElevation()", wait, StringComparison.Ordinal);
++        int handoff = app.IndexOf("if (TryRelaunchForStartupElevation())", StringComparison.Ordinal);
++        Assert.True(wait < refreshed && refreshed < handoff);
++        Assert.Contains("_processStartupLaunchDetected && !SkipAutomaticElevationRepair", app[..wait], StringComparison.Ordinal);
++        Assert.Contains("!_startupElevationAssessment.ExplorerTokenKnown", app[..wait], StringComparison.Ordinal);
++        Assert.DoesNotContain("TryRelaunchAsExplorerUser(", app[wait..handoff], StringComparison.Ordinal);
++    }
++
++    [Fact]
++    public void UnknownShell_DoesNotBecomeAnAppAboveShellMismatch()
++    {
++        var assessment = new StartupElevationAssessment(true, null, false, false);
++
++        Assert.NotEqual(ShellIntegrityMismatch.AppAboveShell, assessment.Mismatch);
++        Assert.Equal(FullyElevatedSessionAttribution.None, assessment.FullyElevatedAttribution);
++    }
++
++    [Fact]
++    public void UnknownShell_CannotPromiseAnUnelevatedRelaunch()
++    {
++        Assert.False(DragDropPermissionService.ComputeCanRelaunchUnelevated(false, null));
++        Assert.False(DragDropPermissionService.ComputeNeedsRelaunchDiagnostic(true, false, null));
++    }
++
++    [Theory]
++    [InlineData(null)]
++    [InlineData(true)]
++    public void Relaunch_UnknownOrElevatedShellNeverStartsAReplacement(bool? shellElevated)
++    {
++        var assessment = new StartupElevationAssessment(true, shellElevated, false, true);
++        Assert.False(DragDropPermissionService.TryRelaunchAsExplorerUser(
++            assessment, @"F:\fixture\DeskCue.exe", "--startup --await-parent-exit 1234",
++            (_, _) => throw new InvalidOperationException("Must not start without a known standard-user shell.")));
++    }
++
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public void Relaunch_PreservesStartupAndParentWaitArgumentsAndReturnsTheVerifiedLauncherResult(bool started)
++    {
++        string? observedExecutable = null;
++        string? observedArguments = null;
++        var assessment = new StartupElevationAssessment(true, false, false, true);
++        bool result = DragDropPermissionService.TryRelaunchAsExplorerUser(
++            assessment, @"F:\fixture\DeskCue.exe", "--await-parent-exit 1234 --startup",
++            (executable, arguments) => { observedExecutable = executable; observedArguments = arguments; return started; });
++
++        Assert.Equal(started, result);
++        Assert.Equal(@"F:\fixture\DeskCue.exe", observedExecutable);
++        Assert.Equal("--await-parent-exit 1234 --startup", observedArguments);
++    }
++
+     [Theory]
+     [InlineData(false, false, false)]
+     [InlineData(false, true, false)]
+diff --git a/tests/DeskCue.Tests/StartupStormGuardContractTests.cs b/tests/DeskCue.Tests/StartupStormGuardContractTests.cs
+index 0c309d55b4b50b7e4ca24104c7bb14b5a04663fa..b3773e7afaf6341d0b48d2a4122172ecb041fea7 100644
+--- a/tests/DeskCue.Tests/StartupStormGuardContractTests.cs
++++ b/tests/DeskCue.Tests/StartupStormGuardContractTests.cs
+@@ -18,9 +18,17 @@ public sealed class StartupStormGuardContractTests
+     {
+         string app = File.ReadAllText(TestPaths.FromRepository(AppSource));
+ 
+-        // Shutdown sequence (tray exit / restart / update), end-session flush,
+-        // and the elevated-relaunch exit all carry the breadcrumb close.
+-        Assert.Equal(3, Count(app, "_startupSessionLedger?.MarkCleanExit();"));
++        // The shared shutdown sequence and end-session flush close the ledger.
++        // Only the early handoff may exit without a ledger. Once initialized,
++        // the late relaunch must go through the shared shutdown sequence.
++        int handoff = app.IndexOf("if (TryRelaunchForStartupElevation())", StringComparison.Ordinal);
++        int ledger = app.IndexOf("_startupSessionLedger = new StartupSessionLedger(", StringComparison.Ordinal);
++        Assert.True(handoff >= 0 && handoff < ledger);
++        Assert.Contains("Environment.Exit(0);", app[handoff..ledger], StringComparison.Ordinal);
++        Assert.Equal(2, Count(app, "_startupSessionLedger?.MarkCleanExit();"));
++        string elevation = File.ReadAllText(TestPaths.FromRepository("src/DeskCue/App.Elevation.cs"));
++        Assert.Contains("await ShutdownForRestartAsync();", elevation, StringComparison.Ordinal);
++        Assert.DoesNotContain("Environment.Exit(", elevation, StringComparison.Ordinal);
+     }
+ 
+     [Fact]
+diff --git a/tests/DeskCue.Tests/UpgradeAndStoreCompatibilityTests.cs b/tests/DeskCue.Tests/UpgradeAndStoreCompatibilityTests.cs
+index d0bf1f7d99de0326285f13343885517020672ba6..44132b1685096184b8dd48856795d71b1e71b712 100644
+--- a/tests/DeskCue.Tests/UpgradeAndStoreCompatibilityTests.cs
++++ b/tests/DeskCue.Tests/UpgradeAndStoreCompatibilityTests.cs
+@@ -333,21 +333,77 @@ public sealed class UpgradeAndStoreCompatibilityTests : IDisposable
+         Assert.False(File.Exists(storeLayout));
+     }
+ 
+-    [Fact]
+-    public void DragDropPermissionService_AwaitParentExitFallbackMarkerRoundTripsOnce()
++    [Theory]
++    [InlineData("--await-parent-exit {0}")]
++    [InlineData("  --AWAIT-PARENT-EXIT\t{0}  ")]
++    [InlineData("--await-parent-exit={0}")]
++    public void StoreAppsFolderRelaunch_PreservesParentForDesktopActivation(string template)
+     {
+         string markerRoot = Directory.CreateDirectory(Path.Combine(_tempRoot, "ParentMarker")).FullName;
+         int syntheticParentPid = Environment.ProcessId + 1000;
++        int calls = 0;
++
++        bool started = DragDropPermissionService.TryActivateAppsFolder(
++            string.Format(System.Globalization.CultureInfo.InvariantCulture, template, syntheticParentPid),
++            () =>
++            {
++                calls++;
++                Assert.Equal(syntheticParentPid, DragDropPermissionService.TryConsumeAwaitParentExitFallbackMarker(markerRoot));
++                return true;
++            }, markerRoot);
++
++        Assert.True(started);
++        Assert.Equal(1, calls);
++        Assert.Null(DragDropPermissionService.TryConsumeAwaitParentExitFallbackMarker(markerRoot));
++    }
++
++    [Theory]
++    [InlineData("--startup")]
++    [InlineData("--await-parent-exit 123 --startup")]
++    [InlineData("--await-parent-exit=123 \"deskcue://capture?text=a%20b\"")]
++    [InlineData("deskcue://settings")]
++    [InlineData("--post-elevation-notice --await-parent-exit 123")]
++    [InlineData("--await-parent-exit 12 --await-parent-exit 34")]
++    [InlineData("--await-parent-exit=9000000000")]
++    [InlineData("--await-parent-exit -1")]
++    [InlineData("--await-parent-exit")]
++    [InlineData("\"\"")]
++    public void StoreAppsFolderRelaunch_PreservesCurrentInstanceForUnrepresentableArguments(string arguments)
++    {
++        int activationCalls = 0;
++        bool Activate() { activationCalls++; return true; }
++
++        Assert.False(DragDropPermissionService.TryActivateAppsFolder(arguments, Activate, _tempRoot));
++        Assert.Equal(0, activationCalls);
++        Assert.Empty(Directory.EnumerateFileSystemEntries(_tempRoot));
++    }
+ 
+-        DragDropPermissionService.WriteAwaitParentExitFallbackMarker(
+-            $"--await-parent-exit {syntheticParentPid} --startup",
+-            markerRoot);
++    [Fact]
++    public void StoreAppsFolderRelaunch_EmptyArgumentsNeedNoMarker()
++    {
++        string unavailableRoot = Path.Combine(_tempRoot, "file");
++        File.WriteAllText(unavailableRoot, "existing");
+ 
+-        int? consumedFirst = DragDropPermissionService.TryConsumeAwaitParentExitFallbackMarker(markerRoot);
+-        int? consumedSecond = DragDropPermissionService.TryConsumeAwaitParentExitFallbackMarker(markerRoot);
++        Assert.True(DragDropPermissionService.TryActivateAppsFolder(" \t", () => true, unavailableRoot));
++        Assert.Equal("existing", File.ReadAllText(unavailableRoot));
++    }
+ 
+-        Assert.Equal(syntheticParentPid, consumedFirst);
+-        Assert.Null(consumedSecond);
++    [Fact]
++    public void StoreAppsFolderRelaunch_KeepsCurrentInstanceWhenParentCannotBeSaved()
++    {
++        string unavailableRoot = Path.Combine(_tempRoot, "file");
++        File.WriteAllText(unavailableRoot, "existing");
++        bool Activate() => throw new InvalidOperationException("Parent PID must be saved before activation.");
++
++        Assert.False(DragDropPermissionService.TryActivateAppsFolder("--await-parent-exit 123", Activate, unavailableRoot));
++        Assert.Equal("existing", File.ReadAllText(unavailableRoot));
++    }
++
++    [Fact]
++    public void StoreAppsFolderRelaunch_ClearsParentWhenActivationFails()
++    {
++        Assert.False(DragDropPermissionService.TryActivateAppsFolder("--await-parent-exit 123", () => false, _tempRoot));
++        Assert.Empty(Directory.EnumerateFileSystemEntries(_tempRoot));
+     }
+ 
+     [Theory]

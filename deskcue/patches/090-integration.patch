@@ -1,0 +1,761 @@
+diff --git a/docs/images/README.md b/docs/images/README.md
+index 678c192f10b727eec8e25a71a2924385da19216c..c766a089c924931701ba7ab00cdff4120b82b1a2 100644
+--- a/docs/images/README.md
++++ b/docs/images/README.md
+@@ -1,34 +1,9 @@
+-# README and Release Images
++# DeskCue and upstream images
+ 
+-This folder keeps public README and release images. Use lowercase ASCII names so links work reliably across GitHub, Windows, and scripts.
++The DeskCue mark in `brand/logo-200.png` and the application icons are original
++artwork for this fork.
+ 
+-## Structure
+-
+-```text
+-brand/                       Brand and product-level images
+-screenshots/zh-cn/           Chinese UI screenshots
+-screenshots/en-us/           English UI screenshots
+-```
+-
+-## Naming Rules
+-
+-- Put localized screenshots under `screenshots/zh-cn/` or `screenshots/en-us/`.
+-- Keep product-wide assets under `brand/`.
+-- Descriptive localized filenames are allowed when they match the corresponding settings section.
+-- Remove replaced and throwaway captures once the current README assets are verified.
+-
+-## Current Assets
+-
+-```text
+-brand/readme-hero-1-3-7-dark-en.png
+-brand/readme-hero-1-3-7-dark-zh-cn.png
+-brand/logo-200.png
+-screenshots/zh-cn/studio-gallery.png, studio-stage.png
+-screenshots/en-us/studio-gallery.png, studio-stage.png
+-screenshots/zh-cn/settings-*.png   (1.6.0 Settings sections + Custom Widget hub)
+-screenshots/en-us/settings-*.png   (1.6.0 Settings sections + Custom Widget hub)
+-screenshots/zh-cn/云母材质.png, 亚克力材质.png
+-screenshots/en-us/云母材质.png, 亚克力材质.png
+-```
+-
+-The `readme-hero-1-3-7-dark-*` banners are AI-generated brand illustrations and are not presented as literal UI screenshots. Files under `screenshots/` are captures from the running DeskCue build in both supported README languages. The five 1.3.4 hero candidates were removed on 2026-09-06 after the 1.3.7 banners were adopted; check git history if an old candidate is ever needed.
++The historical screenshots under `screenshots/` document DeskBox. They were
++captured by the upstream project. The original promotional banners and captions
++are available in the [DeskBox 1.6.2 image archive](https://github.com/Tianyu199509/DeskBox/tree/v1.6.2/docs/images/brand).
++DeskCue acceptance evidence is recorded in [HANDOFF.md](../HANDOFF.md).
+diff --git a/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.AotBindableProperties.cs b/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.AotBindableProperties.cs
+index f887add4c35128200de1d7a4b8a862bfda473b20..0ca50a9eb023c0782ad489dd18aa485f388441b7 100644
+--- a/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.AotBindableProperties.cs
++++ b/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.AotBindableProperties.cs
+@@ -21,6 +21,8 @@ namespace DeskCue.Features.Interaction;
+     nameof(HotkeyWarningText),
+     nameof(IsDynamicLayerMode),
+     nameof(LayerMode),
++    nameof(ShellContextMenuAvailable),
++    nameof(ShellContextMenuDescription),
+     nameof(ShellContextMenuEnabled),
+     nameof(ShowDesktopBehavior),
+     nameof(SnapEnabled),
+diff --git a/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.cs b/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.cs
+index 0154d34d35cd4e2f2dcbe8f0cbecd779cc6f99c2..6459d0b16d064e93710c1a7f7b137fe49ac32f98 100644
+--- a/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.cs
++++ b/src/DeskCue/Features/Interaction/InteractionSettingsViewModel.cs
+@@ -66,8 +66,10 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
+ 
+     public InteractionSettingsViewModel(
+         IInteractionSettings settings,
+-        Func<string, string> localize)
++        Func<string, string> localize,
++        bool shellContextMenuAvailable = true)
+     {
++        ShellContextMenuAvailable = shellContextMenuAvailable;
+         _settings = settings;
+         _localize = localize;
+         SyncPresentation();
+@@ -286,17 +288,25 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
+     [ObservableProperty]
+     public partial bool SnapEnabled { get; set; } = true;
+ 
+-    [ObservableProperty]
+-    public partial bool ShellContextMenuEnabled { get; set; } = true;
++    public bool ShellContextMenuAvailable { get; }
++
++    public string ShellContextMenuDescription => _localize(ShellContextMenuAvailable
++        ? "Settings.ShellContextMenu.Description"
++        : "Settings.ShellContextMenu.Unavailable");
++
++    private bool _shellContextMenuEnabled;
+ 
+-    partial void OnShellContextMenuEnabledChanged(bool value)
++    public bool ShellContextMenuEnabled
+     {
+-        if (_isSyncingPresentation)
++        get => ShellContextMenuAvailable && _shellContextMenuEnabled;
++        set
+         {
+-            return;
++            if (ShellContextMenuAvailable && SetProperty(ref _shellContextMenuEnabled, value) &&
++                !_isSyncingPresentation)
++            {
++                _settings.SetEnableShellContextMenu(value);
++            }
+         }
+-
+-        _settings.SetEnableShellContextMenu(value);
+     }
+ 
+     [ObservableProperty]
+@@ -423,6 +433,7 @@ public sealed partial class InteractionSettingsViewModel : ObservableObject
+         _isSyncingPresentation = true;
+         try
+         {
++            OnPropertyChanged(nameof(ShellContextMenuDescription));
+             OnPropertyChanged(nameof(AvailableLayerModeOptions));
+             OnPropertyChanged(nameof(AvailableClickRaiseScopeOptions));
+             OnPropertyChanged(nameof(AvailableFileOpenMethodOptions));
+diff --git a/src/DeskCue/Services/DeskCueDiagnosticsBundleService.cs b/src/DeskCue/Services/DeskCueDiagnosticsBundleService.cs
+index dd55b77d89f369350ee1c66b458b02282b563e8d..6ff44f804db296b1fa1faef3d2c3acfabe569916 100644
+--- a/src/DeskCue/Services/DeskCueDiagnosticsBundleService.cs
++++ b/src/DeskCue/Services/DeskCueDiagnosticsBundleService.cs
+@@ -190,7 +190,7 @@ public sealed record DeskCueMouseInputDiagnostic(
+     int? WheelScrollLines,
+     int? WheelScrollChars,
+     bool IsProcessElevated,
+-    bool IsExplorerElevated,
++    bool? IsExplorerElevated,
+     bool IsUacEnabled);
+ 
+ public sealed record DeskCueCodeIntegrityDiagnostic(
+diff --git a/src/DeskCue/Services/EverythingSearchService.cs b/src/DeskCue/Services/EverythingSearchService.cs
+index 3d90d14c1276c09dc00c03178a50b1b5db37d3eb..e479dadc2fb71c8c16acfaa434ccc00767cac459 100644
+--- a/src/DeskCue/Services/EverythingSearchService.cs
++++ b/src/DeskCue/Services/EverythingSearchService.cs
+@@ -33,7 +33,7 @@ public sealed class EverythingSearchService : IDisposable, ISearchConnectionClie
+     private EverythingConnectionSnapshot _snapshot = EverythingConnectionSnapshot.Unknown;
+     private EverythingInstallationSnapshot? _lastInstallation;
+     private long _lastProbeTick = long.MinValue;
+-    private bool _isDisposed;
++    private volatile bool _isDisposed;
+ 
+     public EverythingSearchService(SettingsService settingsService)
+     {
+@@ -1159,7 +1159,13 @@ public sealed class EverythingSearchService : IDisposable, ISearchConnectionClie
+ 
+     public void Dispose()
+     {
++        if (_isDisposed) return;
+         _isDisposed = true;
++        // Preserve the bounded drain before a replacement provider can start.
++        if (_nativeGate.Wait(TimeSpan.FromSeconds(1)))
++        {
++            _nativeGate.Release();
++        }
+     }
+ 
+     private sealed class EverythingIpcException(uint errorCode) : Exception
+diff --git a/src/DeskCue/Services/FeedbackService.cs b/src/DeskCue/Services/FeedbackService.cs
+index c7faafabaec2f64bc2dacec08c468bb36fa4d50a..206ff23664105e45bc95069c5df71e977cc9afab 100644
+--- a/src/DeskCue/Services/FeedbackService.cs
++++ b/src/DeskCue/Services/FeedbackService.cs
+@@ -88,7 +88,10 @@ public sealed record DeskCueFeedbackMineResult(bool Ok, IReadOnlyList<DeskCueFee
+ /// </summary>
+ public sealed partial class FeedbackService
+ {
+-    public const string DefaultApiBaseUrl = "https://api.deskbox.fun/stats/api/";
++    // DeskCue feedback is user-directed to its GitHub Issues page. There is no
++    // DeskCue anonymous feedback/diagnostics server. Explicit injected endpoints
++    // remain available to the retained service tests and future owned adapters.
++    public const string DefaultApiBaseUrl = "";
+     private const int MinContentLength = 10;
+     private const int MinReplyLength = 2;
+     private const int MaxContentLength = 2000;
+@@ -173,12 +176,19 @@ public sealed partial class FeedbackService
+     /// the main host uploading diagnostics) stay aligned if the id rotates.</summary>
+     public string ClientId => GetCurrentClientId();
+ 
++    public bool IsConfigured => !string.IsNullOrWhiteSpace(_apiBaseUrl);
++
+     public async Task<DeskCueFeedbackSubmissionResult> SubmitAsync(
+         DeskCueFeedbackKind kind,
+         string content,
+         bool includeDiagnostics = false,
+         CancellationToken cancellationToken = default)
+     {
++        if (!IsConfigured)
++        {
++            return DeskCueFeedbackSubmissionResult.Rejected("github_issues");
++        }
++
+         string trimmed = (content ?? string.Empty).Trim();
+         if (trimmed.Length < MinContentLength || trimmed.Length > MaxContentLength)
+         {
+@@ -294,6 +304,11 @@ public sealed partial class FeedbackService
+         string archivePath,
+         CancellationToken cancellationToken = default)
+     {
++        if (!IsConfigured)
++        {
++            return DeskCueFeedbackDiagnosticsStatus.Failed;
++        }
++
+         byte[] bytes;
+         try
+         {
+@@ -346,6 +361,11 @@ public sealed partial class FeedbackService
+ 
+     public async Task<DeskCueFeedbackMineResult> GetMyFeedbackAsync(CancellationToken cancellationToken = default)
+     {
++        if (!IsConfigured)
++        {
++            return DeskCueFeedbackMineResult.Failure();
++        }
++
+         string json = JsonSerializer.Serialize(
+             new DeskCueFeedbackMinePayload(ClientId),
+             FeedbackJsonContext.Default.FeedbackMinePayload);
+diff --git a/src/DeskCue/Services/SettingsSearchCatalog.cs b/src/DeskCue/Services/SettingsSearchCatalog.cs
+index 4e8b10c32f564035a81d0a0e8931a83ceda7cc1f..02be89b2e6265bd03dd0b7e64825e580627fc511 100644
+--- a/src/DeskCue/Services/SettingsSearchCatalog.cs
++++ b/src/DeskCue/Services/SettingsSearchCatalog.cs
+@@ -123,7 +123,7 @@ internal static class SettingsSearchCatalog
+         new("Interaction", "Settings.Caption.Opacity", null),
+         new("Interaction", "Settings.ShowHoverButtons.Title", null),
+         new("Interaction", "Settings.Interaction.Hover.ButtonsHeader", "Settings.Interaction.Hover.Description"),
+-        new("Interaction", "Settings.ShellContextMenu.Title", "Settings.ShellContextMenu.Description"),
++        new("Interaction", "Settings.ShellContextMenu.Title", null),
+         new("Interaction", "Settings.Section.WidgetGroups", null),
+         new("Interaction", "Settings.Displays.Title", "Settings.Displays.Description"),
+         new("Interaction", "Settings.CollapseBehavior.Title", null),
+diff --git a/src/DeskCue/SettingsWindowFactoryInput.cs b/src/DeskCue/SettingsWindowFactoryInput.cs
+index 55da700059dccc0f8e11af81720bc6380303f784..a6e76f49b789165084c100eb3a361f43ef771fc6 100644
+--- a/src/DeskCue/SettingsWindowFactoryInput.cs
++++ b/src/DeskCue/SettingsWindowFactoryInput.cs
+@@ -85,7 +85,8 @@ internal sealed record SettingsWindowFactoryInput(
+             BackupCommands,
+             new DeskCue.Features.Appearance.AppearanceSettingsViewModel(AppearanceSettings, T),
+             new DeskCue.Features.Capsule.CapsuleSettingsViewModel(CapsuleSettings, T, Format),
+-            new DeskCue.Features.Interaction.InteractionSettingsViewModel(InteractionSettings, T),
++            new DeskCue.Features.Interaction.InteractionSettingsViewModel(
++                InteractionSettings, T, AppDistributionService.Current.CanOfferExplorerMenu),
+             new DeskCue.Features.FileDisplay.FileDisplaySettingsViewModel(FileDisplaySettings),
+             new DeskCue.Features.FileStack.FileStackSettingsViewModel(FileStackSettings, T, Format),
+             new DeskCue.Features.GroupNavigation.GroupNavigationSettingsViewModel(GroupNavigationSettings, T),
+diff --git a/src/DeskCue/ViewModels/SettingsViewModel.cs b/src/DeskCue/ViewModels/SettingsViewModel.cs
+index 5cc4322efde6f49c259f2b4ef8a309406c74e226..a0e1792a2c24c9fdeef5a7c969b30ea8f756d41c 100644
+--- a/src/DeskCue/ViewModels/SettingsViewModel.cs
++++ b/src/DeskCue/ViewModels/SettingsViewModel.cs
+@@ -28,13 +28,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
+     private const string CornerLarge = SettingsService.WidgetCornerPreferenceLarge;
+     private const string RepositoryUrl = "https://github.com/CyberShadowX/DeskCue";
+     private const string OfficialWebsiteUrl = "https://github.com/CyberShadowX/DeskCue";
+-    private const string MicrosoftStoreProductId = "9PBZSNB4D69H";
+-    internal static (string App, string Web) SupportBadgeStoreLinks { get; } = CreateStoreLinks("deskcue_support_badge");
+-    internal static (string App, string Web) UpdatePolicyStoreLinks { get; } = CreateStoreLinks("deskcue_update_policy");
+-
+-    private static (string App, string Web) CreateStoreLinks(string campaignId) =>
+-        ($"ms-windows-store://pdp/?ProductId={MicrosoftStoreProductId}&cid={campaignId}",
+-         $"https://apps.microsoft.com/detail/{MicrosoftStoreProductId}?cid={campaignId}");
++    private const string MicrosoftStoreUrl = RepositoryUrl + "/releases/latest";
++    private const string MicrosoftStoreAppUrl = MicrosoftStoreUrl;
+ 
+     private readonly SettingsService _settingsService;
+     private readonly ThemeService _themeService;
+diff --git a/src/DeskCue/Views/SettingsWindow.Feedback.cs b/src/DeskCue/Views/SettingsWindow.Feedback.cs
+index 3b5befa15c90a9609f0a7d5851c85c08e8d3faf6..3efa7127092ecf07b28179b5195baeb559865a67 100644
+--- a/src/DeskCue/Views/SettingsWindow.Feedback.cs
++++ b/src/DeskCue/Views/SettingsWindow.Feedback.cs
+@@ -9,30 +9,23 @@ namespace DeskCue.Views;
+ 
+ public sealed partial class SettingsWindow
+ {
+-    private const string FeedbackWallUrl = "https://deskbox.fun/feedback/";
++    private const string FeedbackWallUrl = "https://github.com/CyberShadowX/DeskCue/issues";
+     private const string FeedbackTempDirectoryName = "DeskCueFeedback";
+ 
+     private FeedbackService? _feedbackService;
+-    private bool _feedbackDialogShowing;
+ 
+     private FeedbackService FeedbackService => _feedbackService ??= new FeedbackService(
+         localeProvider: () => _localizationService.CurrentCultureName);
+ 
+     private async void ShowFeedbackDialogButton_Click(object sender, RoutedEventArgs e)
+     {
+-        if (SettingsRoot.XamlRoot is null || _feedbackDialogShowing)
+-        {
+-            return;
+-        }
+-
+-        _feedbackDialogShowing = true;
+         try
+         {
+-            await ShowFeedbackDialogAsync();
++            await Launcher.LaunchUriAsync(new Uri(FeedbackWallUrl + "/new"));
+         }
+-        finally
++        catch (Exception ex)
+         {
+-            _feedbackDialogShowing = false;
++            App.Log($"[Feedback] Could not open DeskCue Issues: {ex.GetType().Name}");
+         }
+     }
+ 
+@@ -465,19 +458,13 @@ public sealed partial class SettingsWindow
+ 
+     private async void ShowMyFeedbackButton_Click(object sender, RoutedEventArgs e)
+     {
+-        if (SettingsRoot.XamlRoot is null || _feedbackDialogShowing)
+-        {
+-            return;
+-        }
+-
+-        _feedbackDialogShowing = true;
+         try
+         {
+-            await ShowMyFeedbackDialogAsync();
++            await Launcher.LaunchUriAsync(new Uri(FeedbackWallUrl));
+         }
+-        finally
++        catch (Exception ex)
+         {
+-            _feedbackDialogShowing = false;
++            App.Log($"[Feedback] Could not open DeskCue Issues: {ex.GetType().Name}");
+         }
+     }
+ 
+diff --git a/src/DeskCue/Views/SettingsWindow.xaml b/src/DeskCue/Views/SettingsWindow.xaml
+index fa9da71f32bf08c670bfe96babdec0cc76e821af..f02f57621fea82cd134d0104cf3bfa282e82e868 100644
+--- a/src/DeskCue/Views/SettingsWindow.xaml
++++ b/src/DeskCue/Views/SettingsWindow.xaml
+@@ -1193,7 +1193,7 @@
+                                 </toolkit:SettingsExpander>
+                                 <toolkit:SettingsCard
+                                     HorizontalContentAlignment="Right"
+-                                    svc:Localized.DescriptionKey="Settings.ShellContextMenu.Description"
++                                    Description="{Binding ShellContextMenuDescription}"
+                                     svc:Localized.HeaderKey="Settings.ShellContextMenu.Title">
+                                     <toolkit:SettingsCard.HeaderIcon>
+                                         <FontIcon Glyph="&#xE8B7;" />
+@@ -1203,6 +1203,7 @@
+                                         MinWidth="0"
+                                         OffContent=""
+                                         OnContent=""
++                                        IsEnabled="{Binding ShellContextMenuAvailable}"
+                                         IsOn="{Binding ShellContextMenuEnabled, Mode=TwoWay}" />
+                                 </toolkit:SettingsCard>
+                             </StackPanel>
+@@ -3317,7 +3318,7 @@
+                                                             x:Name="AboutPrivacyPolicyButton"
+                                                             Click="OpenPrivacyPolicyButton_Click"
+                                                             Style="{StaticResource ActionButtonStyle}"
+-                                                            ToolTipService.ToolTip="https://deskbox.fun/privacy/">
++                                                            ToolTipService.ToolTip="https://github.com/CyberShadowX/DeskCue/blob/main/UPSTREAM.md#privacy-and-network-access">
+                                                             <StackPanel Orientation="Horizontal" Spacing="6">
+                                                                 <FontIcon FontSize="16" Glyph="&#xEA18;" />
+                                                                 <TextBlock svc:Localized.Key="Settings.About.PrivacyPolicy" />
+diff --git a/tests/DeskCue.Tests/ClipboardWidgetTests.cs b/tests/DeskCue.Tests/ClipboardWidgetTests.cs
+index 1f1659259c163e909f8405cdbd3ce4a35adb6963..5492efd9dea2845e0e0672f21e3272692dd70531 100644
+--- a/tests/DeskCue.Tests/ClipboardWidgetTests.cs
++++ b/tests/DeskCue.Tests/ClipboardWidgetTests.cs
+@@ -317,8 +317,8 @@ public sealed class ClipboardWidgetTests
+                 Kind = ClipboardItemKind.Text,
+                 SubKind = ClipboardTextSubKind.Url,
+                 ContentHash = "h1",
+-                TextContent = "https://deskbox.app/docs",
+-                Summary = "https://deskbox.app/docs",
++                TextContent = "https://clipboard.example/docs",
++                Summary = "https://clipboard.example/docs",
+                 SourceAppName = "Edge",
+                 IsPinned = true
+             });
+@@ -383,7 +383,7 @@ public sealed class ClipboardWidgetTests
+             Assert.Equal(["text-1"], vm.VisibleItems.Select(x => x.Id).ToArray());
+ 
+             vm.ActiveFilter = ClipboardFilterKind.All;
+-            vm.SearchText = "deskcue.app";
++            vm.SearchText = "clipboard.example";
+             Assert.Equal(["text-1"], vm.VisibleItems.Select(x => x.Id).ToArray());
+         }
+         finally
+diff --git a/tests/DeskCue.Tests/CloudBackupTransportTests.cs b/tests/DeskCue.Tests/CloudBackupTransportTests.cs
+index 0099816124bf3166b612bae32bc8c17a25b4c86d..f2b8b7ee9123dd1e59612b15f0171d95dc1aae3e 100644
+--- a/tests/DeskCue.Tests/CloudBackupTransportTests.cs
++++ b/tests/DeskCue.Tests/CloudBackupTransportTests.cs
+@@ -154,11 +154,11 @@ public sealed class CloudBackupTransportTests : IDisposable
+ 
+         Assert.Equal(3, handler.Requests.Count);
+         Assert.Equal("PROPFIND", handler.Requests[0].Method);
+-        Assert.Equal("https://dav.example.com/dav/DeskBox/backups/", handler.Requests[0].Uri);
++        Assert.Equal("https://dav.example.com/dav/DeskCue/backups/", handler.Requests[0].Uri);
+         Assert.Equal("PROPFIND", handler.Requests[1].Method);
+-        Assert.Equal("https://dav.example.com/dav/DeskBox/", handler.Requests[1].Uri);
++        Assert.Equal("https://dav.example.com/dav/DeskCue/", handler.Requests[1].Uri);
+         Assert.Equal("MKCOL", handler.Requests[2].Method);
+-        Assert.Equal("https://dav.example.com/dav/DeskBox/backups/", handler.Requests[2].Uri);
++        Assert.Equal("https://dav.example.com/dav/DeskCue/backups/", handler.Requests[2].Uri);
+     }
+ 
+     [Fact]
+@@ -181,7 +181,7 @@ public sealed class CloudBackupTransportTests : IDisposable
+         RecordingHandler.Captured request = Assert.Single(handler.Requests);
+         Assert.Equal("PROPFIND", request.Method);
+         Assert.Equal("0", request.Headers["Depth"]);
+-        Assert.Equal("https://dav.example.com/dav/DeskBox/backups/", request.Uri);
++        Assert.Equal("https://dav.example.com/dav/DeskCue/backups/", request.Uri);
+     }
+ 
+     [Fact]
+@@ -273,7 +273,7 @@ public sealed class CloudBackupTransportTests : IDisposable
+             if (attempt++ == 0)
+             {
+                 var redirect = new HttpResponseMessage(HttpStatusCode.PermanentRedirect);
+-                redirect.Headers.Location = new Uri("https://dav.example.com/dav/gateway/DeskBox/backups/");
++                redirect.Headers.Location = new Uri("https://dav.example.com/dav/gateway/DeskCue/backups/");
+                 return redirect;
+             }
+ 
+@@ -305,7 +305,7 @@ public sealed class CloudBackupTransportTests : IDisposable
+             Assert.Equal("1", req.Headers["Depth"]);
+             Assert.StartsWith("Basic ", req.Headers["Authorization"]);
+         });
+-        Assert.Equal("https://dav.example.com/dav/gateway/DeskBox/backups/", handler.Requests[1].Uri);
++        Assert.Equal("https://dav.example.com/dav/gateway/DeskCue/backups/", handler.Requests[1].Uri);
+     }
+ 
+     [Theory]
+@@ -372,7 +372,7 @@ public sealed class CloudBackupTransportTests : IDisposable
+ 
+         RecordingHandler.Captured request = Assert.Single(handler.Requests);
+         Assert.Equal("PUT", request.Method);
+-        Assert.Equal("https://dav.example.com/dav/DeskBox/backups/my%20file.zip", request.Uri);
++        Assert.Equal("https://dav.example.com/dav/DeskCue/backups/my%20file.zip", request.Uri);
+         Assert.Equal(payload, request.ContentBytes);
+     }
+ 
+diff --git a/tests/DeskCue.Tests/DeskCueDiagnosticsBundleServiceTests.cs b/tests/DeskCue.Tests/DeskCueDiagnosticsBundleServiceTests.cs
+index c0b0c1045a5eedb0d7c33ebd401175f726af4f36..03edc14bc00f6c1a36b2fd908f899a4f78251697 100644
+--- a/tests/DeskCue.Tests/DeskCueDiagnosticsBundleServiceTests.cs
++++ b/tests/DeskCue.Tests/DeskCueDiagnosticsBundleServiceTests.cs
+@@ -447,7 +447,7 @@ public sealed class DeskCueDiagnosticsBundleServiceTests : IDisposable
+             CodeIntegrity = new DeskCueCodeIntegrityDiagnostic(
+                 ExecutableSignatureStatus: "Valid",
+                 IsTrustedOfficialRelease: true,
+-                SignerCommonName: "Tianyu Zhu",
++                SignerCommonName: "CyberShadowX",
+                 SmartAppControlState: "Enforcement")
+         };
+ 
+@@ -457,7 +457,7 @@ public sealed class DeskCueDiagnosticsBundleServiceTests : IDisposable
+         string diagnosticsJson = await ReadEntryAsync(archive, "diagnostics.json");
+         Assert.Contains("\"codeIntegrity\":", diagnosticsJson, StringComparison.Ordinal);
+         Assert.Contains("\"executableSignatureStatus\": \"Valid\"", diagnosticsJson, StringComparison.Ordinal);
+-        Assert.Contains("\"signerCommonName\": \"Tianyu Zhu\"", diagnosticsJson, StringComparison.Ordinal);
++        Assert.Contains("\"signerCommonName\": \"CyberShadowX\"", diagnosticsJson, StringComparison.Ordinal);
+         Assert.Contains("\"smartAppControlState\": \"Enforcement\"", diagnosticsJson, StringComparison.Ordinal);
+     }
+ 
+diff --git a/tests/DeskCue.Tests/EverythingIntegrationTests.cs b/tests/DeskCue.Tests/EverythingIntegrationTests.cs
+index 0383b86a776890ee8eaa5dfe2b8ad432d700b13b..e502aa4e8fe4a3fc5c653000a6172f2b790e9226 100644
+--- a/tests/DeskCue.Tests/EverythingIntegrationTests.cs
++++ b/tests/DeskCue.Tests/EverythingIntegrationTests.cs
+@@ -4,6 +4,9 @@ using System.Runtime.CompilerServices;
+ using System.Runtime.InteropServices;
+ using System.Text;
+ using DeskCue.Platform;
++using System.Diagnostics;
++using System.Reflection;
++using DeskCue.Contracts;
+ using DeskCue.Services;
+ 
+ namespace DeskCue.Tests;
+@@ -44,6 +47,93 @@ public sealed class EverythingIntegrationTests
+         Assert.Equal(expected, EverythingSearchService.ComputeRelevance(fileName, query));
+     }
+ 
++    [Fact]
++    public async Task Dispose_RejectsNewWorkWithoutMutatingConnectionState()
++    {
++        string root = Path.Combine(
++            Path.GetTempPath(),
++            "DeskCue-EverythingDisposed-" + Guid.NewGuid().ToString("N"));
++        try
++        {
++            var settings = new SettingsService(root);
++            settings.Settings.SearchEverythingExecutablePath = "keep.exe";
++            var provider = new EverythingSearchService(settings);
++            EverythingConnectionSnapshot before = provider.CurrentSnapshot;
++            int changes = 0;
++            provider.ConnectionChanged += _ => changes++;
++            provider.Dispose();
++            provider.Dispose();
++
++            await Assert.ThrowsAsync<ObjectDisposedException>(
++                () => provider.RefreshConnectionAsync(allowIpcProbe: false));
++            await Assert.ThrowsAsync<ObjectDisposedException>(
++                () => provider.UseAutomaticDetectionAsync());
++            await Assert.ThrowsAsync<ObjectDisposedException>(
++                () => provider.SetExecutablePathAsync("new.exe"));
++            Assert.Same(SearchFileQueryPage.Empty,
++                await provider.SearchPageAsync("unused", 0, 10));
++            Assert.Equal("keep.exe", settings.Settings.SearchEverythingExecutablePath);
++            Assert.Equal(before, provider.CurrentSnapshot);
++            Assert.Equal(0, changes);
++        }
++        finally
++        {
++            if (Directory.Exists(root))
++            {
++                Directory.Delete(root, recursive: true);
++            }
++        }
++    }
++
++    [Fact]
++    public async Task Dispose_DrainsInFlightWorkAndLeavesItsGateUsable()
++    {
++        string root = Path.Combine(
++            Path.GetTempPath(),
++            "DeskCue-EverythingDrain-" + Guid.NewGuid().ToString("N"));
++        var provider = new EverythingSearchService(new SettingsService(root));
++        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
++        var gate = Assert.IsType<SemaphoreSlim>(typeof(EverythingSearchService)
++            .GetField("_nativeGate", privateInstance)!.GetValue(provider));
++        FieldInfo disposed = typeof(EverythingSearchService)
++            .GetField("_isDisposed", privateInstance)!;
++        await gate.WaitAsync();
++        bool workOwnsGate = true;
++        Task disposal = Task.Factory.StartNew(provider.Dispose, CancellationToken.None,
++            TaskCreationOptions.LongRunning, TaskScheduler.Default);
++        try
++        {
++            // Hold the same lease as an active native transaction. Observe that
++            // Dispose has entered before checking that it waits for that work.
++            var started = Stopwatch.StartNew();
++            while (!(bool)disposed.GetValue(provider)!)
++            {
++                Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), "Dispose did not start.");
++                await Task.Delay(1);
++            }
++
++            Assert.NotSame(disposal, await Task.WhenAny(disposal, Task.Delay(100)));
++            gate.Release();
++            workOwnsGate = false;
++            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
++
++            // Do not invalidate the gate: continuations from already-started
++            // work may still acquire or release it after the drain completes.
++            Assert.True(await gate.WaitAsync(TimeSpan.FromSeconds(1)));
++            gate.Release();
++        }
++        finally
++        {
++            if (workOwnsGate)
++            {
++                gate.Release();
++            }
++
++            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
++            Directory.Delete(root, recursive: true);
++        }
++    }
++
+     [Fact]
+     public void QuotedPathQuery_ScoresExactFullPathAndSuppressesQuickCreateNoise()
+     {
+diff --git a/tests/DeskCue.Tests/GlanceCalendarAndImageServiceTests.cs b/tests/DeskCue.Tests/GlanceCalendarAndImageServiceTests.cs
+index b40b8e70a50b465d330b4db478490abadf3a29bc..8d8a8ccbb4df5e2b2f3ba37202a747dc972e67c0 100644
+--- a/tests/DeskCue.Tests/GlanceCalendarAndImageServiceTests.cs
++++ b/tests/DeskCue.Tests/GlanceCalendarAndImageServiceTests.cs
+@@ -53,25 +53,34 @@ public sealed class GlanceCalendarAndImageServiceTests : IDisposable
+         Assert.Equal(expected, GlanceImageDecodeSizeCalculator.NeedsRefresh(current, required));
+     }
+ 
+-    [Fact]
+-    public async Task CalendarMonth_AlwaysBuildsSixCompleteWeeks()
++    [Theory]
++    [InlineData(DayOfWeek.Monday, new[] { "一", "二", "三", "四", "五", "六", "日" })]
++    [InlineData(DayOfWeek.Sunday, new[] { "日", "一", "二", "三", "四", "五", "六" })]
++    public async Task CalendarMonth_AlwaysBuildsSixCompleteWeeks(
++        DayOfWeek firstDayOfWeek,
++        string[] expectedHeaders)
+     {
+         var source = new LocalCalendarPresentationSource();
++        // Week-start defaults vary between Windows globalization data versions.
++        // Set the input explicitly without mutating the cached shared culture.
++        var culture = (CultureInfo)CultureInfo.GetCultureInfo("zh-CN").Clone();
++        culture.DateTimeFormat.FirstDayOfWeek = firstDayOfWeek;
+ 
+         GlanceCalendarMonth month = await source.GetMonthAsync(
+             new DateOnly(2026, 8, 1),
+-            CultureInfo.GetCultureInfo("zh-CN"));
++            culture);
+ 
+         Assert.Equal(new DateOnly(2026, 8, 1), month.Month);
+         Assert.Equal(7, month.WeekdayHeaders.Count);
+-        Assert.Equal(["一", "二", "三", "四", "五", "六", "日"], month.WeekdayHeaders);
++        Assert.Equal(expectedHeaders, month.WeekdayHeaders);
+         Assert.Equal(42, month.Days.Count);
++        Assert.Equal(firstDayOfWeek, month.Days[0].Date.DayOfWeek);
+         Assert.Contains(month.Days, day => day.Date == new DateOnly(2026, 8, 1) && day.IsCurrentMonth);
+         Assert.All(month.Days, day => Assert.False(string.IsNullOrWhiteSpace(day.DayText)));
+         Assert.Empty(await source.GetAgendaAsync(
+             new DateOnly(2026, 8, 1),
+             7,
+-            CultureInfo.GetCultureInfo("zh-CN")));
++            culture));
+     }
+ 
+     [Fact]
+diff --git a/tests/DeskCue.Tests/SearchRedesignAndEnhancementsTests.cs b/tests/DeskCue.Tests/SearchRedesignAndEnhancementsTests.cs
+index ac0a29e15e9fd7bbb0377ef61ee96222d485d17e..a366a599ab838daea10243da4f53caedf68144a0 100644
+--- a/tests/DeskCue.Tests/SearchRedesignAndEnhancementsTests.cs
++++ b/tests/DeskCue.Tests/SearchRedesignAndEnhancementsTests.cs
+@@ -615,8 +615,8 @@ public sealed class SearchRedesignAndEnhancementsTests : IDisposable
+     }
+ 
+     [Theory]
+-    [InlineData("bing", "", "deskcue ui", "https://www.bing.com/search?q=deskbox%20ui")]
+-    [InlineData("google", "", "deskcue ui", "https://www.google.com/search?q=deskbox%20ui")]
++    [InlineData("bing", "", "widget ui", "https://www.bing.com/search?q=widget%20ui")]
++    [InlineData("google", "", "widget ui", "https://www.google.com/search?q=widget%20ui")]
+     [InlineData("baidu", "", "桌面盒子", "https://www.baidu.com/s?wd=%E6%A1%8C%E9%9D%A2%E7%9B%92%E5%AD%90")]
+     [InlineData("duckduckgo", "", "winui 3", "https://duckduckgo.com/?q=winui%203")]
+     [InlineData("custom", "https://www.perplexity.ai/search?q={q}", "agentic coding", "https://www.perplexity.ai/search?q=agentic%20coding")]
+diff --git a/tests/DeskCue.Tests/SettingsAboutContactTests.cs b/tests/DeskCue.Tests/SettingsAboutContactTests.cs
+index 2689a0325414090dee34a1d48f10c0c2e8a2a60b..11b1e9e95fd1224b8298519463d9719042cdb9f5 100644
+--- a/tests/DeskCue.Tests/SettingsAboutContactTests.cs
++++ b/tests/DeskCue.Tests/SettingsAboutContactTests.cs
+@@ -3,7 +3,7 @@
+ public sealed class SettingsAboutContactTests
+ {
+     [Fact]
+-    public void AboutSection_UsesInAppFeedbackAndExposesNoEmailOrRepositoryButton()
++    public void AboutSection_UsesForkFeedbackAndDoesNotClaimUpstreamStoreOrPayments()
+     {
+         string root = FindRepositoryRoot();
+         string xaml = File.ReadAllText(Path.Combine(
+@@ -135,15 +135,13 @@ public sealed class SettingsAboutContactTests
+         Assert.DoesNotContain("ms-appx:///Assets/Support/support-alipay.png", xaml, StringComparison.Ordinal);
+         Assert.Equal(1, CountOccurrences(storeActions, "ms-appx:///Assets/Support/support-wechat.png"));
+         Assert.Equal(1, CountOccurrences(storeActions, "ms-appx:///Assets/Support/support-alipay.png"));
+-        Assert.Contains("https://apps.microsoft.com/detail/", viewModel, StringComparison.Ordinal);
+-        Assert.Contains("9PBZSNB4D69H", viewModel, StringComparison.Ordinal);
+-        Assert.Equal(("ms-windows-store://pdp/?ProductId=9PBZSNB4D69H&cid=deskcue_support_badge",
+-            "https://apps.microsoft.com/detail/9PBZSNB4D69H?cid=deskbox_support_badge"),
+-            DeskCue.ViewModels.SettingsViewModel.SupportBadgeStoreLinks);
+-        Assert.Equal(("ms-windows-store://pdp/?ProductId=9PBZSNB4D69H&cid=deskcue_update_policy",
+-            "https://apps.microsoft.com/detail/9PBZSNB4D69H?cid=deskbox_update_policy"),
+-            DeskCue.ViewModels.SettingsViewModel.UpdatePolicyStoreLinks);
+-        Assert.Contains("IsDirectInstallerUpdateDelivery ? Visibility.Visible : Visibility.Collapsed", aboutViewModel, StringComparison.Ordinal);
++        Assert.DoesNotContain("9PBZSNB4D69H", viewModel, StringComparison.Ordinal);
++        Assert.DoesNotContain("apps.microsoft.com/detail/", viewModel, StringComparison.Ordinal);
++        Assert.Contains("StoreSupportCardVisibility => Visibility.Collapsed", aboutViewModel, StringComparison.Ordinal);
++        Assert.Contains("DonationQrCodeVisibility => Visibility.Collapsed", aboutViewModel, StringComparison.Ordinal);
++        Assert.Contains("https://github.com/CyberShadowX/DeskCue/issues", feedbackView, StringComparison.Ordinal);
++        Assert.Contains("CyberShadowX", zhCn, StringComparison.Ordinal);
++        Assert.Contains("DeskBox", zhCn, StringComparison.Ordinal);
+         Assert.Contains("AboutMeDialog.ShowAsync", dialogCode, StringComparison.Ordinal);
+         Assert.Contains("SupportDeskCueDialog.ShowAsync", storeActions, StringComparison.Ordinal);
+         Assert.Contains("ViewModel.StoreSupportCardVisibility != Visibility.Visible", storeActions, StringComparison.Ordinal);
+diff --git a/tests/DeskCue.Tests/SettingsCopyAndHierarchyTests.cs b/tests/DeskCue.Tests/SettingsCopyAndHierarchyTests.cs
+index 8bc8433e2243d048e89d5e429725d79f2f720f85..7a0c671c2a3890679258587c3f591890637a3d4c 100644
+--- a/tests/DeskCue.Tests/SettingsCopyAndHierarchyTests.cs
++++ b/tests/DeskCue.Tests/SettingsCopyAndHierarchyTests.cs
+@@ -307,7 +307,8 @@ public sealed class SettingsCopyAndHierarchyTests
+         }
+ 
+         string json = strings.RootElement.GetRawText();
+-        Assert.DoesNotContain("DeskCue", json, StringComparison.Ordinal);
++        // Reject the upstream's inconsistent spelling, not the fork's valid name.
++        Assert.DoesNotContain("Desk" + "box", json, StringComparison.Ordinal);
+     }
+ 
+     [Fact]
+diff --git a/tests/DeskCue.Tests/SettingsIpcFacadeTests.cs b/tests/DeskCue.Tests/SettingsIpcFacadeTests.cs
+index f7f82fc880007d4fb51b0c332cdc29718035f8a2..ae8842f9c20e740278aae78ba86fcbb71a7b5ba9 100644
+--- a/tests/DeskCue.Tests/SettingsIpcFacadeTests.cs
++++ b/tests/DeskCue.Tests/SettingsIpcFacadeTests.cs
+@@ -273,7 +273,6 @@ public sealed class SettingsIpcFacadeTests : IDisposable
+         var server = loop.Server;
+         var hotkey = loop.Hotkey;
+         var client = loop.Client;
+-        var remote = new RemoteSettingsHotkeyActions(client);
+         try
+         {
+             var expectedState = new GlobalHotkeyRuntimeState(
+@@ -283,6 +282,7 @@ public sealed class SettingsIpcFacadeTests : IDisposable
+                 // VK_F7 = 0x78
+                 GlobalHotkeyActivation.FromChord(new GlobalHotkeyGesture(HotkeyModifierKeys.None, 0x78)));
+             hotkey.StateToReturn = expectedState;
++            var remote = new RemoteSettingsHotkeyActions(client);
+             // Deep review R18 (A-#3): GetRuntimeState is a push-fed cache now —
+             // the constructor primes it asynchronously, so bounded-poll for it.
+             await UntilAsync(() => remote.GetRuntimeState() is not null);
+diff --git a/tests/DeskCue.Tests/TestEnvironment.cs b/tests/DeskCue.Tests/TestEnvironment.cs
+index 5adfa71d01307aa03e87e27f71d956fec0dd2c91..5ec5b5cf9dac663c4b1030f06b4f2e09b17b675a 100644
+--- a/tests/DeskCue.Tests/TestEnvironment.cs
++++ b/tests/DeskCue.Tests/TestEnvironment.cs
+@@ -4,40 +4,22 @@ using DeskCue.Services;
+ namespace DeskCue.Tests;
+ 
+ /// <summary>
+-/// Assembly-wide test environment. DeskCueDataPathService.Current, DeviceIdentity,
+-/// and App.Log otherwise fall back to the real production profile under
+-/// %LOCALAPPDATA%\DeskCue when no dev-root environment variable is set — without
+-/// isolating DESKCUE_DEV_DATA_ROOT before the first SettingsService() or store
+-/// construction, any test calling the parameterless SettingsService() + SaveDebounced()
+-/// overwrites the developer's live settings.json with a blank schema-1 default graph.
++/// Isolate process-wide application paths before services or App capture them,
++/// including ordinary Release hosts which do not accept a development root.
+ /// </summary>
+ internal static class TestEnvironment
+ {
+-    internal static readonly string IsolatedDataRoot = Path.Combine(
+-        Path.GetTempPath(),
+-        "deskcue-tests",
+-        "data-root",
+-        $"pid-{Environment.ProcessId}");
++    internal static string ApplicationRoot { get; } = Path.Combine(
++        TestPaths.FromRepository(".artifacts/test-data"),
++        $"application-{Environment.ProcessId}-{Guid.NewGuid():N}", "root");
+ 
+     [ModuleInitializer]
+     internal static void Initialize()
+     {
+-        string? existingRoot = Environment.GetEnvironmentVariable(
+-            DeskCueDataPathService.DevelopmentRootEnvironmentVariable);
+-        string effectiveRoot = string.IsNullOrWhiteSpace(existingRoot)
+-            ? IsolatedDataRoot
+-            : existingRoot;
+-        if (string.IsNullOrWhiteSpace(existingRoot))
+-        {
+-            Environment.SetEnvironmentVariable(
+-                DeskCueDataPathService.DevelopmentRootEnvironmentVariable,
+-                effectiveRoot);
+-        }
+-
+-        DeskCueDataPathService.TestRootOverride = effectiveRoot;
+-        DeviceIdentity.DataRootOverride = Path.Combine(
+-            Path.GetTempPath(), "deskcue-tests", "device-root");
+-        DeskCue.App.TestLogFilePathOverride = Path.Combine(
+-            Path.GetTempPath(), "deskcue-tests", "DeskCue.Tests.log");
++        Environment.SetEnvironmentVariable(DeskCueDataPathService.DevelopmentRootEnvironmentVariable, ApplicationRoot);
++        DeskCueDataPathService.InitializeForTests(ApplicationRoot);
++        DeviceIdentity.DataRootOverride = DeskCueDataPathService.Current.DataDirectory;
++        DeskCue.App.TestLogFilePathOverride = DeskCueDataPathService.Current.LogFilePath;
++        DeskCue.Updater.Program.TestLogPath = DeskCueDataPathService.Current.UpdaterLogFilePath;
+     }
+ }
+diff --git a/tests/DeskCue.Tests/WidgetRaiseBandContractTests.cs b/tests/DeskCue.Tests/WidgetRaiseBandContractTests.cs
+index ab9a2f657970ec343f58f14af2370b060f642e8d..89f49e30c574786af1805a377a5262d5a80796f5 100644
+--- a/tests/DeskCue.Tests/WidgetRaiseBandContractTests.cs
++++ b/tests/DeskCue.Tests/WidgetRaiseBandContractTests.cs
+@@ -29,7 +29,7 @@ public sealed class WidgetRaiseBandContractTests
+         string hold = SliceMethod(
+             layerService,
+             "public static void HoldTemporaryTopMost",
+-            "/// <summary>\r\n    /// Raises one dynamically layered widget to the top of the normal band".ReplaceLineEndings("\r\n"));
++            "private static void RaiseWindowToNormalBandFront(");
+ 
+         Assert.Contains("RaiseWindowToNormalBandFront(windowHandle, showWindow)", hold, StringComparison.Ordinal);
+         Assert.DoesNotContain("BringWindowTemporarilyToFront", hold, StringComparison.Ordinal);

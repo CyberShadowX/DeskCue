@@ -28,7 +28,7 @@ class BrandingTests(unittest.TestCase):
         # These source fixtures explicitly model upstream 1.5.9/revision 1.
         # Keep them stable when the real release configuration advances.
         self.config.update(upstreamRef="v1.5.9", upstreamVersion="1.5.9",
-                           brandingRevision=1, productVersion="1.5.9.1")
+                           brandingRevision=1, productVersion="1.5.9.1", previousVersions=[])
         self.fixture = {
             "DeskBox.sln": 'Project = "DeskBox", "src\\DeskBox\\DeskBox.csproj"\n',
             "src/DeskBox/DeskBox.csproj": '<Project><PropertyGroup><RootNamespace>DeskBox</RootNamespace><Version>1.5.9</Version><AssemblyVersion>1.5.9.0</AssemblyVersion><FileVersion>1.5.9.0</FileVersion><InformationalVersion>1.5.9</InformationalVersion></PropertyGroup><Content Include="deskbox_native.dll" /></Project>\n',
@@ -270,7 +270,22 @@ class BrandingTests(unittest.TestCase):
         self.assertEqual(provenance["recipeSha256"], hashlib.sha256(RECIPE.read_bytes()).hexdigest())
         self.assertEqual(provenance["configSha256"], hashlib.sha256(self.config_path.read_bytes()).hexdigest())
         self.assertNotIn("timestamp", provenance)
-        self.assertEqual(provenance["forkPatches"], ["001-fork-boundaries.patch"])
+        self.assertEqual(provenance["forkPatches"], sorted(p.name for p in (CONFIG.parent / "patches").glob("*.patch")))
+        self.assertEqual(provenance["forkManifestSha256"], hashlib.sha256((CONFIG.parent / "fork.json").read_bytes()).hexdigest())
+
+    def test_previous_published_fork_versions_are_injected_with_the_new_version(self):
+        self.config["previousVersions"] = ["1.5.8.7", "1.5.7.3"]
+        self.run_recipe()
+        self.assertIn('"1.5.9.1", "1.5.9", "1.5.8.7", "1.5.7.3", "1.5.8"',
+                      self.read("src/DeskCue/Services/ReleaseNotesService.cs"))
+
+    def test_invalid_or_future_fork_history_is_never_injected(self):
+        for values in (['1.5.9.1'], ['1.6.0.1'], ['1.5.8.7'] * 2, ['1.5.8.1";'], ["1.05.8.1"]):
+            with self.subTest(history=values):
+                self.config["previousVersions"] = values
+                before = self.snapshot()
+                self.assertIn("history", self.run_recipe(expected=2).stderr)
+                self.assertEqual(self.snapshot(), before)
 
     def test_linked_worktree_and_checkout_produce_identical_bytes(self):
         linked = Path(self.temp.name) / "linked"

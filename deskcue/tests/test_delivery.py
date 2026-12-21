@@ -7,6 +7,7 @@ import hashlib
 import copy
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -29,7 +30,11 @@ OWNED_POLICY_FIXTURE = {
 if MODULE.exists():
     spec = importlib.util.spec_from_file_location("deskcue_delivery", MODULE)
     delivery = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(delivery)
+    sys.path.insert(0, str(MODULE.parent))
+    try:
+        spec.loader.exec_module(delivery)
+    finally:
+        sys.path.pop(0)
 else:
     delivery = None
 

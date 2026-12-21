@@ -1,0 +1,412 @@
+diff --git a/src/DeskCue/App.Tray.cs b/src/DeskCue/App.Tray.cs
+index 648678e550e3e39b299321350be58abc041afb27..a7e72bcb6419e3a5fd36bcd77638058ea3c12c4b 100644
+--- a/src/DeskCue/App.Tray.cs
++++ b/src/DeskCue/App.Tray.cs
+@@ -344,6 +344,10 @@ public partial class App
+         return entries;
+     }
+ 
++    private readonly TrayContextMenuPresentationPolicy _trayMenuPresentation =
++        new(static () => !IsShuttingDown);
++    private bool _useNativeTrayMenu;
++
+     /// <summary>Suppresses a second deferred menu open while the first is
+     /// still landing or blocking inside TrackPopupMenuEx's modal loop (the
+     /// loop pumps dispatcher items, so a naive re-enqueue would open a nested
+@@ -422,7 +426,8 @@ public partial class App
+                 ? ThemeService.EffectiveTheme == ElementTheme.Dark
+                 : IsDarkThemeActive();
+ 
+-            if (TrayContextMenuWindow.TryShow(
++            long attempt = _trayMenuPresentation.BeginAttempt();
++            if (!_useNativeTrayMenu && TrayContextMenuWindow.TryShow(
+                     entries,
+                     placement.Anchor,
+                     placement.HorizontalAlignment,
+@@ -439,37 +444,121 @@ public partial class App
+                     },
+                     LocalizationService?.CurrentCultureName))
+             {
++                SafeFireAndForget(() => VerifyTrayMenuPresentationAsync(
++                    trayHost, attempt, () => ShowNativeTrayMenu(trayHost, placement, entries, isDarkMenuTheme, isRightToLeft)));
+                 return;
+             }
+ 
+-            int selectedCommand = trayHost.ShowContextMenu(
+-                placement.Anchor.X,
+-                placement.Anchor.Y,
+-                entries,
+-                isDarkMenuTheme,
+-                isRightToLeft,
+-                placement.HorizontalAlignment,
+-                placement.VerticalAlignment);
+-            if (selectedCommand <= 0)
++            _trayMenuPresentation.Cancel(attempt);
++            ShowNativeTrayMenu(trayHost, placement, entries, isDarkMenuTheme, isRightToLeft);
++        }
++        catch (Exception ex)
++        {
++            Log($"[Tray] Failed to show tray context menu: {ex}");
++        }
++    }
++
++    private void ShowNativeTrayMenu(
++        NativeTrayIconHost trayHost,
++        TrayMenuPlacement placement,
++        IReadOnlyList<NativeTrayMenuEntry> entries,
++        bool isDarkMenuTheme,
++        bool isRightToLeft)
++    {
++        if (IsShuttingDown || !ReferenceEquals(_trayHost, trayHost))
++        {
++            return;
++        }
++
++        int selectedCommand = trayHost.ShowContextMenu(
++            placement.Anchor.X,
++            placement.Anchor.Y,
++            entries,
++            isDarkMenuTheme,
++            isRightToLeft,
++            placement.HorizontalAlignment,
++            placement.VerticalAlignment);
++        if (selectedCommand <= 0)
++        {
++            return;
++        }
++
++        foreach (NativeTrayMenuEntry entry in entries)
++        {
++            if (!entry.IsSeparator &&
++                entry.CommandId == selectedCommand &&
++                entry.IsEnabled &&
++                entry.Action is not null)
+             {
+-                return;
++                SafeFireAndForget(entry.Action, $"tray-menu-{selectedCommand}");
++                break;
+             }
++        }
++    }
+ 
+-            foreach (NativeTrayMenuEntry entry in entries)
++    private async Task VerifyTrayMenuPresentationAsync(NativeTrayIconHost host, long attempt, Action showNative)
++    {
++        // ShowAt may complete after the tray callback returns. A parked or
++        // dismissed flyout provides no evidence about the current open.
++        await Task.Yield();
++        try
++        {
++            for (int probe = 0; probe < 3; probe++)
+             {
+-                if (!entry.IsSeparator &&
+-                    entry.CommandId == selectedCommand &&
+-                    entry.IsEnabled &&
+-                    entry.Action is not null)
++                if (probe > 0)
++                {
++                    await Task.Delay(75);
++                }
++
++                if (!_trayMenuPresentation.IsCurrent(attempt) ||
++                    !ReferenceEquals(_trayHost, host) || !TrayContextMenuWindow.HasActiveMenu)
++                {
++                    return;
++                }
++
++                TrayContextMenuPresentation presentation = TrayContextMenuWindow.GetActivePresentation();
++                if (presentation == TrayContextMenuPresentation.Unknown)
+                 {
+-                    SafeFireAndForget(entry.Action, $"tray-menu-{selectedCommand}");
+-                    break;
++                    continue;
+                 }
++
++                bool switching = presentation == TrayContextMenuPresentation.Cloaked;
++                if (switching)
++                {
++                    if (Environment.TickCount64 < _trayContextMenuReentrySuppressedUntilTick)
++                    {
++                        return;
++                    }
++
++                    _trayContextMenuReentrySuppressedUntilTick = Environment.TickCount64 + 30_000;
++                }
++
++                try
++                {
++                    _trayMenuPresentation.TryComplete(attempt, presentation,
++                        () => LogVerbose("[Tray] Fluent menu host is visible"),
++                        TrayContextMenuWindow.DismissActiveIfOpen,
++                        () =>
++                        {
++                            _useNativeTrayMenu = true;
++                            Log("[Tray] Active Fluent menu host is DWM-cloaked; using the native tray menu");
++                        },
++                        showNative);
++                }
++                finally
++                {
++                    if (switching)
++                    {
++                        _trayContextMenuReentrySuppressedUntilTick = 0;
++                    }
++                }
++
++                return;
+             }
+         }
+-        catch (Exception ex)
++        finally
+         {
+-            Log($"[Tray] Failed to show tray context menu: {ex}");
++            _trayMenuPresentation.Cancel(attempt);
+         }
+     }
+ 
+@@ -493,9 +582,11 @@ public partial class App
+         DrawingPoint fallbackPoint,
+         bool isRightToLeft)
+     {
+-        if (TryGetTrayIconIdentity(out IntPtr trayIconWindowHandle, out Guid trayIconId, out uint trayNumericId) &&
+-            Win32Helper.TryGetNotifyIconRect(trayIconWindowHandle, trayIconId, out var iconRect, trayNumericId) &&
+-            IsUsableTrayIconRect(iconRect))
++        Win32Helper.RECT iconRect = default;
++        bool hasShellIconRect =
++            TryGetTrayIconIdentity(out IntPtr trayIconWindowHandle, out Guid trayIconId, out uint trayNumericId) &&
++            Win32Helper.TryGetNotifyIconRect(trayIconWindowHandle, trayIconId, out iconRect, trayNumericId);
++        if (hasShellIconRect && CanUseTrayIconRect(iconRect, fallbackPoint))
+         {
+             int centerX = iconRect.Left + ((iconRect.Right - iconRect.Left) / 2);
+             int centerY = iconRect.Top + ((iconRect.Bottom - iconRect.Top) / 2);
+@@ -539,16 +630,16 @@ public partial class App
+             Win32Helper.TryGetMonitorWorkArea(fallbackPoint.X, fallbackPoint.Y, out var fallbackMonitor, out var fallbackWorkArea)
+                 ? (fallbackMonitor, fallbackWorkArea)
+                 : null,
+-            Win32Helper.TryGetTaskbarPosition(out int abeEdge, out _)
+-                ? MapAppBarEdge(abeEdge)
+-                : null);
++            Win32Helper.TryGetTaskbarPosition(out int abeEdge, out _) ? MapAppBarEdge(abeEdge) : null,
++            shellIconRectRejected: hasShellIconRect);
+     }
+ 
+     internal static TrayMenuPlacement ResolveFallbackTrayMenuPlacement(
+         DrawingPoint fallbackPoint,
+         bool isRightToLeft,
+         (Win32Helper.RECT Monitor, Win32Helper.RECT WorkArea)? monitorBounds,
+-        TaskbarEdge? shellTaskbarEdge)
++        TaskbarEdge? shellTaskbarEdge,
++        bool shellIconRectRejected = false)
+     {
+         if (monitorBounds is not { } bounds)
+         {
+@@ -569,7 +660,10 @@ public partial class App
+             Right = fallbackPoint.X + 1,
+             Bottom = fallbackPoint.Y + 1
+         };
+-        TaskbarEdge edge = ResolveTaskbarEdge(pointRect, monitor, workArea, shellTaskbarEdge);
++        // A replacement tray can forward the click from the other side of
++        // the screen. Explorer's taskbar edge belongs to its rejected icon.
++        TaskbarEdge edge = ResolveTaskbarEdge(pointRect, monitor, workArea,
++            shellIconRectRejected ? null : shellTaskbarEdge);
+         DrawingPoint anchor = edge switch
+         {
+             TaskbarEdge.Bottom => new DrawingPoint(
+@@ -702,10 +796,10 @@ public partial class App
+         return ClampPointToRect(new DrawingPoint(x, y), monitor);
+     }
+ 
+-    private static bool IsUsableTrayIconRect(Win32Helper.RECT rect)
+-    {
+-        return rect.Right > rect.Left && rect.Bottom > rect.Top;
+-    }
++    private static bool CanUseTrayIconRect(Win32Helper.RECT rect, DrawingPoint click) =>
++        Win32Helper.TryGetMonitorWorkArea(click.X, click.Y, out var monitor, out _) &&
++        TrayContextMenuPlacementPolicy.CanUseShellIconRect(
++            rect, click, monitor, Win32Helper.GetDpiScaleForPoint(click.X, click.Y));
+ 
+     private static TaskbarEdge GetNearestTaskbarEdge(
+         Win32Helper.RECT iconRect,
+diff --git a/src/DeskCue/Views/TrayContextMenuWindow.cs b/src/DeskCue/Views/TrayContextMenuWindow.cs
+index 17820077d00e289d54df66ee9ef0c9b700044859..bd7bf863c7f4b8548271289534754345d20a5cf3 100644
+--- a/src/DeskCue/Views/TrayContextMenuWindow.cs
++++ b/src/DeskCue/Views/TrayContextMenuWindow.cs
+@@ -56,6 +56,7 @@ internal sealed partial class TrayContextMenuWindow : Window
+     private bool _hasBeenActivated;
+     private bool _wasMouseButtonDown;
+     private bool _isShutdown;
++    private bool _intentionallyCloaked;
+ 
+     internal readonly record struct TrayAnchorPlacement(
+         DrawingPoint AnchorPoint,
+@@ -106,6 +107,12 @@ internal sealed partial class TrayContextMenuWindow : Window
+     internal static bool HasActiveMenu =>
+         s_instance is { _isShutdown: false, _isMenuOpen: true };
+ 
++    internal static TrayContextMenuPresentation GetActivePresentation() =>
++        s_instance is { _isShutdown: false, _isMenuOpen: true, _intentionallyCloaked: false,
++                        _invokedEntry: null, _activeFlyout.IsOpen: true } active
++            ? Win32Helper.GetOwnedTrayMenuPresentation(active.WindowHandle)
++            : TrayContextMenuPresentation.Unknown;
++
+     internal static void WarmUpIfNeeded(
+         Action ensureLifelineBeforeClose,
+         bool isDarkTheme,
+@@ -313,6 +320,7 @@ internal sealed partial class TrayContextMenuWindow : Window
+ 
+     private void SetCloaked(bool cloaked)
+     {
++        _intentionallyCloaked = cloaked;
+         int value = cloaked ? 1 : 0;
+         Win32Helper.TrySetDwmWindowAttribute(WindowHandle, Win32Helper.DWMWA_CLOAK, ref value);
+     }
+diff --git a/tests/DeskCue.Tests/TrayContextMenuResilienceTests.cs b/tests/DeskCue.Tests/TrayContextMenuResilienceTests.cs
+index 973f4964e9d6f9de73d2296c525c2bb6485685ab..93faf2e3301499269626b3a4c2fd4ebf04da2341 100644
+--- a/tests/DeskCue.Tests/TrayContextMenuResilienceTests.cs
++++ b/tests/DeskCue.Tests/TrayContextMenuResilienceTests.cs
+@@ -14,6 +14,145 @@ namespace DeskCue.Tests;
+ /// </summary>
+ public sealed class TrayContextMenuResilienceTests
+ {
++    [Fact]
++    public void Presentation_ObservedShellCloak_ClosesBeforeSwitchingAndShowsNativeOnce()
++    {
++        var policy = new TrayContextMenuPresentationPolicy(static () => true);
++        var calls = new List<string>();
++        long attempt = policy.BeginAttempt();
++        bool nativeMode = false;
++        int commands = 0;
++
++        void CloseFluentMenu()
++        {
++            Assert.False(nativeMode);
++            calls.Add("close");
++        }
++        void SwitchToNative()
++        {
++            nativeMode = true;
++            calls.Add("switch");
++        }
++        void ShowNative()
++        {
++            Assert.True(nativeMode);
++            calls.Add("native");
++            commands++;
++        }
++
++        Assert.True(policy.TryComplete(attempt, TrayContextMenuPresentation.Cloaked,
++            () => calls.Add("success"), CloseFluentMenu, SwitchToNative, ShowNative));
++        Assert.False(policy.TryComplete(attempt, TrayContextMenuPresentation.Cloaked,
++            () => calls.Add("success"), CloseFluentMenu, SwitchToNative, ShowNative));
++
++        Assert.Equal(new[] { "close", "switch", "native" }, calls);
++        Assert.Equal(1, commands);
++    }
++
++    [Fact]
++    public void Presentation_HealthyHost_PreservesFluentMenuAndRecordsSuccess()
++    {
++        var policy = new TrayContextMenuPresentationPolicy(static () => true);
++        long attempt = policy.BeginAttempt();
++        int successes = 0;
++        Assert.True(policy.TryComplete(attempt, TrayContextMenuPresentation.Visible,
++            () => successes++, Unexpected, Unexpected, Unexpected));
++        Assert.Equal(1, successes);
++    }
++
++    [Fact]
++    public void Presentation_UnavailableEvidence_DoesNotFallBackOrRecordSuccess()
++    {
++        var policy = new TrayContextMenuPresentationPolicy(static () => true);
++        long attempt = policy.BeginAttempt();
++        Assert.False(policy.TryComplete(attempt, TrayContextMenuPresentation.Unknown,
++            Unexpected, Unexpected, Unexpected, Unexpected));
++        Assert.True(policy.IsCurrent(attempt));
++        Assert.True(policy.TryComplete(attempt, TrayContextMenuPresentation.Visible,
++            () => { }, Unexpected, Unexpected, Unexpected));
++    }
++
++    [Fact]
++    public void Presentation_DismissedOrSupersededAttempt_CannotOpenALateNativeMenu()
++    {
++        var policy = new TrayContextMenuPresentationPolicy(static () => true);
++        long first = policy.BeginAttempt();
++        long second = policy.BeginAttempt();
++        Assert.False(policy.TryComplete(first, TrayContextMenuPresentation.Cloaked,
++            Unexpected, Unexpected, Unexpected, Unexpected));
++        policy.Cancel(second);
++        Assert.False(policy.TryComplete(second, TrayContextMenuPresentation.Cloaked,
++            Unexpected, Unexpected, Unexpected, Unexpected));
++    }
++
++    private static void Unexpected() => Assert.Fail("Unexpected presentation action.");
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public void Presentation_ShutdownBeforeDeferredProbe_PreventsAllPresentationActions(bool cloaked)
++    {
++        bool shuttingDown = false;
++        var policy = new TrayContextMenuPresentationPolicy(() => !shuttingDown);
++        long attempt = policy.BeginAttempt();
++        Assert.True(policy.IsCurrent(attempt));
++
++        shuttingDown = true;
++
++        Assert.False(policy.IsCurrent(attempt));
++        Assert.False(policy.TryComplete(attempt,
++            cloaked ? TrayContextMenuPresentation.Cloaked : TrayContextMenuPresentation.Visible,
++            Unexpected, Unexpected, Unexpected, Unexpected));
++    }
++
++    [Fact]
++    public void Presentation_ShutdownBetweenUnknownProbes_PreventsTheNextProbe()
++    {
++        bool shuttingDown = false;
++        var policy = new TrayContextMenuPresentationPolicy(() => !shuttingDown);
++        long attempt = policy.BeginAttempt();
++        Assert.False(policy.TryComplete(attempt, TrayContextMenuPresentation.Unknown,
++            Unexpected, Unexpected, Unexpected, Unexpected));
++
++        shuttingDown = true;
++
++        Assert.False(policy.IsCurrent(attempt));
++        Assert.False(policy.TryComplete(attempt, TrayContextMenuPresentation.Cloaked,
++            Unexpected, Unexpected, Unexpected, Unexpected));
++    }
++
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public void Presentation_ShutdownDuringFallback_PreventsRemainingSteps(bool shutdownOnClose)
++    {
++        bool shuttingDown = false;
++        var policy = new TrayContextMenuPresentationPolicy(() => !shuttingDown);
++        var calls = new List<string>();
++        long attempt = policy.BeginAttempt();
++
++        Assert.True(policy.TryComplete(attempt, TrayContextMenuPresentation.Cloaked,
++            Unexpected,
++            () => { calls.Add("close"); if (shutdownOnClose) shuttingDown = true; },
++            () => { calls.Add("switch"); shuttingDown = true; },
++            () => calls.Add("native")));
++
++        Assert.Equal(shutdownOnClose ? new[] { "close" } : new[] { "close", "switch" }, calls);
++        Assert.False(policy.TryComplete(attempt, TrayContextMenuPresentation.Cloaked,
++            Unexpected, Unexpected, Unexpected, Unexpected));
++    }
++
++    [Fact]
++    public void ReplacementTrayAtTop_OpensDownEvenWhenExplorerReportsBottom()
++    {
++        var monitor = new Win32Helper.RECT { Left = 0, Top = 0, Right = 2560, Bottom = 1440 };
++        var placement = App.ResolveFallbackTrayMenuPlacement(new DrawingPoint(1158, 12), false,
++            (monitor, monitor), App.TaskbarEdge.Bottom, shellIconRectRejected: true);
++
++        Assert.Equal(TrayMenuVerticalAlignment.Top, placement.VerticalAlignment);
++        Assert.Equal(new DrawingPoint(1158, 12), placement.Anchor);
++    }
++
+     [Fact]
+     public void DeterministicIconGuid_IsCaseInsensitivePerExecutableAndDistinctAcrossPaths()
+     {

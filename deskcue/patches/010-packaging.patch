@@ -1,0 +1,1402 @@
+diff --git a/installer/DeskCue.Installation.iss b/installer/DeskCue.Installation.iss
+index 483d08617b13d9cbae6da4fa3e03dd7467c8566f..9e038f06f6da2796468650a5d5c2b09c2e6da8a0 100644
+--- a/installer/DeskCue.Installation.iss
++++ b/installer/DeskCue.Installation.iss
+@@ -5,6 +5,8 @@ const
+   DeskCueUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{F90973DE-39B2-508A-8DEC-088C53758F37}_is1';
+   DeskCueWowUninstallKey = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{F90973DE-39B2-508A-8DEC-088C53758F37}_is1';
+   DeskCueInstallStateKey = 'Software\DeskCue\DirectInstall';
++  DeskCueSharedWidgetExtension = 'Software\Classes\.dbxwidget';
++  DeskCueWidgetProgId = 'DeskCue.WidgetPackage';
+   DeskCueInstallStartupRunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+   DeskCueInstallWowStartupRunKey = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run';
+   DeskCueInstallStartupTaskPrefix = 'DeskCue User Startup';
+@@ -1043,6 +1045,39 @@ begin
+     HasInstallerCmdArg('/SILENT');
+ end;
+ 
++function CanSetWidgetPackageDefault: Boolean;
++begin
++  Result :=
++    not RegValueExists(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, '') and
++    not RegValueExists(HKEY_LOCAL_MACHINE, DeskCueSharedWidgetExtension, '') and
++    not RegKeyExists(HKEY_CURRENT_USER,
++      'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.dbxwidget\UserChoice');
++end;
++
++// A pre-1.6.3.7 uninstaller may remove the entire shared extension. If other
++// registrations are present, update in place first to replace that old log.
++function LegacyMigrationWouldRemoveOtherHandlers(InstallPath: string): Boolean;
++var
++  Names: TArrayOfString;
++  Mode, Value: string;
++  I: Integer;
++begin
++  Result := False;
++  if not RegKeyExists(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension) then Exit;
++  if RegistryKeyMatchesInstallPath(HKEY_CURRENT_USER, DeskCueInstallStateKey, InstallPath) and
++     RegQueryStringValue(HKEY_CURRENT_USER, DeskCueInstallStateKey, 'WidgetAssociationMode', Mode) and
++     (Mode = 'OpenWith-v1') then Exit;
++  Result := True;
++  if not RegGetSubkeyNames(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, Names) then Exit;
++  if GetArrayLength(Names) > 0 then Exit;
++  if not RegGetValueNames(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, Names) then Exit;
++  for I := 0 to GetArrayLength(Names) - 1 do
++    if (Names[I] <> '') or
++       not RegQueryStringValue(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension, '', Value) or
++       (CompareText(Value, DeskCueWidgetProgId) <> 0) then Exit;
++  Result := False;
++end;
++
+ function CanMigrateCurrentUserInstallPath(CandidatePath: string): Boolean;
+ begin
+   Result :=
+@@ -1311,6 +1346,11 @@ begin
+   OldExePath := AddBackslash(InstallPath) + DeskCueLegacyExeName;
+   if ResolvePerUserUninstallerPath(InstallPath, UninstallerPath) then
+   begin
++    if LegacyMigrationWouldRemoveOtherHandlers(InstallPath) then
++    begin
++      ErrorText := ExpandConstant('{cm:PerUserUpdateFirst}');
++      Exit;
++    end;
+     Log('DeskCue migrating out per-user installation using uninstaller: ' + UninstallerPath);
+     ResultCode := 0;
+     if Exec(UninstallerPath, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', InstallPath, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+@@ -1633,6 +1673,14 @@ begin
+           (not IsSilentInstallerRun) or
+           HasInstallerCmdArg('/ALLUSERS')) then
+       begin
++        if LegacyMigrationWouldRemoveOtherHandlers(ExistingInstallPath) then
++        begin
++          MessageText := ExpandConstant('{cm:PerUserUpdateFirst}');
++          if not ShouldSuppressDirectInstallMessages then
++            MsgBox(MessageText, mbInformation, MB_OK);
++          DirectInstallUpgrade := False;
++          Exit;
++        end;
+         MigrationApproved :=
+           HasInstallerCmdArg('/MIGRATEPERUSER') or
+           ShouldSuppressDirectInstallMessages or
+@@ -1691,15 +1739,16 @@ begin
+ 
+     // Interactive upgrade of a per-user install: because UsePreviousPrivileges=yes
+     // locks normal double-clicks into per-user mode without showing the Inno scope
+-    // dialog, offer an optional elevated migration to Program Files so users on
+-    // <= 1.6.2 can unlock UIAccess hotkeys and Alt+V paste in admin windows.
++    // dialog, offer the option to change installation scope where safe.
++    // A location change alone cannot enable UIAccess in unsigned builds.
+     // Never trigger on DeskCue.Updater (/CURRENTUSER) or silent runs.
+     if (not IsAdminInstallMode) and
+        (not HasInstallerCmdArg('/CURRENTUSER')) and
+        (not HasInstallerCmdArg('/MIGRATEPERUSER')) and
+        (not IsSilentInstallerRun) and
+        (ExplicitDirectory = '') and
+-       CanMigrateCurrentUserInstallPath(ExistingInstallPath) then
++       CanMigrateCurrentUserInstallPath(ExistingInstallPath) and
++       not LegacyMigrationWouldRemoveOtherHandlers(ExistingInstallPath) then
+     begin
+       MigrationButtons := [
+         ExpandConstant('{cm:PerUserMigrateToAllUsersButton}'),
+diff --git a/installer/DeskCue.MigrationCustomMessages.iss b/installer/DeskCue.MigrationCustomMessages.iss
+index c7756e505ee112e53323aa408394ec37c249bebb..33df59cd7cf7a31b8c4352ded57abb89f4f33ac7 100644
+--- a/installer/DeskCue.MigrationCustomMessages.iss
++++ b/installer/DeskCue.MigrationCustomMessages.iss
+@@ -1,127 +1,141 @@
+ ﻿; Localized messages for migrating a per-user DeskCue installation to all-users
+ ; Program Files mode. Keep placeholders (%n, %1) aligned across every locale.
+ 
+-english.PerUserMigrateTitle=Migrate DeskCue to Program Files (Recommended)
+-english.PerUserMigratePrompt=A per-user DeskCue installation was found in your user folder:%n%n%1%n%nStarting in 1.6.3, migrating to Program Files (all users) enables global hotkeys and Alt+V quick paste even while elevated/administrator windows are focused. Your settings, widgets, and files will all be kept.%n%nWhat would you like to do?
+-english.PerUserMigrateToAllUsersButton=Migrate to Program Files (Recommended)%nRemove old per-user copy and install for all users (keeps all data)
+-english.PerUserKeepInPlaceButton=Update per-user installation in place%nKeep current folder (hotkeys remain blocked in admin windows)
++english.PerUserMigrateTitle=Choose how to update DeskCue
++english.PerUserMigratePrompt=A per-user DeskCue installation was found in your user folder:%n%n%1%n%nWindows still restricts hotkeys and Alt+V in administrator windows if you move this unsigned build to Program Files.%n%nWhat would you like to do?
++english.PerUserMigrateToAllUsersButton=Install for all users%nRequires administrator approval and removes the per-user copy. Settings and files are kept.
++english.PerUserKeepInPlaceButton=Update for this user%nKeep the current folder and installation scope.
++english.PerUserUpdateFirst=Update in place for this user before migrating to all users to preserve other apps’ .dbxwidget associations.
+ english.PerUserMigrateConfirmBody=Setup is running in all-users mode and found an existing per-user DeskCue installation for your account:%n%n%1%n%nUninstall the old per-user copy and migrate to Program Files? Your settings, widget layouts, and files will all be preserved.
+ english.PerUserMigrateElevationCancelled=Administrator permission was not granted, so migration to Program Files was cancelled. Your existing installation was not changed.
+ english.PerUserMigrateCleanupFailed=Setup could not automatically remove the previous per-user DeskCue installation at:%n%n%1%n%nClose DeskCue or uninstall the old copy from Windows Settings, then run Setup again.
+ english.ProxyRepairHint=Run this installer again using the same installation mode and directory to repair DeskCue.
+ 
+-chinesesimplified.PerUserMigrateTitle=迁移 DeskCue 到 Program Files（推荐）
+-chinesesimplified.PerUserMigratePrompt=检测到当前账户在个人目录安装了 DeskCue：%n%n%1%n%n从 1.6.3 开始，迁移安装到 Program Files（所有用户模式）即可在管理员权限窗口（如任务管理器）下正常使用全局快捷键和 Alt+V 快捷粘贴。你的全部设置、格子和文件都会完整保留。%n%n请选择升级方式：
+-chinesesimplified.PerUserMigrateToAllUsersButton=迁移到 Program Files（推荐）%n自动移除旧个人版并安装到所有用户目录（保留全部数据）
+-chinesesimplified.PerUserKeepInPlaceButton=继续原地更新个人版%n保留原目录（管理员窗口下快捷键将继续受限）
++chinesesimplified.PerUserMigrateTitle=选择 DeskCue 的更新方式
++chinesesimplified.PerUserMigratePrompt=检测到当前账户在个人目录安装了 DeskCue：%n%n%1%n%n未签名版迁移到 Program Files 后，管理员窗口中的快捷键和 Alt+V 快捷粘贴仍会受 Windows 限制。%n%n请选择升级方式：
++chinesesimplified.PerUserMigrateToAllUsersButton=为所有用户安装%n需管理员权限，将移除个人版，保留设置和文件
++chinesesimplified.PerUserKeepInPlaceButton=原地更新个人版%n保留当前目录和安装范围
++chinesesimplified.PerUserUpdateFirst=请先原地更新个人版，再迁移到所有用户，以保留其他程序的 .dbxwidget 文件关联。
+ chinesesimplified.PerUserMigrateConfirmBody=当前安装程序处于“为所有用户安装”模式，检测到本账户下已有个人目录版 DeskCue：%n%n%1%n%n是否先自动卸载该旧个人版，再迁移安装到 Program Files？（你的全部设置、格子布局与收纳文件都会完整保留）
+ chinesesimplified.PerUserMigrateElevationCancelled=未授予管理员权限，已取消向 Program Files 迁移，现有个人版保持不变。
+ chinesesimplified.PerUserMigrateCleanupFailed=无法自动清理旧的个人目录版 DeskCue：%n%n%1%n%n请先完全退出 DeskCue 或在“Windows 设置 -> 应用”中手动卸载旧版后重试。
+ chinesesimplified.ProxyRepairHint=请使用相同的安装范围和目录重新运行此安装程序以修复 DeskCue。
+ 
+-chinesetraditional.PerUserMigrateTitle=遷移 DeskCue 至 Program Files（建議）
+-chinesetraditional.PerUserMigratePrompt=偵測到目前帳戶在個人資料夾安裝了 DeskCue：%n%n%1%n%n從 1.6.3 開始，遷移安裝至 Program Files（所有使用者模式）即可在系統管理員視窗（例如工作管理員）下正常觸發全域快速鍵與 Alt+V 快速貼上。你的全部設定、格子與檔案皆會完整保留。%n%n請選擇升級方式：
+-chinesetraditional.PerUserMigrateToAllUsersButton=遷移至 Program Files（建議）%n自動移除舊個人版並安裝至所有使用者目錄（保留全部資料）
+-chinesetraditional.PerUserKeepInPlaceButton=繼續原地更新個人版%n保留原目錄（管理員視窗下快速鍵將繼續受限）
++chinesetraditional.PerUserMigrateTitle=選擇 DeskCue 的更新方式
++chinesetraditional.PerUserMigratePrompt=偵測到目前帳戶在個人資料夾安裝了 DeskCue：%n%n%1%n%n未簽署的版本即使移至 Program Files，管理員視窗中的快速鍵與 Alt+V 快速貼上仍會受到 Windows 限制。%n%n請選擇升級方式：
++chinesetraditional.PerUserMigrateToAllUsersButton=為所有使用者安裝%n需要管理員權限，將移除個人版並保留設定和檔案
++chinesetraditional.PerUserKeepInPlaceButton=就地更新個人版%n保留目前的資料夾和安裝範圍
++chinesetraditional.PerUserUpdateFirst=請先就地更新個人版，再移轉至所有使用者，以保留其他程式的 .dbxwidget 檔案關聯。
+ chinesetraditional.PerUserMigrateConfirmBody=目前安裝程式處於「為所有使用者安裝」模式，偵測到本帳戶下已有個人目錄版 DeskCue：%n%n%1%n%n是否先自動解除安裝該舊個人版，再遷移安裝至 Program Files？（你的全部設定、格子佈局與檔案皆會完整保留）
+ chinesetraditional.PerUserMigrateElevationCancelled=未授予系統管理員權限，已取消遷移至 Program Files，現有個人版維持不變。
+ chinesetraditional.PerUserMigrateCleanupFailed=無法自動清除舊的個人目錄版 DeskCue：%n%n%1%n%n請先完全結束 DeskCue 或至 Windows 設定中手動解除安裝舊版後重試。
+ chinesetraditional.ProxyRepairHint=請使用相同的安裝範圍及目錄再次執行此安裝程式以修復 DeskCue。
+ 
+-japanese.PerUserMigrateTitle=DeskCue を Program Files に移行（推奨）
+-japanese.PerUserMigratePrompt=現在のユーザー フォルダーに個人用 DeskCue がインストールされています：%n%n%1%n%n1.6.3 以降では、Program Files（すべてのユーザー）へ移行すると、管理者権限ウィンドウ上でもグローバル ホットキーと Alt+V クイック貼り付けが利用できます。設定・ウィジェット・ファイルはすべて保持されます。%n%n操作を選択してください：
+-japanese.PerUserMigrateToAllUsersButton=Program Files に移行（推奨）%n古い個人版を削除し、すべてのユーザー用にインストール（データ保持）
+-japanese.PerUserKeepInPlaceButton=個人用フォルダーのまま更新%n現在の場所を維持（管理者ウィンドウではホットキーが制限されます）
++japanese.PerUserMigrateTitle=DeskCue の更新方法を選択
++japanese.PerUserMigratePrompt=現在のユーザー フォルダーに個人用 DeskCue がインストールされています：%n%n%1%n%nこの署名のないバージョンを Program Files に移動しても、管理者権限のウィンドウではショートカットキーと Alt+V が制限されます。%n%n操作を選択してください：
++japanese.PerUserMigrateToAllUsersButton=すべてのユーザーにインストール%n管理者の承認が必要です。個人用のインストールを削除し、設定とファイルを保持します。
++japanese.PerUserKeepInPlaceButton=現在のユーザー向けに更新%n現在のフォルダーとインストール範囲を保持します。
++japanese.PerUserUpdateFirst=他のアプリの .dbxwidget の関連付けを保持するため、現在のユーザー向けに更新してから全ユーザー向けに移行してください。
+ japanese.PerUserMigrateConfirmBody=すべてのユーザー用モードで実行中、現在のアカウントに個人用 DeskCue が見つかりました：%n%n%1%n%n古い個人版をアンインストールして Program Files に移行しますか？設定やウィジェット、ファイルはすべて保持されます。
+ japanese.PerUserMigrateElevationCancelled=管理者権限が付与されなかったため、Program Files への移行をキャンセルしました。既存のインストールは変更されていません。
+ japanese.PerUserMigrateCleanupFailed=古い個人用 DeskCue の削除を自動的に完了できませんでした：%n%n%1%n%nDeskCue を終了するか、Windows の設定から旧版をアンインストールしてから再試行してください。
+ japanese.ProxyRepairHint=同じインストール範囲とフォルダーを選んで、このインストーラーを再実行し、DeskCue を修復してください。
+ 
+-german.PerUserMigrateTitle=DeskCue nach Program Files migrieren (Empfohlen)
+-german.PerUserMigratePrompt=In Ihrem Benutzerordner wurde eine benutzerspezifische DeskCue-Installation gefunden:%n%n%1%n%nAb Version 1.6.3 ermöglicht die Migration nach Program Files (für alle Benutzer) globale Hotkeys und Alt+V-Schnelleinfügen auch bei Administratorfenstern. Alle Einstellungen, Widgets und Dateien bleiben erhalten.%n%nWie möchten Sie fortfahren?
+-german.PerUserMigrateToAllUsersButton=Nach Program Files migrieren (Empfohlen)%nAlte Kopie entfernen und für alle Benutzer installieren (Daten bleiben erhalten)
+-german.PerUserKeepInPlaceButton=Benutzerspezifische Installation direkt aktualisieren%nAktuellen Ordner behalten (Hotkeys bleiben in Admin-Fenstern blockiert)
++german.PerUserMigrateTitle=DeskCue aktualisieren
++german.PerUserMigratePrompt=In Ihrem Benutzerordner wurde eine benutzerspezifische DeskCue-Installation gefunden:%n%n%1%n%nAuch nach dem Verschieben dieser unsignierten Version nach Program Files schränkt Windows Tastenkürzel und Alt+V in Administratorfenstern ein.%n%nWie möchten Sie fortfahren?
++german.PerUserMigrateToAllUsersButton=Für alle Benutzer installieren%nErfordert Administratorrechte und entfernt die Einzelbenutzerinstallation. Einstellungen und Dateien bleiben erhalten.
++german.PerUserKeepInPlaceButton=Für diesen Benutzer aktualisieren%nAktuellen Ordner und Installationsumfang beibehalten.
++german.PerUserUpdateFirst=Aktualisieren Sie zuerst für diesen Benutzer und wechseln Sie dann zur Installation für alle, um die .dbxwidget-Zuordnungen anderer Apps zu erhalten.
+ german.PerUserMigrateConfirmBody=Setup läuft im Modus „Für alle Benutzer installieren“ und hat eine benutzerspezifische DeskCue-Installation für Ihr Konto gefunden:%n%n%1%n%nAlte Kopie deinstallieren und nach Program Files migrieren? Alle Einstellungen, Layouts und Dateien bleiben erhalten.
+ german.PerUserMigrateElevationCancelled=Administratorrechte wurden nicht erteilt; die Migration nach Program Files wurde abgebrochen. Ihre vorhandene Installation wurde nicht geändert.
+ german.PerUserMigrateCleanupFailed=Die vorherige benutzerspezifische DeskCue-Installation konnte nicht automatisch entfernt werden:%n%n%1%n%nSchließen Sie DeskCue oder deinstallieren Sie die alte Version in den Windows-Einstellungen und versuchen Sie es erneut.
+ german.ProxyRepairHint=Führen Sie dieses Installationsprogramm erneut mit demselben Installationsumfang und Zielordner aus, um DeskCue zu reparieren.
+ 
+-brazilianportuguese.PerUserMigrateTitle=Migrar o DeskCue para Arquivos de Programas (Recomendado)
+-brazilianportuguese.PerUserMigratePrompt=Foi encontrada uma instalação por usuário do DeskCue na sua pasta de perfil:%n%n%1%n%nA partir da versão 1.6.3, migrar para Arquivos de Programas (todos os usuários) libera atalhos globais e colagem rápida Alt+V mesmo com janelas de administrador em foco. Suas configurações, widgets e arquivos serão mantidos.%n%nO que você deseja fazer?
+-brazilianportuguese.PerUserMigrateToAllUsersButton=Migrar para Arquivos de Programas (Recomendado)%nRemover cópia antiga e instalar para todos os usuários (mantém os dados)
+-brazilianportuguese.PerUserKeepInPlaceButton=Atualizar instalação por usuário no local atual%nManter pasta atual (atalhos continuam bloqueados em janelas de administrador)
++brazilianportuguese.PerUserMigrateTitle=Escolha como atualizar o DeskCue
++brazilianportuguese.PerUserMigratePrompt=Foi encontrada uma instalação por usuário do DeskCue na sua pasta de perfil:%n%n%1%n%nMesmo ao mover esta versão sem assinatura para Program Files, o Windows restringe os atalhos e Alt+V nas janelas de administrador.%n%nO que você deseja fazer?
++brazilianportuguese.PerUserMigrateToAllUsersButton=Instalar para todos os usuários%nExige permissão de administrador e remove a cópia pessoal. Os arquivos e as configurações serão mantidos.
++brazilianportuguese.PerUserKeepInPlaceButton=Atualizar para este usuário%nManter a pasta e o escopo atuais.
++brazilianportuguese.PerUserUpdateFirst=Atualize primeiro para este usuário e depois migre para todos os usuários para preservar as associações .dbxwidget de outros aplicativos.
+ brazilianportuguese.PerUserMigrateConfirmBody=O instalador está no modo para todos os usuários e encontrou uma instalação por usuário do DeskCue na sua conta:%n%n%1%n%nDesinstalar a cópia antiga e migrar para Arquivos de Programas? Todas as configurações, layouts e arquivos serão preservados.
+ brazilianportuguese.PerUserMigrateElevationCancelled=Permissão de administrador não concedida; a migração foi cancelada. Sua instalação existente não foi alterada.
+ brazilianportuguese.PerUserMigrateCleanupFailed=Não foi possível remover automaticamente a instalação por usuário anterior em:%n%n%1%n%nFeche o DeskCue ou desinstale a versão antiga nas Configurações do Windows e tente novamente.
+ brazilianportuguese.ProxyRepairHint=Execute este instalador novamente com o mesmo escopo de instalação e a mesma pasta para reparar o DeskCue.
+ 
+-hindi.PerUserMigrateTitle=DeskCue को Program Files में माइग्रेट करें (अनुशंसित)
+-hindi.PerUserMigratePrompt=आपके उपयोगकर्ता फ़ोल्डर में प्रति-उपयोगकर्ता DeskCue इंस्टॉलेशन मिला:%n%n%1%n%n1.6.3 से Program Files (सभी उपयोगकर्ताओं) में माइग्रेट करने पर एडमिन विंडो में भी ग्लोबल शॉर्टकट और Alt+V त्वरित पेस्ट काम करते हैं। आपकी सभी सेटिंग्स, विजेट और फ़ाइलें सुरक्षित रहेंगी।%n%nआप क्या करना चाहते हैं?
+-hindi.PerUserMigrateToAllUsersButton=Program Files में माइग्रेट करें (अनुशंसित)%nपुरानी प्रति हटाएँ और सभी उपयोगकर्ताओं के लिए इंस्टॉल करें (डेटा सुरक्षित)
+-hindi.PerUserKeepInPlaceButton=वर्तमान स्थान पर ही अपडेट करें%nमौजूदा फ़ोल्डर रखें (एडमिन विंडो में शॉर्टकट सीमित रहेंगे)
++hindi.PerUserMigrateTitle=DeskCue को अपडेट करने का तरीका चुनें
++hindi.PerUserMigratePrompt=आपके उपयोगकर्ता फ़ोल्डर में प्रति-उपयोगकर्ता DeskCue इंस्टॉलेशन मिला:%n%n%1%n%nइस अहस्ताक्षरित संस्करण को Program Files में ले जाने पर भी Windows व्यवस्थापक विंडो में शॉर्टकट और Alt+V को सीमित रखता है।%n%nआप क्या करना चाहते हैं?
++hindi.PerUserMigrateToAllUsersButton=सभी उपयोगकर्ताओं के लिए इंस्टॉल करें%nव्यवस्थापक की अनुमति चाहिए। निजी प्रति हटेगी और सेटिंग व फ़ाइलें सुरक्षित रहेंगी।
++hindi.PerUserKeepInPlaceButton=इसी उपयोगकर्ता के लिए अपडेट करें%nमौजूदा फ़ोल्डर और इंस्टॉलेशन का दायरा बनाए रखें।
++hindi.PerUserUpdateFirst=दूसरे ऐप के .dbxwidget फ़ाइल संबंध सुरक्षित रखने के लिए पहले इसी उपयोगकर्ता के लिए अपडेट करें, फिर सभी के लिए इंस्टॉल करें।
+ hindi.PerUserMigrateConfirmBody=सेटअप सभी-उपयोगकर्ता मोड में है और आपके खाते में मौजूदा प्रति-उपयोगकर्ता DeskCue मिला:%n%n%1%n%nक्या पुरानी प्रति अनइंस्टॉल करके Program Files में माइग्रेट करें? आपकी सभी सेटिंग्स, लेआउट और फ़ाइलें सुरक्षित रहेंगी।
+ hindi.PerUserMigrateElevationCancelled=व्यवस्थापक अनुमति नहीं मिली, इसलिए Program Files में माइग्रेशन रद्द कर दिया गया। आपका मौजूदा इंस्टॉलेशन नहीं बदला गया।
+ hindi.PerUserMigrateCleanupFailed=पिछला प्रति-उपयोगकर्ता DeskCue इंस्टॉलेशन स्वचालित रूप से नहीं हटाया जा सका:%n%n%1%n%nकृपया DeskCue बंद करें या Windows सेटिंग्स से पुराना संस्करण अनइंस्टॉल करके फिर प्रयास करें।
+ hindi.ProxyRepairHint=DeskCue की मरम्मत के लिए पहले वाला इंस्टॉलेशन मोड और फ़ोल्डर चुनकर इस इंस्टॉलर को फिर से चलाएँ।
+ 
+-spanish.PerUserMigrateTitle=Migrar DeskCue a Archivos de programa (Recomendado)
+-spanish.PerUserMigratePrompt=Se encontró una instalación por usuario de DeskCue en tu carpeta de perfil:%n%n%1%n%nDesde 1.6.3, migrar a Archivos de programa (todos los usuarios) habilita los atajos globales y el pegado rápido Alt+V incluso en ventanas de administrador. Toda tu configuración, widgets y archivos se conservarán.%n%n¿Qué te gustaría hacer?
+-spanish.PerUserMigrateToAllUsersButton=Migrar a Archivos de programa (Recomendado)%nQuitar copia anterior e instalar para todos los usuarios (conserva los datos)
+-spanish.PerUserKeepInPlaceButton=Actualizar la instalación por usuario actual%nMantener carpeta actual (los atajos seguirán bloqueados en ventanas de admin)
++spanish.PerUserMigrateTitle=Elija cómo actualizar DeskCue
++spanish.PerUserMigratePrompt=Se encontró una instalación por usuario de DeskCue en tu carpeta de perfil:%n%n%1%n%nAunque mueva esta versión sin firma a Program Files, Windows seguirá restringiendo los atajos y Alt+V en ventanas de administrador.%n%n¿Qué te gustaría hacer?
++spanish.PerUserMigrateToAllUsersButton=Instalar para todos los usuarios%nRequiere permisos de administrador y elimina la copia personal. Se conservan los ajustes y archivos.
++spanish.PerUserKeepInPlaceButton=Actualizar para este usuario%nMantener la carpeta y el ámbito actuales.
++spanish.PerUserUpdateFirst=Actualice primero para este usuario y luego migre a todos los usuarios para conservar las asociaciones .dbxwidget de otras aplicaciones.
+ spanish.PerUserMigrateConfirmBody=El instalador se ejecuta para todos los usuarios y detectó una instalación por usuario de DeskCue en tu cuenta:%n%n%1%n%n¿Desinstalar la copia anterior y migrar a Archivos de programa? Se conservarán todas tus configuraciones, diseños y archivos.
+ spanish.PerUserMigrateElevationCancelled=No se concedieron permisos de administrador; se canceló la migración. Tu instalación actual no se modificó.
+ spanish.PerUserMigrateCleanupFailed=No se pudo quitar automáticamente la instalación por usuario anterior en:%n%n%1%n%nCierra DeskCue o desinstala la versión anterior desde Configuración de Windows e inténtalo de nuevo.
+ spanish.ProxyRepairHint=Vuelve a ejecutar este instalador con el mismo ámbito de instalación y la misma carpeta para reparar DeskCue.
+ 
+-french.PerUserMigrateTitle=Migrer DeskCue vers Program Files (Recommandé)
+-french.PerUserMigratePrompt=Une installation DeskCue par utilisateur a été détectée dans votre profil :%n%n%1%n%nDepuis la version 1.6.3, la migration vers Program Files (tous les utilisateurs) permet aux raccourcis globaux et au collage rapide Alt+V de fonctionner dans les fenêtres administrateur. Tous vos paramètres, widgets et fichiers sont conservés.%n%nQue souhaitez-vous faire ?
+-french.PerUserMigrateToAllUsersButton=Migrer vers Program Files (Recommandé)%nSupprimer l’ancienne copie et installer pour tous les utilisateurs (données conservées)
+-french.PerUserKeepInPlaceButton=Mettre à jour l’installation utilisateur actuelle%nConserver le dossier actuel (les raccourcis restent bloqués en mode admin)
++french.PerUserMigrateTitle=Choisir le mode de mise à jour de DeskCue
++french.PerUserMigratePrompt=Une installation DeskCue par utilisateur a été détectée dans votre profil :%n%n%1%n%nMême après un déplacement vers Program Files, Windows limite les raccourcis et Alt+V dans les fenêtres administrateur pour cette version non signée.%n%nQue souhaitez-vous faire ?
++french.PerUserMigrateToAllUsersButton=Installer pour tous les utilisateurs%nNécessite les droits administrateur et supprime la copie personnelle. Les paramètres et fichiers sont conservés.
++french.PerUserKeepInPlaceButton=Mettre à jour pour cet utilisateur%nConserver le dossier et la portée actuels.
++french.PerUserUpdateFirst=Pour conserver les associations .dbxwidget des autres applications, mettez d’abord à jour pour cet utilisateur, puis migrez vers tous les utilisateurs.
+ french.PerUserMigrateConfirmBody=L’installateur est en mode tous les utilisateurs et a trouvé une installation par utilisateur pour votre compte :%n%n%1%n%nDésinstaller l’ancienne copie et migrer vers Program Files ? Tous vos paramètres, dispositions et fichiers seront conservés.
+ french.PerUserMigrateElevationCancelled=Autorisation administrateur refusée ; la migration vers Program Files a été annulée. Votre installation existante reste inchangée.
+ french.PerUserMigrateCleanupFailed=Impossible de supprimer automatiquement l’ancienne installation par utilisateur :%n%n%1%n%nFermez DeskCue ou désinstallez l’ancienne version via les Paramètres Windows, puis réessayez.
+ french.ProxyRepairHint=Pour réparer DeskCue, relancez ce programme en choisissant le même mode d’installation et le même dossier.
+ 
+-arabic.PerUserMigrateTitle=ترحيل DeskCue إلى Program Files (موصى به)
+-arabic.PerUserMigratePrompt=تم العثور على تثبيت خاص بالمستخدم لـ DeskCue في مجلد ملفك الشخصي:%n%n%1%n%nبدءًا من الإصدار 1.6.3، يتيح الترحيل إلى Program Files (لجميع المستخدمين) عمل الاختصارات العامة واللصق السريع Alt+V حتى مع نوافذ المسؤول. سيتم الاحتفاظ بجميع إعداداتك وعناصر الواجهة والملفات.%n%nماذا تريد أن تفعل؟
+-arabic.PerUserMigrateToAllUsersButton=الترحيل إلى Program Files (موصى به)%nإزالة النسخة القديمة والتثبيت لجميع المستخدمين (مع حفظ جميع البيانات)
+-arabic.PerUserKeepInPlaceButton=تحديث التثبيت الحالي في مكانه%nالإبقاء على المجلد الحالي (ستظل الاختصارات مقيدة في نوافذ المسؤول)
++arabic.PerUserMigrateTitle=اختر طريقة تحديث DeskCue
++arabic.PerUserMigratePrompt=تم العثور على تثبيت خاص بالمستخدم لـ DeskCue في مجلد ملفك الشخصي:%n%n%1%n%nحتى إذا نقلت هذه النسخة غير الموقّعة إلى Program Files، سيظل Windows يقيّد الاختصارات وAlt+V في نوافذ المسؤول.%n%nماذا تريد أن تفعل؟
++arabic.PerUserMigrateToAllUsersButton=التثبيت لجميع المستخدمين%nيتطلب إذن المسؤول ويزيل النسخة الشخصية مع الاحتفاظ بالإعدادات والملفات.
++arabic.PerUserKeepInPlaceButton=التحديث لهذا المستخدم%nالاحتفاظ بالمجلد الحالي ونطاق التثبيت.
++arabic.PerUserUpdateFirst=للحفاظ على ارتباطات ملفات .dbxwidget بالتطبيقات الأخرى، حدّث النسخة لهذا المستخدم أولًا ثم انتقل إلى التثبيت للجميع.
+ arabic.PerUserMigrateConfirmBody=يعمل المثبّت في وضع جميع المستخدمين وقد عثر على تثبيت سابق خاص بحسابك:%n%n%1%n%nهل تريد إلغاء تثبيت النسخة القديمة والترحيل إلى Program Files؟ سيتم الحفاظ على كافة إعداداتك وملفاتك.
+ arabic.PerUserMigrateElevationCancelled=لم يتم منح إذن المسؤول، لذا تم إلغاء الترحيل إلى Program Files ولم يتغير التثبيت الحالي.
+ arabic.PerUserMigrateCleanupFailed=تعذر على المثبّت إزالة تثبيت المستخدم السابق تلقائيًا في:%n%n%1%n%nأغلق DeskCue أو أزل النسخة القديمة من إعدادات Windows ثم أعد المحاولة.
+ arabic.ProxyRepairHint=لإصلاح DeskCue، شغّل برنامج التثبيت هذا مرة أخرى واختر نطاق التثبيت والمجلد نفسيهما.
+ 
+-bengali.PerUserMigrateTitle=DeskCue-কে Program Files-এ মাইগ্রেট করুন (প্রস্তাবিত)
+-bengali.PerUserMigratePrompt=আপনার প্রোফাইল ফোল্ডারে ব্যবহারকারী-ভিত্তিক DeskCue ইনস্টলেশন পাওয়া গেছে:%n%n%1%n%n1.6.3 থেকে Program Files-এ (সকল ব্যবহারকারীর জন্য) মাইগ্রেট করলে অ্যাডমিন উইন্ডোতেও গ্লোবাল হটকি এবং Alt+V দ্রুত পেস্ট কাজ করে। আপনার সব সেটিংস, উইজেট এবং ফাইল সুরক্ষিত থাকবে।%n%nআপনি কী করতে চান?
+-bengali.PerUserMigrateToAllUsersButton=Program Files-এ মাইগ্রেট করুন (প্রস্তাবিত)%nপুরোনো কপি সরিয়ে সকল ব্যবহারকারীর জন্য ইনস্টল করুন (সব ডেটা থাকবে)
+-bengali.PerUserKeepInPlaceButton=বর্তমান স্থানেই আপডেট করুন%nবর্তমান ফোল্ডার রাখুন (অ্যাডমিন উইন্ডোতে হটকি সীমাবদ্ধ থাকবে)
++bengali.PerUserMigrateTitle=DeskCue কীভাবে আপডেট করবেন তা বেছে নিন
++bengali.PerUserMigratePrompt=আপনার প্রোফাইল ফোল্ডারে ব্যবহারকারী-ভিত্তিক DeskCue ইনস্টলেশন পাওয়া গেছে:%n%n%1%n%nস্বাক্ষরবিহীন এই সংস্করণটি Program Files-এ সরালেও Windows প্রশাসকের উইন্ডোতে শর্টকাট ও Alt+V সীমিত রাখবে।%n%nআপনি কী করতে চান?
++bengali.PerUserMigrateToAllUsersButton=সব ব্যবহারকারীর জন্য ইনস্টল করুন%nপ্রশাসকের অনুমতি লাগবে। ব্যক্তিগত কপি সরানো হবে এবং সেটিংস ও ফাইল রাখা হবে।
++bengali.PerUserKeepInPlaceButton=এই ব্যবহারকারীর জন্য আপডেট করুন%nবর্তমান ফোল্ডার ও ইনস্টলেশনের পরিসর রাখুন।
++bengali.PerUserUpdateFirst=অন্য অ্যাপের .dbxwidget ফাইলের সংযোগ রাখতে প্রথমে এই ব্যবহারকারীর জন্য আপডেট করুন, তারপরে সবার জন্য ইনস্টল করুন।
+ bengali.PerUserMigrateConfirmBody=সেটআপ সকল-ব্যবহারকারী মোডে চলছে এবং আপনার অ্যাকাউন্টের জন্য একটি ব্যবহারকারী-ভিত্তিক DeskCue ইনস্টলেশন পেয়েছে:%n%n%1%n%nপুরোনো কপিটি আনইনস্টল করে Program Files-এ মাইগ্রেট করবেন? আপনার সব সেটিংস, লেআউট এবং ফাইল সংরক্ষিত থাকবে।
+ bengali.PerUserMigrateElevationCancelled=অ্যাডমিনিস্ট্রেটর অনুমতি দেওয়া হয়নি, তাই Program Files-এ মাইগ্রেশন বাতিল করা হয়েছে। আপনার বর্তমান ইনস্টলেশন অপরিবর্তিত আছে।
+ bengali.PerUserMigrateCleanupFailed=পূর্বের ব্যবহারকারী-ভিত্তিক DeskCue ইনস্টলেশন স্বয়ংক্রিয়ভাবে সরানো যায়নি:%n%n%1%n%nDeskCue বন্ধ করুন বা Windows সেটিংস থেকে পুরোনো সংস্করণ আনইনস্টল করে আবার চেষ্টা করুন।
+ bengali.ProxyRepairHint=DeskCue মেরামত করতে একই ইনস্টলেশন মোড ও ফোল্ডার বেছে নিয়ে এই ইনস্টলারটি আবার চালান।
+ 
+-russian.PerUserMigrateTitle=Перенести DeskCue в Program Files (рекомендуется)
+-russian.PerUserMigratePrompt=В вашей папке профиля обнаружена пользовательская установка DeskCue:%n%n%1%n%nНачиная с версии 1.6.3 перенос в Program Files (для всех пользователей) позволяет глобальным горячим клавишам и быстрой вставке Alt+V работать даже в окнах администратора. Все настройки, виджеты и файлы будут сохранены.%n%nЧто вы хотите сделать?
+-russian.PerUserMigrateToAllUsersButton=Перенести в Program Files (рекомендуется)%nУдалить старую копию и установить для всех пользователей (данные сохранятся)
+-russian.PerUserKeepInPlaceButton=Обновить текущую пользовательскую установку%nОставить текущую папку (горячие клавиши останутся ограничены в окнах администратора)
++russian.PerUserMigrateTitle=Выберите способ обновления DeskCue
++russian.PerUserMigratePrompt=В вашей папке профиля обнаружена пользовательская установка DeskCue:%n%n%1%n%nДаже после переноса этой неподписанной версии в Program Files Windows ограничивает горячие клавиши и Alt+V в окнах с правами администратора.%n%nЧто вы хотите сделать?
++russian.PerUserMigrateToAllUsersButton=Установить для всех пользователей%nТребуются права администратора. Личная копия будет удалена, настройки и файлы сохранятся.
++russian.PerUserKeepInPlaceButton=Обновить для этого пользователя%nСохранить текущую папку и область установки.
++russian.PerUserUpdateFirst=Чтобы сохранить связи .dbxwidget с другими приложениями, сначала обновите личную копию, затем перейдите к установке для всех.
+ russian.PerUserMigrateConfirmBody=Установщик работает в режиме «для всех пользователей» и обнаружил прежнюю пользовательскую установку DeskCue:%n%n%1%n%nУдалить старую копию и выполнить перенос в Program Files? Все настройки, макеты и файлы будут сохранены.
+ russian.PerUserMigrateElevationCancelled=Права администратора не предоставлены; перенос в Program Files отменён. Текущая установка не изменена.
+ russian.PerUserMigrateCleanupFailed=Не удалось автоматически удалить прежнюю пользовательскую установку DeskCue:%n%n%1%n%nЗакройте DeskCue или удалите старую версию в параметрах Windows и повторите установку.
+ russian.ProxyRepairHint=Для восстановления DeskCue повторно запустите этот установщик, выбрав ту же область установки и ту же папку.
+ 
+-korean.PerUserMigrateTitle=DeskCue를 Program Files로 마이그레이션(권장)
+-korean.PerUserMigratePrompt=사용자 폴더에서 기존 사용자별 DeskCue 설치가 감지되었습니다:%n%n%1%n%n1.6.3부터 Program Files(모든 사용자)로 마이그레이션하면 관리자 권한 창에서도 전역 단축키와 Alt+V 빠른 붙여넣기가 정상 작동합니다. 모든 설정, 위젯, 파일이 그대로 유지됩니다.%n%n어떻게 진행하시겠습니까?
+-korean.PerUserMigrateToAllUsersButton=Program Files로 마이그레이션(권장)%n이전 사용자별 설치를 제거하고 모든 사용자용으로 설치(데이터 유지)
+-korean.PerUserKeepInPlaceButton=현재 위치에서 그대로 업데이트%n기존 폴더 유지(관리자 창에서는 단축키가 계속 제한됨)
++korean.PerUserMigrateTitle=DeskCue 업데이트 방법 선택
++korean.PerUserMigratePrompt=사용자 폴더에서 기존 사용자별 DeskCue 설치가 감지되었습니다:%n%n%1%n%n서명되지 않은 이 버전을 Program Files로 옮겨도 관리자 창에서는 단축키와 Alt+V 사용이 제한됩니다.%n%n어떻게 진행하시겠습니까?
++korean.PerUserMigrateToAllUsersButton=모든 사용자용으로 설치%n관리자 승인이 필요합니다. 개인용 설치를 제거하고 설정과 파일은 유지합니다.
++korean.PerUserKeepInPlaceButton=현재 사용자용으로 업데이트%n현재 폴더와 설치 범위를 유지합니다.
++korean.PerUserUpdateFirst=다른 앱의 .dbxwidget 연결을 유지하려면 현재 사용자용으로 먼저 업데이트한 후 모든 사용자용으로 전환하세요.
+ korean.PerUserMigrateConfirmBody=설치 프로그램이 모든 사용자 모드로 실행 중이며 현재 계정의 기존 사용자별 DeskCue를 발견했습니다:%n%n%1%n%n이전 버전을 제거하고 Program Files로 마이그레이션하시겠습니까? 모든 설정, 레이아웃, 파일이 보존됩니다.
+ korean.PerUserMigrateElevationCancelled=관리자 권한이 허용되지 않아 Program Files로의 마이그레이션이 취소되었습니다. 기존 설치는 변경되지 않았습니다.
+ korean.PerUserMigrateCleanupFailed=이전 사용자별 DeskCue 설치를 자동으로 제거하지 못했습니다:%n%n%1%n%nDeskCue를 종료하거나 Windows 설정에서 이전 버전을 제거한 후 다시 시도하세요.
+ korean.ProxyRepairHint=DeskCue를 복구하려면 같은 설치 범위와 폴더를 선택하여 이 설치 프로그램을 다시 실행하세요.
+ 
+-turkish.PerUserMigrateTitle=DeskCue'ı Program Files'a Taşı (Önerilen)
+-turkish.PerUserMigratePrompt=Kullanıcı klasörünüzde kullanıcıya özel bir DeskCue kurulumu bulundu:%n%n%1%n%n1.6.3 sürümünden itibaren Program Files (tüm kullanıcılar) konumuna geçmek, yönetici pencerelerinde bile genel kısayolların ve Alt+V hızlı yapıştırmanın çalışmasını sağlar. Tüm ayarlarınız, araçlarınız ve dosyalarınız korunur.%n%nNe yapmak istersiniz?
+-turkish.PerUserMigrateToAllUsersButton=Program Files'a Taşı (Önerilen)%nEski kopyayı kaldır ve tüm kullanıcılar için kur (tüm veriler korunur)
+-turkish.PerUserKeepInPlaceButton=Mevcut konumu yerinde güncelle%nEski klasörü koru (yönetici pencerelerinde kısayollar kısıtlı kalır)
++turkish.PerUserMigrateTitle=DeskCue güncelleme yöntemini seçin
++turkish.PerUserMigratePrompt=Kullanıcı klasörünüzde kullanıcıya özel bir DeskCue kurulumu bulundu:%n%n%1%n%nBu imzasız sürümü Program Files klasörüne taşısanız bile Windows yönetici pencerelerinde kısayolları ve Alt+V kullanımını kısıtlar.%n%nNe yapmak istersiniz?
++turkish.PerUserMigrateToAllUsersButton=Tüm kullanıcılar için yükle%nYönetici onayı gerekir ve kişisel kopya kaldırılır. Ayarlar ve dosyalar korunur.
++turkish.PerUserKeepInPlaceButton=Bu kullanıcı için güncelle%nGeçerli klasörü ve yükleme kapsamını koru.
++turkish.PerUserUpdateFirst=Diğer uygulamaların .dbxwidget ilişkilendirmelerini korumak için önce bu kullanıcı için güncelleyin, sonra tüm kullanıcılara geçin.
+ turkish.PerUserMigrateConfirmBody=Kurulum tüm kullanıcılar modunda çalışıyor ve hesabınızda eski bir kullanıcıya özel DeskCue kurulumu buldu:%n%n%1%n%nEski kopya kaldırılıp Program Files'a taşınsın mı? Tüm ayarlarınız, düzenleriniz ve dosyalarınız korunacaktır.
+ turkish.PerUserMigrateElevationCancelled=Yönetici izni verilmediği için Program Files'a taşıma iptal edildi. Mevcut kurulumunuz değiştirilmedi.
+ turkish.PerUserMigrateCleanupFailed=Önceki kullanıcıya özel DeskCue kurulumu otomatik olarak kaldırılamadı:%n%n%1%n%nDeskCue'ı kapatın veya Windows Ayarları'ndan eski sürümü kaldırıp kurulumu yeniden çalıştırın.
+diff --git a/installer/DeskCue.Uninstall.iss b/installer/DeskCue.Uninstall.iss
+index 85c2d36b3bdde05f81e7cb5dcb868b635e02df0f..1ca27dd0f6afe5fc848d8184dd0cb3af9e6eae7d 100644
+--- a/installer/DeskCue.Uninstall.iss
++++ b/installer/DeskCue.Uninstall.iss
+@@ -13,7 +13,7 @@ const
+   // while the Store edition is present (or its state cannot be verified) those
+   // roots are still kept as a conservative safety measure.
+   DeskCueStorePackageIdentityName = 'CyberShadowX.DeskCue';
+-  DeskCueDirectShellSparsePackageIdentityName = 'TianyuZhu.DeskCue.Shell';
++  DeskCueDirectShellSparsePackageIdentityName = 'CyberShadowX.DeskCue.Shell';
+   DeskCueUnregisterSparseMsixArgument = '--unregister-shell-sparse-msix';
+   DeskCueShellMenuStateFileName = 'shell-menu-state.json';
+   DeskCuePendingShellImportsDirName = 'pending-shell-imports';
+@@ -1580,11 +1580,29 @@ begin
+   end;
+ end;
+ 
++procedure RemoveOwnedWidgetPackageDefault;
++var
++  Root: Integer;
++  Current, Command, ExecutablePath: string;
++begin
++  if IsAdminInstallMode then Root := HKEY_LOCAL_MACHINE
++  else Root := HKEY_CURRENT_USER;
++  if not RegQueryStringValue(Root, DeskCueSharedWidgetExtension, '', Current) or
++     (CompareText(Current, DeskCueWidgetProgId) <> 0) then Exit;
++  if not RegQueryStringValue(Root,
++     'Software\Classes\DeskCue.WidgetPackage\shell\open\command', '', Command) then Exit;
++  ExecutablePath := ExtractExecutablePath(Command);
++  if SameInstallPath(ExtractFileDir(ExecutablePath), ExpandConstant('{app}')) and
++     (CompareText(ExtractFileName(ExecutablePath), DeskCueProcessName) = 0) then
++    RegDeleteValue(Root, DeskCueSharedWidgetExtension, '');
++end;
++
+ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+ begin
+   if CurUninstallStep = usUninstall then
+   begin
+     StopDeskCueProcess;
++    RemoveOwnedWidgetPackageDefault;
+     RemoveDirectShellSparsePackage;
+ #ifdef DeskCueHasShellExtension
+     CleanupRetiredShellExtensions(ExpandConstant('{app}'));
+diff --git a/installer/DeskCue.arm64.iss b/installer/DeskCue.arm64.iss
+index 3479e7af55a53e8df7269291cbcd510dfb78727c..7d9dfbd98ff42bdda6fd61b13fc0bd8bfb4a88b5 100644
+--- a/installer/DeskCue.arm64.iss
++++ b/installer/DeskCue.arm64.iss
+@@ -26,15 +26,25 @@
+ #define MyAppReleaseDir "..\artifacts\publish\DeskCue\arm64"
+ #endif
+ 
+-; 零售安装器必须签名。有意产出未签名产物的构建（CI 审计包、真编译本脚本的契约测试、
+-; 本机自测）必须显式声明 /DDeskCueAllowUnsignedOutput=1，其产物不得分发。
+-; 发布走 scripts\build-stage-7c1-distribution.ps1 -Platform ARM64 -SignThumbprint 或
+-; scripts\Repackage-SignedDirectInstaller.ps1，它们会传入 DeskCueUseSignTool。
++; DeskCue 由独立的 GitHub 发布流程提供 SHA-256 和来源核验。
++; 该流程不提供代码签名，不能与本地审计包或签名包混用。
++#ifdef DeskCueVerifiedForkRelease
++  #if Str(DeskCueVerifiedForkRelease) != "1" || MyAppName != "DeskCue" || MyAppPublisher != "CyberShadowX" || Str(DeskCueNativeAot) != "1" || Str(DeskCueBundledRuntime) != "1"
++    #error The DeskCue fork requires a complete, offline Native AOT payload.
++  #endif
++  #ifdef DeskCueUseSignTool
++    #error Conflicting signing modes.
++  #endif
++  #ifdef DeskCueAllowUnsignedOutput
++    #error Audit output cannot be used for a DeskCue release.
++  #endif
++#else
+ #ifndef DeskCueUseSignTool
+   #ifndef DeskCueAllowUnsignedOutput
+     #error Compiling a retail installer without signing. Use /DDeskCueUseSignTool=1 with /Sdeskcuesign for release builds (build-stage-7c1-distribution.ps1 -SignThumbprint or Repackage-SignedDirectInstaller.ps1), or /DDeskCueAllowUnsignedOutput=1 for CI audit, contract-test and local-test builds whose output is never distributed.
+   #endif
+ #endif
++#endif
+ 
+ [Setup]
+ AppId={{F90973DE-39B2-508A-8DEC-088C53758F37}
+@@ -80,6 +90,9 @@ CloseApplicationsFilter={#MyAppExeName},DeskCue.Settings.exe,DeskCue.ThumbnailPr
+ RestartApplications=no
+ SetupLogging=yes
+ UninstallLogging=yes
++; Legacy DeskCue uninstall logs recursively removed the shared .dbxwidget key.
++; Regenerate this installation's log from the full payload and owned entries.
++UninstallLogMode=overwrite
+ ChangesAssociations=yes
+ OutputDir=..\Output
+ #if DeskCueBundledRuntime
+@@ -329,7 +342,10 @@ Root: HKA; Subkey: "Software\Classes\deskcue"; ValueType: string; ValueName: "";
+ Root: HKA; Subkey: "Software\Classes\deskcue"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\deskcue\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\deskcue\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+-Root: HKA; Subkey: "Software\Classes\.dbxwidget"; ValueType: string; ValueName: ""; ValueData: "DeskCue.WidgetPackage"; Flags: uninsdeletekey
++; Leave other handlers and the user's default intact in both installation scopes.
++Root: HKA; Subkey: "Software\Classes\.dbxwidget"; ValueType: string; ValueName: ""; ValueData: "DeskCue.WidgetPackage"; Flags: createvalueifdoesntexist uninsdeletekeyifempty; Check: CanSetWidgetPackageDefault
++Root: HKA; Subkey: "Software\Classes\.dbxwidget\OpenWithProgids"; ValueType: string; ValueName: "DeskCue.WidgetPackage"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
++Root: HKA; Subkey: "Software\DeskCue\DirectInstall"; ValueType: string; ValueName: "WidgetAssociationMode"; ValueData: "OpenWith-v1"; Flags: uninsdeletevalue uninsdeletekeyifempty
+ Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage"; ValueType: string; ValueName: ""; ValueData: "DeskCue Widget Package"; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+diff --git a/installer/DeskCue.iss b/installer/DeskCue.iss
+index 696bce5e007d95b75d5b29189ae4cab186af6d66..03f229c995d12335aaf17238cd2bcc5a3842d35e 100644
+--- a/installer/DeskCue.iss
++++ b/installer/DeskCue.iss
+@@ -27,15 +27,25 @@
+ #define MyAppReleaseDir "..\artifacts\publish\DeskCue\x64"
+ #endif
+ 
+-; 零售安装器必须签名。有意产出未签名产物的构建（CI 审计包、真编译本脚本的契约测试、
+-; 本机自测）必须显式声明 /DDeskCueAllowUnsignedOutput=1，其产物不得分发。
+-; 发布走 scripts\build-stage-7c1-distribution.ps1 -SignThumbprint 或
+-; scripts\Repackage-SignedDirectInstaller.ps1，它们会传入 DeskCueUseSignTool。
++; DeskCue 由独立的 GitHub 发布流程提供 SHA-256 和来源核验。
++; 该流程不提供代码签名，不能与本地审计包或签名包混用。
++#ifdef DeskCueVerifiedForkRelease
++  #if Str(DeskCueVerifiedForkRelease) != "1" || MyAppName != "DeskCue" || MyAppPublisher != "CyberShadowX" || Str(DeskCueNativeAot) != "1" || Str(DeskCueBundledRuntime) != "1"
++    #error The DeskCue fork requires a complete, offline Native AOT payload.
++  #endif
++  #ifdef DeskCueUseSignTool
++    #error Conflicting signing modes.
++  #endif
++  #ifdef DeskCueAllowUnsignedOutput
++    #error Audit output cannot be used for a DeskCue release.
++  #endif
++#else
+ #ifndef DeskCueUseSignTool
+   #ifndef DeskCueAllowUnsignedOutput
+     #error Compiling a retail installer without signing. Use /DDeskCueUseSignTool=1 with /Sdeskcuesign for release builds (build-stage-7c1-distribution.ps1 -SignThumbprint or Repackage-SignedDirectInstaller.ps1), or /DDeskCueAllowUnsignedOutput=1 for CI audit, contract-test and local-test builds whose output is never distributed.
+   #endif
+ #endif
++#endif
+ 
+ [Setup]
+ ; AppId 用于唯一标识同一个应用。
+@@ -88,6 +98,9 @@ CloseApplicationsFilter={#MyAppExeName},DeskCue.Settings.exe,DeskCue.ThumbnailPr
+ RestartApplications=no
+ SetupLogging=yes
+ UninstallLogging=yes
++; Legacy DeskCue uninstall logs recursively removed the shared .dbxwidget key.
++; Regenerate this installation's log from the full payload and owned entries.
++UninstallLogMode=overwrite
+ ChangesAssociations=yes
+ OutputDir=..\Output
+ #if DeskCueBundledRuntime
+@@ -346,7 +359,10 @@ Root: HKA; Subkey: "Software\Classes\deskcue"; ValueType: string; ValueName: "";
+ Root: HKA; Subkey: "Software\Classes\deskcue"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\deskcue\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\deskcue\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+-Root: HKA; Subkey: "Software\Classes\.dbxwidget"; ValueType: string; ValueName: ""; ValueData: "DeskCue.WidgetPackage"; Flags: uninsdeletekey
++; Leave other handlers and the user's default intact in both installation scopes.
++Root: HKA; Subkey: "Software\Classes\.dbxwidget"; ValueType: string; ValueName: ""; ValueData: "DeskCue.WidgetPackage"; Flags: createvalueifdoesntexist uninsdeletekeyifempty; Check: CanSetWidgetPackageDefault
++Root: HKA; Subkey: "Software\Classes\.dbxwidget\OpenWithProgids"; ValueType: string; ValueName: "DeskCue.WidgetPackage"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
++Root: HKA; Subkey: "Software\DeskCue\DirectInstall"; ValueType: string; ValueName: "WidgetAssociationMode"; ValueData: "OpenWith-v1"; Flags: uninsdeletevalue uninsdeletekeyifempty
+ Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage"; ValueType: string; ValueName: ""; ValueData: "DeskCue Widget Package"; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"; Flags: uninsdeletekey
+ Root: HKA; Subkey: "Software\Classes\DeskCue.WidgetPackage\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+diff --git a/native/deskcue-shell-ext/src/win_ext.rs b/native/deskcue-shell-ext/src/win_ext.rs
+index 955de3f8e3f3b0ee0bcd6a4aad26e427dc58d2b5..c89c9c4cb3206a58c78df7f989a6d21f6c201049 100644
+--- a/native/deskcue-shell-ext/src/win_ext.rs
++++ b/native/deskcue-shell-ext/src/win_ext.rs
+@@ -67,13 +67,13 @@ use crate::model::{
+     serialize_shell_ipc_command,
+ };
+ 
+-// Direct Sparse MSIX (`TianyuZhu.DeskCue.Shell`) CLSIDs
+-pub const CLSID_DIRECT_ITEM_MENU: GUID = GUID::from_u128(0x8a7e4c10_5b92_4d3e_9a11_2f6c8b40e101);
+-pub const CLSID_DIRECT_BG_MENU: GUID = GUID::from_u128(0x8a7e4c11_5b92_4d3e_9a11_2f6c8b40e102);
++// Direct Sparse MSIX (`CyberShadowX.DeskCue.Shell`) CLSIDs
++pub const CLSID_DIRECT_ITEM_MENU: GUID = GUID::from_u128(0x4995ec9c_59ce_554a_955b_17ad08f8ccb4);
++pub const CLSID_DIRECT_BG_MENU: GUID = GUID::from_u128(0x11552d65_22aa_55f5_b8e5_8cbd24515f28);
+ 
+ // Microsoft Store MSIX (`CyberShadowX.DeskCue`) CLSIDs
+-pub const CLSID_STORE_ITEM_MENU: GUID = GUID::from_u128(0x8a7e4c20_5b92_4d3e_9a11_2f6c8b40e201);
+-pub const CLSID_STORE_BG_MENU: GUID = GUID::from_u128(0x8a7e4c21_5b92_4d3e_9a11_2f6c8b40e202);
++pub const CLSID_STORE_ITEM_MENU: GUID = GUID::from_u128(0x6516c25f_c95a_5425_87b7_6817f08968b8);
++pub const CLSID_STORE_BG_MENU: GUID = GUID::from_u128(0x176e4e83_e356_5068_b0fa_e950b9d7748e);
+ 
+ static MODULE_HANDLE: AtomicIsize = AtomicIsize::new(0);
+ static GLOBAL_OBJECT_COUNT: AtomicUsize = AtomicUsize::new(0);
+diff --git a/native/deskcue-uiaccess/src/main.rs b/native/deskcue-uiaccess/src/main.rs
+index e9112276b13d25b23b4a3523dc8813de25d9fbcd..ecd95ac40e6df5d622bfb57ba958024c79972cb0 100644
+--- a/native/deskcue-uiaccess/src/main.rs
++++ b/native/deskcue-uiaccess/src/main.rs
+@@ -321,7 +321,7 @@ mod windows_app {
+ 
+         // Anti-EoP Law 2 + Law 4: Open parent handle immediately and verify
+         // both binaries sit in the same protected system directory and carry
+-        // valid official Authenticode signatures ("Tianyu Zhu").
++        // valid official Authenticode signatures ("CyberShadowX").
+         let parent_raw = unsafe {
+             OpenProcess(
+                 PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+diff --git a/native/deskcue-uiaccess/src/trust.rs b/native/deskcue-uiaccess/src/trust.rs
+index b09fbd10481fd8ab516c499df54054a231324690..dc6d42121b7f0ceb87652b518b09d0ef0edbc7f8 100644
+--- a/native/deskcue-uiaccess/src/trust.rs
++++ b/native/deskcue-uiaccess/src/trust.rs
+@@ -35,7 +35,10 @@ use windows::{
+     core::{GUID, PCWSTR, PWSTR},
+ };
+ 
+-const EXPECTED_SIGNER_CN: &str = "Tianyu Zhu";
++// No publisher certificate is enrolled for DeskCue. A display name alone
++// must never enroll one, even for an otherwise valid Authenticode chain.
++const PUBLISHER_ENROLLED: bool = false;
++const EXPECTED_SIGNER_CN: &str = "CyberShadowX";
+ const EXPECTED_SIGNER_COUNTRY: &str = "CN";
+ const OID_COMMON_NAME: &[u8] = b"2.5.4.3\0";
+ const OID_COUNTRY_NAME: &[u8] = b"2.5.4.6\0";
+@@ -762,7 +765,7 @@ unsafe fn verify_locked_file(locked_file: &File, wide_path: &[u16]) -> bool {
+     let Some(claims) = (unsafe { extract_verified_chain_claims(locked_file, wide_path) }) else {
+         return false;
+     };
+-    evaluate_official_chain_policy(&claims)
++    evaluate_official_chain_policy(&claims) && PUBLISHER_ENROLLED
+ }
+ 
+ unsafe fn extract_verified_chain_claims(
+@@ -1091,7 +1094,7 @@ mod tests {
+             root_is_test_cert: false,
+             root_is_trusted: true,
+             leaf_has_code_signing_eku: true,
+-            leaf_cn: Some("Tianyu Zhu".to_string()),
++            leaf_cn: Some("CyberShadowX".to_string()),
+             leaf_country: Some("CN".to_string()),
+             root_spki_sha256: Some(TRUSTED_CERTUM_ROOT_SPKI_SHA256[0]),
+             root_sha1: None,
+@@ -1233,7 +1236,7 @@ mod tests {
+         assert!(!evaluate_official_chain_policy(&wrong_cn));
+ 
+         let mut wrong_case_cn = valid_baseline_claims();
+-        wrong_case_cn.leaf_cn = Some("tianyu zhu".to_string());
++        wrong_case_cn.leaf_cn = Some("cybershadowx".to_string());
+         assert!(!evaluate_official_chain_policy(&wrong_case_cn));
+ 
+         let mut wrong_country = valid_baseline_claims();
+diff --git a/scripts/New-DeskCueWingetManifest.ps1 b/scripts/New-DeskCueWingetManifest.ps1
+index 2a212d8f4982876d48701978080601ae3c7b4267..0907f54c9995087f1f56f1f6f40e84e7ff613401 100644
+--- a/scripts/New-DeskCueWingetManifest.ps1
++++ b/scripts/New-DeskCueWingetManifest.ps1
+@@ -30,7 +30,7 @@ param(
+ 
+     [string]$ManifestSchemaVersion = "1.9.0",
+ 
+-    [string]$ExpectedSignerSubjectContains = "CN=Tianyu Zhu",
++    [string]$ExpectedSignerSubjectContains = "CN=CyberShadowX",
+ 
+     [string]$ExpectedIssuerContains = "Certum Code Signing",
+ 
+@@ -45,8 +45,8 @@ if ($PSVersionTable.PSEdition -eq "Desktop") {
+     Import-Module (Join-Path $PSHOME "Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1") -ErrorAction SilentlyContinue
+ }
+ 
+-if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+-    throw "Version must use 3-part SemVer format '<major>.<minor>.<patch>'; got '$Version'."
++if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
++    throw "Expected DeskCue version '<major>.<minor>.<patch>.<revision>'. Got '$Version'."
+ }
+ 
+ $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+@@ -63,7 +63,7 @@ if (-not (Test-Path -LiteralPath $resolvedArm64Path -PathType Leaf)) {
+ }
+ 
+ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+-    $OutputDirectory = Join-Path $artifactRoot "winget\manifests\t\Tianyu199509\DeskCue\$Version"
++    $OutputDirectory = Join-Path $artifactRoot "winget\manifests\c\CyberShadowX\DeskCue\$Version"
+ }
+ elseif (-not [System.IO.Path]::IsPathRooted($OutputDirectory)) {
+     $OutputDirectory = Join-Path $repoRoot $OutputDirectory
+@@ -172,7 +172,7 @@ if ($x64Sha256 -eq $arm64Sha256) {
+ $trimmedBase = $DownloadUrlBase.TrimEnd('/')
+ $x64Url = "$trimmedBase/v$Version/DeskCue_Setup_${Version}_x64.exe"
+ $arm64Url = "$trimmedBase/v$Version/DeskCue_Setup_${Version}_arm64.exe"
+-$packageIdentifier = "Tianyu199509.DeskCue"
++$packageIdentifier = "CyberShadowX.DeskCue"
+ $innoProductCode = "{F90973DE-39B2-508A-8DEC-088C53758F37}_is1"
+ 
+ if (Test-Path -LiteralPath $resolvedOutputDir) {
+@@ -225,7 +225,7 @@ FileExtensions:
+ ReleaseDate: $ReleaseDate
+ AppsAndFeaturesEntries:
+   - DisplayName: DeskCue $Version
+-    Publisher: Tianyu Zhu
++    Publisher: CyberShadowX
+     DisplayVersion: $Version
+     ProductCode: '$innoProductCode'
+ Installers:
+@@ -269,15 +269,15 @@ $enUsManifest = @"
+ PackageIdentifier: $packageIdentifier
+ PackageVersion: $Version
+ PackageLocale: en-US
+-Publisher: Tianyu Zhu
++Publisher: CyberShadowX
+ PublisherUrl: https://github.com/CyberShadowX/DeskCue
+ PublisherSupportUrl: https://github.com/CyberShadowX/DeskCue/issues
+-PrivacyUrl: https://github.com/CyberShadowX/DeskCue/blob/main/docs/code-signing.md#privacy-statement
++PrivacyUrl: https://github.com/CyberShadowX/DeskCue/blob/main/docs/code-signing.md#feedback-privacy
+ Author: Tianyu Zhu
+ PackageName: DeskCue
+ PackageUrl: https://github.com/CyberShadowX/DeskCue
+-License: GPL-3.0-or-Commercial
+-LicenseUrl: https://github.com/CyberShadowX/DeskCue/blob/main/LICENSING.md
++License: GPL-3.0-only
++LicenseUrl: https://github.com/CyberShadowX/DeskCue/blob/main/LICENSE
+ Copyright: Copyright (c) 2026 Tianyu Zhu. All rights reserved.
+ ShortDescription: Native Windows 10/11 desktop organizer, workspace boxes, productivity widgets, and custom widget studio.
+ Description: DeskCue is a native Windows 10/11 desktop organization and lightweight widget suite built with WinUI 3, .NET Native AOT, and Rust. Organize desktop icons into collapsible workspace boxes, search files, manage todos, quick notes, clipboard history, Pomodoro timers, media controls, and declarative custom widgets offline.
+@@ -314,15 +314,15 @@ $zhCnManifest = @"
+ PackageIdentifier: $packageIdentifier
+ PackageVersion: $Version
+ PackageLocale: zh-CN
+-Publisher: Tianyu Zhu
++Publisher: CyberShadowX
+ PublisherUrl: https://github.com/CyberShadowX/DeskCue
+ PublisherSupportUrl: https://github.com/CyberShadowX/DeskCue/issues
+-PrivacyUrl: https://github.com/CyberShadowX/DeskCue/blob/main/docs/code-signing.md#privacy-statement
++PrivacyUrl: https://github.com/CyberShadowX/DeskCue/blob/main/docs/code-signing.md#feedback-privacy
+ Author: Tianyu Zhu
+ PackageName: DeskCue
+ PackageUrl: https://github.com/CyberShadowX/DeskCue
+-License: GPL-3.0-or-Commercial
+-LicenseUrl: https://github.com/CyberShadowX/DeskCue/blob/main/LICENSING.md
++License: GPL-3.0-only
++LicenseUrl: https://github.com/CyberShadowX/DeskCue/blob/main/LICENSE
+ Copyright: Copyright (c) 2026 Tianyu Zhu. All rights reserved.
+ ShortDescription: $zhShortDesc
+ Description: $zhFullDesc
+@@ -353,8 +353,8 @@ if (-not $SkipScoopManifest) {
+         description = "Native Windows 10/11 desktop organizer, workspace boxes, and custom widget studio."
+         homepage    = "https://github.com/CyberShadowX/DeskCue"
+         license     = [ordered]@{
+-            identifier = "GPL-3.0-or-Commercial"
+-            url        = "https://github.com/CyberShadowX/DeskCue/blob/main/LICENSING.md"
++            identifier = "GPL-3.0-only"
++            url        = "https://github.com/CyberShadowX/DeskCue/blob/main/LICENSE"
+         }
+         architecture = [ordered]@{
+             "64bit" = [ordered]@{
+diff --git a/scripts/New-WidgetMarket.ps1 b/scripts/New-WidgetMarket.ps1
+index e94d69fe2f22125c78bc98eabc17646e9ad30b18..73d2e4cf6c3adcb0dac9fe271fc1c548ae75bd32 100644
+--- a/scripts/New-WidgetMarket.ps1
++++ b/scripts/New-WidgetMarket.ps1
+@@ -17,7 +17,7 @@ $exe=(Resolve-Path -LiteralPath $Executable).Path
+ $dest=[IO.Path]::GetFullPath($OutputDirectory)
+ $payload=Join-Path $dest 'payload.json'
+ $signingInput=Join-Path $dest 'index.signing-input'
+-$prefix="DeskCue.WidgetMarket.v2`n"
++$prefix="DeskBox.WidgetMarket.v2`n"
+ function Test-DeskCueMarketPackageSet([string]$File,[switch]$Draft) {
+     $arguments=@('widget','validate-market','--file',$File)
+     if ($Draft) { $arguments+='--draft' }
+@@ -61,7 +61,7 @@ foreach ($record in $inputDoc.templates) {
+     $manifestPath=Join-Path $folder 'manifest.json'
+     $manifest=[IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json -AsHashtable -Depth 64
+     $version=$manifest.version
+-    if ($version -notmatch '^\d+\.\d+\.\d+$' -or $manifest.id -cne "deskcue.$id") { throw "Mismatched release $id" }
++    if ($version -notmatch '^\d+\.\d+\.\d+$' -or $manifest.id -cnotin @("deskcue.$id", "deskbox.$id")) { throw "Mismatched release $id" }
+     $route="packages/$id/$version.dbxwidget"
+     $file=Join-Path $dest $route
+     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+diff --git a/scripts/Verify-DeskCueSignedReleaseAssets.ps1 b/scripts/Verify-DeskCueSignedReleaseAssets.ps1
+index 5b83a1327b0df563b1a0577d2cfdf564c4b96f15..804955a5e32c9756409c6c82854b0c3646690c63 100644
+--- a/scripts/Verify-DeskCueSignedReleaseAssets.ps1
++++ b/scripts/Verify-DeskCueSignedReleaseAssets.ps1
+@@ -5,9 +5,9 @@ Verifies local signed DeskCue release assets before publishing to GitHub Release
+ .DESCRIPTION
+ Automates final verification of:
+ 1. Dual-architecture Direct installers (`DeskCue_Setup_<ver>_x64.exe` and `DeskCue_Setup_<ver>_arm64.exe`):
+-   - Authenticode `Status == Valid`, signer contains `CN=Tianyu Zhu`, issuer contains `Certum Code Signing`,
++   - Authenticode `Status == Valid`, signer contains `CN=CyberShadowX`, issuer contains `Certum Code Signing`,
+      and non-null RFC 3161 `TimeStamperCertificate`;
+-   - PE architecture (`0x8664` / `0xAA64`), PE `VersionInfo` (`<ver>` / `<ver>.0`), and `CompanyName == "Tianyu Zhu"`;
++   - PE architecture (`0x8664` / `0xAA64`), PE `VersionInfo` (`<ver>` / `<ver>.0`), and `CompanyName == "CyberShadowX"`;
+    - Byte-exact post-signing SHA-256 match against each `.exe.sha256` sidecar.
+ 2. Combined Store upload package (`DeskCue_<ver>.0_x64_arm64.msixupload` or `DeskCue_<ver>_x64_arm64.msixupload`):
+    - Contains `x64` + `arm64` `.appxsym` symbol archives and `.msixbundle`;
+@@ -27,11 +27,11 @@ param(
+ 
+     [string]$MsixUploadPath = "",
+ 
+-    [string]$ExpectedSignerSubjectContains = "CN=Tianyu Zhu",
++    [string]$ExpectedSignerSubjectContains = "CN=CyberShadowX",
+ 
+     [string]$ExpectedIssuerContains = "Certum Code Signing",
+ 
+-    [string]$ExpectedInstallerPublisher = "Tianyu Zhu",
++    [string]$ExpectedInstallerPublisher = "CyberShadowX",
+ 
+     [string]$ExpectedStoreIdentityName = "CyberShadowX.DeskCue",
+ 
+@@ -69,10 +69,10 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
+     $Version = $verMatch.Groups[1].Value.Trim()
+ }
+ 
+-if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+-    throw "Version must use 3-part SemVer format '<major>.<minor>.<patch>'; got '$Version'."
++if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
++    throw "Expected DeskCue version '<major>.<minor>.<patch>.<revision>'. Got '$Version'."
+ }
+-$fourPartVersion = "$Version.0"
++$fourPartVersion = $Version
+ 
+ if (-not $SkipRepositoryConsistencyCheck) {
+     & (Join-Path $PSScriptRoot "Test-DeskCueDirectReleaseConsistency.ps1") -ExpectedVersion $Version | Out-Host
+@@ -129,7 +129,7 @@ function Get-MakeAppxPath {
+ function Build-CombinedStoreUploadFromStage7C1 {
+     param(
+         [Parameter(Mandatory = $true)][string]$StageRoot,
+-        [Parameter(Mandatory = $true)][string]$ThreePartVersion,
++        [Parameter(Mandatory = $true)][string]$ReleaseVersion,
+         [Parameter(Mandatory = $true)][string]$FourPartVersion
+     )
+ 
+@@ -306,7 +306,7 @@ else {
+         if ([string]::IsNullOrWhiteSpace($MsixUploadPath) -and (Test-Path -LiteralPath $stageRoot -PathType Container)) {
+             $builtUpload = Build-CombinedStoreUploadFromStage7C1 `
+                 -StageRoot $stageRoot `
+-                -ThreePartVersion $Version `
++                -ReleaseVersion $Version `
+                 -FourPartVersion $fourPartVersion
+             if (-not [string]::IsNullOrWhiteSpace($builtUpload)) {
+                 $MsixUploadPath = $builtUpload
+diff --git a/scripts/build-rust-shell-ext.ps1 b/scripts/build-rust-shell-ext.ps1
+index 3216aa5341627c29203fa0307170b57f036e0765..988cb59c5172d1cb5dfe55daf299624a139e8c3a 100644
+--- a/scripts/build-rust-shell-ext.ps1
++++ b/scripts/build-rust-shell-ext.ps1
+@@ -195,10 +195,10 @@ public static class DeskCueShellExtComProbe
+     private static readonly Guid IClassFactoryGuid = new Guid("00000001-0000-0000-C000-000000000046");
+     private static readonly Guid[] SupportedClsids = new[]
+     {
+-        new Guid("8A7E4C10-5B92-4D3E-9A11-2F6C8B40E101"),
+-        new Guid("8A7E4C11-5B92-4D3E-9A11-2F6C8B40E102"),
+-        new Guid("8A7E4C20-5B92-4D3E-9A11-2F6C8B40E201"),
+-        new Guid("8A7E4C21-5B92-4D3E-9A11-2F6C8B40E202")
++        new Guid("4995EC9C-59CE-554A-955B-17AD08F8CCB4"),
++        new Guid("11552D65-22AA-55F5-B8E5-8CBD24515F28"),
++        new Guid("6516C25F-C95A-5425-87B7-6817F08968B8"),
++        new Guid("176E4E83-E356-5068-B0FA-E950B9D7748E")
+     };
+ 
+     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+diff --git a/scripts/publish-aot-retail.ps1 b/scripts/publish-aot-retail.ps1
+index 25aa91ffb3355a235a1c709330ae7a2842661c83..c399c472dcbf3c51919898cd09712f0ff3e9768c 100644
+--- a/scripts/publish-aot-retail.ps1
++++ b/scripts/publish-aot-retail.ps1
+@@ -28,6 +28,13 @@ $publishDir = Join-Path $runRoot "publish"
+ $symbolsDir = Join-Path $runRoot "symbols"
+ $rustIntermediateDir = Join-Path $runRoot "rust-staging"
+ $rustCargoTargetDir = Join-Path $runRoot "rust-target"
++$thumbnailProxyIntermediateDir = Join-Path $runRoot "proxy-staging"
++$thumbnailProxyCargoTargetDir = Join-Path $runRoot "proxy-target"
++# Keep rustc's temporary link inputs below MAX_PATH in frozen worktrees on both architectures.
++$uiAccessIntermediateDir = Join-Path $runRoot "ui-staging"
++$uiAccessCargoTargetDir = Join-Path $runRoot "ui-target"
++$shellExtIntermediateDir = Join-Path $runRoot "shell-staging"
++$shellExtCargoTargetDir = Join-Path $runRoot "shell-target"
+ $qjsIntermediateDir = Join-Path $runRoot "qjs-staging"
+ $qjsObjDir = Join-Path $runRoot "qjs-obj"
+ $logPath = Join-Path $runRoot "publish.log"
+@@ -312,6 +319,12 @@ try {
+         "--no-restore",
+         "-p:DeskCueRustNativeIntermediateDir=$rustIntermediateDir",
+         "-p:DeskCueRustNativeCargoTargetDir=$rustCargoTargetDir",
++        "-p:DeskCueThumbnailProxyIntermediateDir=$thumbnailProxyIntermediateDir",
++        "-p:DeskCueThumbnailProxyCargoTargetDir=$thumbnailProxyCargoTargetDir",
++        "-p:DeskCueUIAccessIntermediateDir=$uiAccessIntermediateDir",
++        "-p:DeskCueUIAccessCargoTargetDir=$uiAccessCargoTargetDir",
++        "-p:DeskCueShellExtIntermediateDir=$shellExtIntermediateDir",
++        "-p:DeskCueShellExtCargoTargetDir=$shellExtCargoTargetDir",
+         "-p:DeskCueQjsIntermediateDir=$qjsIntermediateDir",
+         "-p:DeskCueQjsObjDir=$qjsObjDir",
+         "-p:PublishSingleFile=false",
+@@ -412,6 +425,7 @@ $retainedTopLevelDirectories = [System.Collections.Generic.HashSet[string]]::new
+ foreach ($dirName in @(
+         "Assets",
+         "Strings",
++        "ThirdParty",
+         "Microsoft.UI.Xaml",
+         "ar-SA",
+         "bn-BD",
+diff --git a/src/DeskCue/DeskCue.csproj b/src/DeskCue/DeskCue.csproj
+index 847085d95583b7177def8f46316f46245ce6cb91..25c0b7e8d51de004286c2db7786fee0cb6a280ae 100644
+--- a/src/DeskCue/DeskCue.csproj
++++ b/src/DeskCue/DeskCue.csproj
+@@ -41,6 +41,10 @@
+ 
+   <ItemGroup>
+     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="9" />
++    <Content Include="..\..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
++    <Content Include="..\..\UPSTREAM.md" Link="UPSTREAM.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
++    <Content Include="..\..\LICENSING.md" Link="LICENSING.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
++    <Content Include="..\..\native\deskcue-qjs\vendor\LICENSE" Link="ThirdParty\QuickJS\LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+   </ItemGroup>
+ 
+   <PropertyGroup Condition="'$(DeskCueAotAudit)' == 'true'">
+diff --git a/src/DeskCue/Package.appxmanifest b/src/DeskCue/Package.appxmanifest
+index 4159e224c8acd8b9a9517ec99efabb3db324c6fd..843776db4f266d537e5a74f83dd27b08f8a6dccb 100644
+--- a/src/DeskCue/Package.appxmanifest
++++ b/src/DeskCue/Package.appxmanifest
+@@ -102,11 +102,11 @@
+             </com:ExeServer>
+             <com:SurrogateServer DisplayName="DeskCue Shell Context Menu">
+               <com:Class
+-                Id="8A7E4C20-5B92-4D3E-9A11-2F6C8B40E201"
++                Id="6516C25F-C95A-5425-87B7-6817F08968B8"
+                 Path="deskcue_shell_ext.dll"
+                 ThreadingModel="Both" />
+               <com:Class
+-                Id="8A7E4C21-5B92-4D3E-9A11-2F6C8B40E202"
++                Id="176E4E83-E356-5068-B0FA-E950B9D7748E"
+                 Path="deskcue_shell_ext.dll"
+                 ThreadingModel="Both" />
+             </com:SurrogateServer>
+@@ -115,13 +115,13 @@
+         <desktop4:Extension Category="windows.fileExplorerContextMenus">
+           <desktop4:FileExplorerContextMenus>
+             <desktop4:ItemType Type="*">
+-              <desktop4:Verb Id="DeskCueSendItem" Clsid="8A7E4C20-5B92-4D3E-9A11-2F6C8B40E201" />
++              <desktop4:Verb Id="DeskCueSendItem" Clsid="6516C25F-C95A-5425-87B7-6817F08968B8" />
+             </desktop4:ItemType>
+             <desktop5:ItemType Type="Directory">
+-              <desktop5:Verb Id="DeskCueSendDirectory" Clsid="8A7E4C20-5B92-4D3E-9A11-2F6C8B40E201" />
++              <desktop5:Verb Id="DeskCueSendDirectory" Clsid="6516C25F-C95A-5425-87B7-6817F08968B8" />
+             </desktop5:ItemType>
+             <desktop5:ItemType Type="Directory\Background">
+-              <desktop5:Verb Id="DeskCueBackground" Clsid="8A7E4C21-5B92-4D3E-9A11-2F6C8B40E202" />
++              <desktop5:Verb Id="DeskCueBackground" Clsid="176E4E83-E356-5068-B0FA-E950B9D7748E" />
+             </desktop5:ItemType>
+           </desktop4:FileExplorerContextMenus>
+         </desktop4:Extension>
+diff --git a/src/DeskCue/Platform/UIAccessPlatformInterop.cs b/src/DeskCue/Platform/UIAccessPlatformInterop.cs
+index 9386aa0f653627b271512194fdccf343326a2fcb..deef96d05edd39306c115bb9d8e3c32159cf7729 100644
+--- a/src/DeskCue/Platform/UIAccessPlatformInterop.cs
++++ b/src/DeskCue/Platform/UIAccessPlatformInterop.cs
+@@ -18,7 +18,7 @@ internal readonly record struct UIAccessAuthenticodeStatus(
+ 
+ internal static partial class UIAccessPlatformInterop
+ {
+-    internal const string ExpectedSignerCommonName = "Tianyu Zhu";
++    internal const string ExpectedSignerCommonName = "CyberShadowX";
+     internal const string ExpectedSignerCountry = "CN";
+     internal const string CodeSigningEkuOid = "1.3.6.1.5.5.7.3.3";
+ 
+diff --git a/src/DeskCue/Services/ShellIntegration/DirectShellSparsePackageRegistrar.cs b/src/DeskCue/Services/ShellIntegration/DirectShellSparsePackageRegistrar.cs
+index dc7226b72aefb1413f78d132fbc221100953a887..6db2ebd455f1c71228c3ca37bbc4600fb6bb7891 100644
+--- a/src/DeskCue/Services/ShellIntegration/DirectShellSparsePackageRegistrar.cs
++++ b/src/DeskCue/Services/ShellIntegration/DirectShellSparsePackageRegistrar.cs
+@@ -45,7 +45,7 @@ public sealed record SparsePackageReconcileResult(
+ 
+ /// <summary>
+ /// Idempotently registers or updates the Direct-channel external-location Sparse MSIX
+-/// (<c>TianyuZhu.DeskCue.Shell</c>) from inside the interactive user session without
++/// (<c>CyberShadowX.DeskCue.Shell</c>) from inside the interactive user session without
+ /// giving <c>DeskCue.exe</c> itself package identity.
+ /// </summary>
+ public sealed class DirectShellSparsePackageRegistrar
+diff --git a/src/DeskCue/Services/ShellIntegration/ShellContextMenuConstants.cs b/src/DeskCue/Services/ShellIntegration/ShellContextMenuConstants.cs
+index 2f6f43d1a35577070220e2246eea8da4569bfebc..fc202e58babc9e6344f3f617cafde6394f885029 100644
+--- a/src/DeskCue/Services/ShellIntegration/ShellContextMenuConstants.cs
++++ b/src/DeskCue/Services/ShellIntegration/ShellContextMenuConstants.cs
+@@ -2,16 +2,16 @@ namespace DeskCue.Services.ShellIntegration;
+ 
+ public static class ShellContextMenuConstants
+ {
+-    // Direct Sparse MSIX (`TianyuZhu.DeskCue.Shell`) CLSIDs
+-    public const string DirectItemMenuClsid = "8A7E4C10-5B92-4D3E-9A11-2F6C8B40E101";
+-    public const string DirectBackgroundMenuClsid = "8A7E4C11-5B92-4D3E-9A11-2F6C8B40E102";
++    // Direct Sparse MSIX (`CyberShadowX.DeskCue.Shell`) CLSIDs
++    public const string DirectItemMenuClsid = "4995EC9C-59CE-554A-955B-17AD08F8CCB4";
++    public const string DirectBackgroundMenuClsid = "11552D65-22AA-55F5-B8E5-8CBD24515F28";
+ 
+     // Microsoft Store MSIX (`CyberShadowX.DeskCue`) CLSIDs
+-    public const string StoreItemMenuClsid = "8A7E4C20-5B92-4D3E-9A11-2F6C8B40E201";
+-    public const string StoreBackgroundMenuClsid = "8A7E4C21-5B92-4D3E-9A11-2F6C8B40E202";
++    public const string StoreItemMenuClsid = "6516C25F-C95A-5425-87B7-6817F08968B8";
++    public const string StoreBackgroundMenuClsid = "176E4E83-E356-5068-B0FA-E950B9D7748E";
+ 
+-    public const string DirectSparsePackageIdentityName = "TianyuZhu.DeskCue.Shell";
+-    public const string DirectSparsePackagePublisher = "CN=Tianyu Zhu, O=Tianyu Zhu, L=Wuhan, S=Hubei, C=CN";
++    public const string DirectSparsePackageIdentityName = "CyberShadowX.DeskCue.Shell";
++    public const string DirectSparsePackagePublisher = "CN=CyberShadowX";
+     public const string DirectSparseMsixFileName = "DeskCue.Shell.msix";
+     public const string ShellExtensionDllFileName = "deskcue_shell_ext.dll";
+ 
+diff --git a/src/DeskCue/ShellExtension/SparseAppxManifest.template.xml b/src/DeskCue/ShellExtension/SparseAppxManifest.template.xml
+index 7c8f14caee232358809db85d9cd06fa07b36eef1..9657f4c4a60d7d29f7e7cac8b5b13574c3961bf0 100644
+--- a/src/DeskCue/ShellExtension/SparseAppxManifest.template.xml
++++ b/src/DeskCue/ShellExtension/SparseAppxManifest.template.xml
+@@ -11,14 +11,14 @@
+   IgnorableNamespaces="uap uap10 desktop4 desktop5 desktop6 com rescap">
+ 
+   <Identity
+-    Name="TianyuZhu.DeskCue.Shell"
+-    Publisher="CN=Tianyu Zhu, O=Tianyu Zhu, L=Wuhan, S=Hubei, C=CN"
++    Name="CyberShadowX.DeskCue.Shell"
++    Publisher="CN=CyberShadowX"
+     Version="__VERSION__"
+     ProcessorArchitecture="__ARCH__" />
+ 
+   <Properties>
+     <DisplayName>DeskCue Shell Integration</DisplayName>
+-    <PublisherDisplayName>Tianyu Zhu</PublisherDisplayName>
++    <PublisherDisplayName>CyberShadowX</PublisherDisplayName>
+     <Logo>Assets\ShellLogo.png</Logo>
+     <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+     <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
+@@ -51,12 +51,12 @@
+           <com:ComServer>
+             <com:SurrogateServer DisplayName="DeskCue Shell Context Menu">
+               <com:Class
+-                Id="8A7E4C10-5B92-4D3E-9A11-2F6C8B40E101"
++                Id="4995EC9C-59CE-554A-955B-17AD08F8CCB4"
+                 Path="deskcue_shell_ext.dll"
+                 ThreadingModel="Both"
+                 DisplayName="DeskCue Item Menu" />
+               <com:Class
+-                Id="8A7E4C11-5B92-4D3E-9A11-2F6C8B40E102"
++                Id="11552D65-22AA-55F5-B8E5-8CBD24515F28"
+                 Path="deskcue_shell_ext.dll"
+                 ThreadingModel="Both"
+                 DisplayName="DeskCue Background Menu" />
+@@ -66,13 +66,13 @@
+         <desktop4:Extension Category="windows.fileExplorerContextMenus">
+           <desktop4:FileExplorerContextMenus>
+             <desktop4:ItemType Type="*">
+-              <desktop4:Verb Id="DeskCueSendFiles" Clsid="8A7E4C10-5B92-4D3E-9A11-2F6C8B40E101" />
++              <desktop4:Verb Id="DeskCueSendFiles" Clsid="4995EC9C-59CE-554A-955B-17AD08F8CCB4" />
+             </desktop4:ItemType>
+             <desktop5:ItemType Type="Directory">
+-              <desktop5:Verb Id="DeskCueSendDir" Clsid="8A7E4C10-5B92-4D3E-9A11-2F6C8B40E101" />
++              <desktop5:Verb Id="DeskCueSendDir" Clsid="4995EC9C-59CE-554A-955B-17AD08F8CCB4" />
+             </desktop5:ItemType>
+             <desktop5:ItemType Type="Directory\Background">
+-              <desktop5:Verb Id="DeskCueBackground" Clsid="8A7E4C11-5B92-4D3E-9A11-2F6C8B40E102" />
++              <desktop5:Verb Id="DeskCueBackground" Clsid="11552D65-22AA-55F5-B8E5-8CBD24515F28" />
+             </desktop5:ItemType>
+           </desktop4:FileExplorerContextMenus>
+         </desktop4:Extension>
+diff --git a/tests/DeskCue.Tests/AotCurrentStateInvariantsTests.cs b/tests/DeskCue.Tests/AotCurrentStateInvariantsTests.cs
+index fdd96b4537f3f4656636610304f5e88ca2767d32..dc938793109c151c8011b4df15f07d951f591a7f 100644
+--- a/tests/DeskCue.Tests/AotCurrentStateInvariantsTests.cs
++++ b/tests/DeskCue.Tests/AotCurrentStateInvariantsTests.cs
+@@ -952,7 +952,21 @@ public sealed class AotCurrentStateInvariantsTests
+     [Fact]
+     public void DistributionWorkflow_UsesNativeX64AndArm64RunnersAndPreservesEvidenceBoundaries()
+     {
++        string delivery = Read(".github/workflows/deskcue-upstream.yml");
++        foreach (string token in new[]
++                 {
++                     "runner: windows-2022", "runner: windows-11-vs2026-arm",
++                     "host: x86_64-pc-windows-msvc", "host: aarch64-pc-windows-msvc",
++                     "Expected a native architecture builder.", "Build-DeskCue.ps1",
++                     "candidate/.artifacts/deskcue-release/${{ matrix.rid }}/receipt.json",
++                     "candidate/.artifacts/deskcue-release/${{ matrix.rid }}/*.sha256",
++                     "github.ref == 'refs/heads/main'", "needs: [candidate, build]"
++                 })
++        {
++            Assert.Contains(token, delivery, StringComparison.Ordinal);
++        }
+         string workflow = Read(".github/workflows/distribution-audit.yml");
++        Assert.Contains("if: ${{ false }}", workflow, StringComparison.Ordinal);
+         string orchestrator = Read("scripts/build-stage-7c1-distribution.ps1");
+ 
+         foreach (string token in new[]
+@@ -961,7 +975,8 @@ public sealed class AotCurrentStateInvariantsTests
+                      "windows-11-vs2026-arm",
+                      "build-stage-7c1-distribution.ps1",
+                      "stage7c1-${{ matrix.rid }}-distribution",
+-                     ".artifacts/stage7c1-${{ matrix.rid }}/direct-installer/*.exe.sha256",
++                     ".artifacts/stage7c1-${{ matrix.rid }}/direct-installer/*.exe",
++                     "installerSha256 = $_.direct.installer.sha256",
+                      "Cross-architecture evidence manifest",
+                      "physicalUserDeviceExecuted",
+                      "signingExecuted",
+diff --git a/tests/DeskCue.Tests/AotPublishContractTests.cs b/tests/DeskCue.Tests/AotPublishContractTests.cs
+index ffe9a95ceef5cc477c58b1363556fa91dc3fce15..6d098deece7204a748cef6b723fdabc196b5e9bf 100644
+--- a/tests/DeskCue.Tests/AotPublishContractTests.cs
++++ b/tests/DeskCue.Tests/AotPublishContractTests.cs
+@@ -224,7 +224,7 @@ public sealed class AotPublishContractTests
+             File.ReadAllText(TestPaths.FromRepository("global.json")));
+         JsonElement sdk = globalJson.RootElement.GetProperty("sdk");
+         Assert.Equal("10.0.404", sdk.GetProperty("version").GetString());
+-        Assert.Equal("latestPatch", sdk.GetProperty("rollForward").GetString());
++        Assert.Equal("disable", sdk.GetProperty("rollForward").GetString());
+ 
+         string rustToolchain = File.ReadAllText(TestPaths.FromRepository("rust-toolchain.toml"));
+         Assert.Contains("channel = \"1.96.0\"", rustToolchain, StringComparison.Ordinal);
+diff --git a/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs b/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs
+index b953663f53cb4abb04331ad986a566179b010721..516f0c9464f928a37b3f0fbcde0d5dce3abe425b 100644
+--- a/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs
++++ b/tests/DeskCue.Tests/AotRetailIsolationContractTests.cs
+@@ -85,6 +85,25 @@ public sealed class AotRetailIsolationContractTests
+         }
+     }
+ 
++    [Theory]
++    [InlineData("RustNative", "rust", "rust")]
++    [InlineData("ThumbnailProxy", "thumbnailProxy", "proxy")]
++    [InlineData("UIAccess", "uiAccess", "ui")]
++    [InlineData("ShellExt", "shellExt", "shell")]
++    public void RetailPublish_KeepsRustLinkInputsUnderShortPerArchitecturePaths(
++        string component, string variable, string directory)
++    {
++        string publish = Read("scripts/publish-aot-retail.ps1");
++        string project = Read("src/DeskCue/DeskCue.csproj");
++        foreach (var (property, folder) in new[] { ("IntermediateDir", "staging"), ("CargoTargetDir", "target") })
++        {
++            string msbuild = $"DeskCue{component}{property}";
++            Assert.Contains($"<{msbuild} Condition=", project, StringComparison.Ordinal);
++            Assert.Contains($"${variable}{property} = Join-Path $runRoot \"{directory}-{folder}\"", publish, StringComparison.Ordinal);
++            Assert.Contains($"-p:{msbuild}=${variable}{property}", publish, StringComparison.Ordinal);
++        }
++    }
++
+     [Fact]
+     public void AuditStoreAndDirectDistribution_UseExplicitOppositeHarnessProfiles()
+     {
+diff --git a/tests/DeskCue.Tests/FullInstallerUpgradeContractTests.cs b/tests/DeskCue.Tests/FullInstallerUpgradeContractTests.cs
+index 2eacb5a72c527d896ff1c58847a6cb24056d10d3..3914d42377cdc492ebf767baec1056c49728d22f 100644
+--- a/tests/DeskCue.Tests/FullInstallerUpgradeContractTests.cs
++++ b/tests/DeskCue.Tests/FullInstallerUpgradeContractTests.cs
+@@ -150,6 +150,23 @@ public sealed partial class FullInstallerUpgradeContractTests : IDisposable
+         int pid = int.Parse(await File.ReadAllTextAsync(Path.Combine(_tempRoot, "pid.txt")));
+         try { using var child = Process.GetProcessById(pid); Assert.True(child.HasExited); }
+         catch (ArgumentException) { /* process already reaped */ }
++
++        // Even after the child is gone, Windows can briefly retain its image
++        // section. Bound the retry to this fixture and preserve the last error.
++        var elapsed = Stopwatch.StartNew();
++        while (true)
++        {
++            try
++            {
++                File.Delete(fixture);
++                break;
++            }
++            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException &&
++                (ex.HResult & 0xffff) is 5 or 32 or 33 && elapsed.Elapsed < TimeSpan.FromSeconds(5))
++            {
++                await Task.Delay(100);
++            }
++        }
+     }
+ 
+     [InnoFact]
+@@ -270,6 +287,7 @@ public sealed partial class FullInstallerUpgradeContractTests : IDisposable
+     {
+         string[] candidates =
+         [
++            Environment.GetEnvironmentVariable("DESKCUE_ISCC") ?? string.Empty,
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Inno Setup 6", "ISCC.exe"),
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Inno Setup 6", "ISCC.exe"),
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Inno Setup 6", "ISCC.exe"),
+@@ -343,6 +361,7 @@ public sealed partial class FullInstallerUpgradeContractTests : IDisposable
+             UpgradeDirectoryMismatch=%1 vs %2
+             PerUserUpgradeScopeMismatch=%1
+             PerUserMigrateTitle=Migrate
++            PerUserUpdateFirst=Update in place first
+             PerUserMigratePrompt=%1
+             PerUserMigrateToAllUsersButton=Yes
+             PerUserKeepInPlaceButton=No
+diff --git a/tests/DeskCue.Tests/InstallerUninstallContractTests.cs b/tests/DeskCue.Tests/InstallerUninstallContractTests.cs
+index 9096135cabd312c8e162d530d53a19efd3b7f92d..f411c8b83f99ed89761753d6ce96f33d75803dcd 100644
+--- a/tests/DeskCue.Tests/InstallerUninstallContractTests.cs
++++ b/tests/DeskCue.Tests/InstallerUninstallContractTests.cs
+@@ -56,6 +56,7 @@ public sealed class InstallerUninstallContractTests
+     [
+         "ProxyRepairHint",
+         "PerUserMigrateTitle",
++        "PerUserUpdateFirst",
+         "PerUserMigratePrompt",
+         "PerUserMigrateToAllUsersButton",
+         "PerUserKeepInPlaceButton",
+@@ -170,17 +171,17 @@ public sealed class InstallerUninstallContractTests
+     }
+ 
+     [Fact]
+-    public void DirectInstallers_UseUnifiedPublisherWhileStoreManifestPreservesPartnerCenterDisplayName()
++    public void DirectInstallers_AndStoreManifestUseDeskCuePublisher()
+     {
+         string installerX64 = ReadRepositoryFile("installer/DeskCue.iss");
+         string installerArm64 = ReadRepositoryFile("installer/DeskCue.arm64.iss");
+         string storeManifest = ReadRepositoryFile("src/DeskCue/Package.appxmanifest");
+ 
+-        Assert.Contains("#define MyAppPublisher \"Tianyu Zhu\"", installerX64, StringComparison.Ordinal);
+-        Assert.Contains("#define MyAppPublisher \"Tianyu Zhu\"", installerArm64, StringComparison.Ordinal);
++        Assert.Contains("#define MyAppPublisher \"CyberShadowX\"", installerX64, StringComparison.Ordinal);
++        Assert.Contains("#define MyAppPublisher \"CyberShadowX\"", installerArm64, StringComparison.Ordinal);
+         Assert.DoesNotContain("#define MyAppPublisher \"朱天雨\"", installerX64, StringComparison.Ordinal);
+         Assert.DoesNotContain("#define MyAppPublisher \"朱天雨\"", installerArm64, StringComparison.Ordinal);
+-        Assert.Contains("<PublisherDisplayName>朱天雨</PublisherDisplayName>", storeManifest, StringComparison.Ordinal);
++        Assert.Contains("<PublisherDisplayName>CyberShadowX</PublisherDisplayName>", storeManifest, StringComparison.Ordinal);
+     }
+ 
+     [Theory]
+@@ -308,6 +309,56 @@ public sealed class InstallerUninstallContractTests
+         }
+     }
+ 
++    [Fact]
++    public void ScopeChoiceAndSettingsDiscloseUnsignedBuildLimitations()
++    {
++        var messages = ReadRepositoryFile("installer/DeskCue.MigrationCustomMessages.iss").Split('\n');
++        foreach (string language in InstallerLanguages)
++        {
++            string prompt = Assert.Single(messages.Where(
++                m => m.StartsWith(language + ".PerUserMigratePrompt=", StringComparison.Ordinal)));
++            Assert.Contains("Alt+V", prompt, StringComparison.Ordinal);
++            Assert.Contains("Program Files", prompt, StringComparison.Ordinal);
++            string notice = Assert.Single(messages.Where(
++                m => m.StartsWith(language + ".PerUserUpdateFirst=", StringComparison.Ordinal)));
++            Assert.Contains(".dbxwidget", notice, StringComparison.Ordinal);
++        }
++        foreach (string path in Directory.EnumerateFiles(TestPaths.FromRepository("src/DeskCue/Strings"), "*.json"))
++        {
++            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
++            var root = document.RootElement;
++            string text = root.GetProperty("Settings.GlobalHotkey.ElevatedNotice.Description").GetString()!;
++            Assert.Contains("UIAccess", text, StringComparison.Ordinal);
++            Assert.Contains("Alt+V", text, StringComparison.Ordinal);
++            Assert.False(string.IsNullOrWhiteSpace(root.GetProperty("Settings.ShellContextMenu.Unavailable").GetString()));
++        }
++    }
++
++    [Theory]
++    [InlineData("installer/DeskCue.iss")]
++    [InlineData("installer/DeskCue.arm64.iss")]
++    public void WidgetPackageAssociationPreservesOtherHandlers(string path)
++    {
++        string installer = ReadRepositoryFile(path);
++        Assert.Contains("UninstallLogMode=overwrite", installer, StringComparison.Ordinal);
++        string[] shared = installer.Split('\n')
++            .Where(line => line.Contains(@"Software\Classes\.dbxwidget", StringComparison.OrdinalIgnoreCase)).ToArray();
++        Assert.Equal(2, shared.Length);
++        Assert.Contains("createvalueifdoesntexist", shared[0], StringComparison.Ordinal);
++        Assert.Contains("Check: CanSetWidgetPackageDefault", shared[0], StringComparison.Ordinal);
++        Assert.Contains(@"\OpenWithProgids", shared[1], StringComparison.Ordinal);
++        Assert.Contains("ValueName: \"DeskCue.WidgetPackage\"", shared[1], StringComparison.Ordinal);
++        Assert.All(shared, line => Assert.DoesNotMatch(@"\buninsdeletekey\b", line));
++        string installation = ReadRepositoryFile("installer/DeskCue.Installation.iss");
++        Assert.Contains("RegValueExists(HKEY_LOCAL_MACHINE, DeskCueSharedWidgetExtension", installation, StringComparison.Ordinal);
++        Assert.Contains("RegValueExists(HKEY_CURRENT_USER, DeskCueSharedWidgetExtension", installation, StringComparison.Ordinal);
++        Assert.Contains("LegacyMigrationWouldRemoveOtherHandlers(InstallPath)", installation, StringComparison.Ordinal);
++        string uninstall = ReadRepositoryFile("installer/DeskCue.Uninstall.iss");
++        Assert.Contains("CompareText(Current, DeskCueWidgetProgId)", uninstall, StringComparison.Ordinal);
++        Assert.Contains("RegDeleteValue(Root, DeskCueSharedWidgetExtension, '')", uninstall, StringComparison.Ordinal);
++        Assert.DoesNotContain("RegDeleteKeyIncludingSubkeys(Root, DeskCueSharedWidgetExtension", uninstall, StringComparison.Ordinal);
++    }
++
+     [Fact]
+     public void AllInstallerInnoScripts_StartWithUtf8ByteOrderMark()
+     {
+@@ -674,6 +725,10 @@ public sealed class InstallerUninstallContractTests
+         foreach (string script in new[] { "installer/DeskCue.iss", "installer/DeskCue.arm64.iss" })
+         {
+             string source = ReadRepositoryFile(script);
++            Assert.Contains("#ifdef DeskCueVerifiedForkRelease", source, StringComparison.Ordinal);
++            Assert.Contains("MyAppPublisher != \"CyberShadowX\"", source, StringComparison.Ordinal);
++            Assert.Contains("Str(DeskCueNativeAot) != \"1\"", source, StringComparison.Ordinal);
++            Assert.Contains("Str(DeskCueBundledRuntime) != \"1\"", source, StringComparison.Ordinal);
+             int gateIndex = source.IndexOf(gate, StringComparison.Ordinal);
+             Assert.True(gateIndex >= 0, $"{script} must carry the unsigned-output gate");
+             Assert.Contains(errorDirective, source, StringComparison.Ordinal);
+@@ -698,8 +753,11 @@ public sealed class InstallerUninstallContractTests
+             Assert.DoesNotContain(errorDirective, ReadRepositoryFile(shared), StringComparison.Ordinal);
+         }
+ 
+-        // The CI audit build is the one pipeline caller that produces unsigned output on
+-        // purpose; it states so, while the signing branch keeps passing DeskCueUseSignTool.
++        // Only the fork's verified release entrypoint requests distribution.
++        string delivery = ReadRepositoryFile("deskcue/Build-DeskCue.ps1");
++        Assert.Contains("/DDeskCueVerifiedForkRelease=1", delivery, StringComparison.Ordinal);
++        Assert.DoesNotContain("/DDeskCueAllowUnsignedOutput", delivery, StringComparison.Ordinal);
++        // Preserve the distinct upstream CI audit and signing modes.
+         string stage7c1 = ReadRepositoryFile("scripts/build-stage-7c1-distribution.ps1");
+         Assert.Contains("\"/DDeskCueAllowUnsignedOutput=1\"", stage7c1, StringComparison.Ordinal);
+         Assert.Contains("\"/DDeskCueUseSignTool=1\"", stage7c1, StringComparison.Ordinal);
+@@ -1005,6 +1063,25 @@ public sealed class InstallerUninstallContractTests
+                     ]);
+             }
+ 
++            // Compile (never run) the fork mode on both platforms. Conflicting
++            // audit flags and partial runtime payload modes must fail at compile time.
++            string forkOutput = Directory.CreateDirectory(Path.Combine(tempRoot, "fork-probes")).FullName;
++            foreach (string scriptName in new[] { "DeskCue.iss", "DeskCue.arm64.iss" })
++            {
++                void CompileFork(params string[] defines) => RunProcessOrThrow(isccPath,
++                    [
++                        "/Qp", "/DDeskCueVerifiedForkRelease=1", "/DDeskCueNativeAot=1",
++                        .. defines, $"/DMyAppReleaseDir={fakePublish}", $"/O{forkOutput}",
++                        Path.Combine(repoRoot, "installer", scriptName)
++                    ]);
++                var partial = Record.Exception(() => CompileFork());
++                Assert.Contains("complete, offline Native AOT", partial?.ToString() ?? "", StringComparison.Ordinal);
++                var mixed = Record.Exception(() => CompileFork("/DDeskCueBundledRuntime=1", "/DDeskCueAllowUnsignedOutput=1"));
++                Assert.Contains("Audit output", mixed?.ToString() ?? "", StringComparison.Ordinal);
++                CompileFork("/DDeskCueBundledRuntime=1");
++            }
++            Assert.Equal(2, Directory.GetFiles(forkOutput, "*.exe").Length);
++
+             foreach (string compiledExe in Directory.GetFiles(compiledInstallerDir, "*.exe"))
+             {
+                 byte[] compiledBytes = File.ReadAllBytes(compiledExe);
+@@ -1120,6 +1197,7 @@ public sealed class InstallerUninstallContractTests
+                 UpgradeDirectoryMismatch=%1 vs %2
+                 PerUserUpgradeScopeMismatch=%1
+                 PerUserMigrateTitle=Migrate
++                PerUserUpdateFirst=Update in place first
+                 PerUserMigratePrompt=%1
+                 PerUserMigrateToAllUsersButton=Yes
+                 PerUserKeepInPlaceButton=No
+@@ -1311,6 +1389,7 @@ public sealed class InstallerUninstallContractTests
+     {
+         string[] candidates =
+         [
++            Environment.GetEnvironmentVariable("DESKCUE_ISCC") ?? string.Empty,
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Inno Setup 6", "ISCC.exe"),
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Inno Setup 6", "ISCC.exe"),
+             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Inno Setup 6", "ISCC.exe"),
+diff --git a/tests/DeskCue.Tests/ReleasePipelineSigningAndWingetContractTests.cs b/tests/DeskCue.Tests/ReleasePipelineSigningAndWingetContractTests.cs
+index e34278c9802b1f2334d6a9cf6cf752e055b1bb46..03a4d8841f905b9d9284fa708137e72e65945174 100644
+--- a/tests/DeskCue.Tests/ReleasePipelineSigningAndWingetContractTests.cs
++++ b/tests/DeskCue.Tests/ReleasePipelineSigningAndWingetContractTests.cs
+@@ -118,8 +118,8 @@ public sealed class ReleasePipelineSigningAndWingetContractTests : IDisposable
+ 
+         foreach (string token in new[]
+                  {
+-                     "$packageIdentifier = \"Tianyu199509.DeskCue\"",
+-                     @"winget\manifests\t\Tianyu199509\DeskCue\$Version",
++                     "$packageIdentifier = \"CyberShadowX.DeskCue\"",
++                     @"winget\manifests\c\CyberShadowX\DeskCue\$Version",
+                      "InstallerType: inno",
+                      "Custom: /CURRENTUSER",
+                      "Custom: /ALLUSERS",
+@@ -127,8 +127,8 @@ public sealed class ReleasePipelineSigningAndWingetContractTests : IDisposable
+                      "UpgradeBehavior: install",
+                      "- deskcue",
+                      "- dbxwidget",
+-                     "Publisher: Tianyu Zhu",
+-                     "License: GPL-3.0-or-Commercial"
++                     "Publisher: CyberShadowX",
++                     "License: GPL-3.0-only"
+                  })
+         {
+             Assert.Contains(token, wingetScript, StringComparison.Ordinal);
+@@ -136,7 +136,7 @@ public sealed class ReleasePipelineSigningAndWingetContractTests : IDisposable
+ 
+         foreach (string token in new[]
+                  {
+-                     "CN=Tianyu Zhu",
++                     "CN=CyberShadowX",
+                      "Certum Code Signing",
+                      "TimeStamperCertificate",
+                      "AppxBundleManifest.xml"
+@@ -145,21 +145,23 @@ public sealed class ReleasePipelineSigningAndWingetContractTests : IDisposable
+             Assert.Contains(token, verifyScript, StringComparison.Ordinal);
+         }
+ 
+-        Assert.Contains("https://www.microsoft.com/wdsi/filesubmission", codeSigningDoc, StringComparison.Ordinal);
++        // This fork has no signing identity and does not submit WinGet manifests.
+         Assert.Contains("New-DeskCueWingetManifest.ps1", codeSigningDoc, StringComparison.Ordinal);
+-        const string catalogPath = @".\.artifacts\winget\manifests\t\Tianyu199509\DeskCue\";
+-        Assert.Contains($"winget validate --manifest {catalogPath}", codeSigningDoc, StringComparison.Ordinal);
+-        Assert.Contains($"wingetcreate submit {catalogPath}", codeSigningDoc, StringComparison.Ordinal);
+-
+-        string x64Unsigned = Path.Combine(_testRoot, "DeskCue_Setup_1.6.3_x64.exe");
+-        string arm64Unsigned = Path.Combine(_testRoot, "DeskCue_Setup_1.6.3_arm64.exe");
++        Assert.Contains("No DeskCue signing provider", codeSigningDoc, StringComparison.Ordinal);
++        Assert.Contains("DeskCueVerifiedForkRelease", codeSigningDoc, StringComparison.Ordinal);
++        string delivery = File.ReadAllText(TestPaths.FromRepository(".github/workflows/deskcue-upstream.yml"));
++        Assert.DoesNotContain("wingetcreate submit", delivery, StringComparison.OrdinalIgnoreCase);
++        Assert.DoesNotContain("New-DeskCueWingetManifest", delivery, StringComparison.OrdinalIgnoreCase);
++
++        string x64Unsigned = Path.Combine(_testRoot, "DeskCue_Setup_1.6.3.7_x64.exe");
++        string arm64Unsigned = Path.Combine(_testRoot, "DeskCue_Setup_1.6.3.7_arm64.exe");
+         Directory.CreateDirectory(_testRoot);
+         File.WriteAllBytes(x64Unsigned, [0x4D, 0x5A, 0x00, 0x00]);
+         File.WriteAllBytes(arm64Unsigned, [0x4D, 0x5A, 0x00, 0x00]);
+ 
+         ProcessResult unsignedRun = RunPowerShellScript(
+             "scripts/New-DeskCueWingetManifest.ps1",
+-            "-Version", "1.6.3",
++            "-Version", "1.6.3.7",
+             "-X64InstallerPath", x64Unsigned,
+             "-Arm64InstallerPath", arm64Unsigned,
+             "-OutputDirectory", Path.Combine(_testRoot, "winget-out"),
+diff --git a/tests/DeskCue.Tests/ShellContextMenuAndSparseMsixTests.cs b/tests/DeskCue.Tests/ShellContextMenuAndSparseMsixTests.cs
+index 23263eb449fe27af908378fe0a802b5be4804426..4f2dbec0d114b7ea52ef72650baaec9c3060e40a 100644
+--- a/tests/DeskCue.Tests/ShellContextMenuAndSparseMsixTests.cs
++++ b/tests/DeskCue.Tests/ShellContextMenuAndSparseMsixTests.cs
+@@ -538,7 +538,7 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+             directDistribution,
+             backend,
+             _ => trustedSignature
+-                ? new OfficialPackageSignatureCheckResult(true, 0, "Tianyu Zhu", "D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092", string.Empty)
++                ? new OfficialPackageSignatureCheckResult(true, 0, "CyberShadowX", "D3DD483E2BBF4C05E8AF10F5FA7626CFD3DC3092", string.Empty)
+                 : new OfficialPackageSignatureCheckResult(false, unchecked((int)0x800B0100), null, null, "unsigned"),
+             DirectShellSparsePackageRegistrar.TryReadMsixIdentityVersion);
+ 
+@@ -557,7 +557,7 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+         backend.Packages =
+         [
+             new RegisteredSparsePackageInfo(
+-                "TianyuZhu.DeskCue.Shell_1.6.2.0_x64__abcdef",
++                "CyberShadowX.DeskCue.Shell_1.6.2.0_x64__abcdef",
+                 new Version(1, 6, 2, 0),
+                 appDir)
+         ];
+@@ -581,13 +581,13 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+         backend.Packages =
+         [
+             new RegisteredSparsePackageInfo(
+-                "TianyuZhu.DeskCue.Shell_1.6.3.0_x64__abcdef",
++                "CyberShadowX.DeskCue.Shell_1.6.3.0_x64__abcdef",
+                 new Version(1, 6, 3, 0),
+                 appDir)
+         ];
+         SparsePackageReconcileResult disabled = await registrar.ReconcileAsync(enabled: false, appDir);
+         Assert.Equal(SparsePackageReconcileStatus.DisabledRemoved, disabled.Status);
+-        Assert.Equal(["TianyuZhu.DeskCue.Shell_1.6.3.0_x64__abcdef"], backend.RemovedPackageFullNames);
++        Assert.Equal(["CyberShadowX.DeskCue.Shell_1.6.3.0_x64__abcdef"], backend.RemovedPackageFullNames);
+     }
+ 
+     [Fact]
+@@ -596,7 +596,7 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+         var sparseIdentityService = new AppDistributionService(
+             AppDistributionChannel.Direct,
+             isPackaged: true,
+-            packageFullName: "TianyuZhu.DeskCue.Shell_1.6.3.0_x64__8wekyb3d8bbwe");
++            packageFullName: "CyberShadowX.DeskCue.Shell_1.6.3.0_x64__8wekyb3d8bbwe");
+         Assert.True(sparseIdentityService.IsPackaged);
+         Assert.False(sparseIdentityService.IsStorePackageIdentity);
+         Assert.False(sparseIdentityService.IsMicrosoftStore);
+@@ -615,7 +615,7 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+         Assert.Equal("CyberShadowX.DeskCue", ChannelCoexistenceService.StorePackageIdentityName);
+         string uninstallIss = File.ReadAllText(TestPaths.FromRepository("installer/DeskCue.Uninstall.iss"));
+         Assert.Contains("DeskCueStorePackageIdentityName = 'CyberShadowX.DeskCue';", uninstallIss, StringComparison.Ordinal);
+-        Assert.Contains("DeskCueDirectShellSparsePackageIdentityName = 'TianyuZhu.DeskCue.Shell';", uninstallIss, StringComparison.Ordinal);
++        Assert.Contains("DeskCueDirectShellSparsePackageIdentityName = 'CyberShadowX.DeskCue.Shell';", uninstallIss, StringComparison.Ordinal);
+         Assert.Contains("RemoveDirectShellSparsePackage;", uninstallIss, StringComparison.Ordinal);
+         Assert.Contains("CleanupDirectShellContextMenuState;", uninstallIss, StringComparison.Ordinal);
+     }
+@@ -659,8 +659,8 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+         Assert.Contains(ShellContextMenuConstants.DirectBackgroundMenuClsid, sparseTemplate, StringComparison.OrdinalIgnoreCase);
+         Assert.DoesNotContain(ShellContextMenuConstants.StoreItemMenuClsid, sparseTemplate, StringComparison.OrdinalIgnoreCase);
+         Assert.DoesNotContain(ShellContextMenuConstants.StoreBackgroundMenuClsid, sparseTemplate, StringComparison.OrdinalIgnoreCase);
+-        Assert.Contains("Name=\"TianyuZhu.DeskCue.Shell\"", sparseTemplate, StringComparison.Ordinal);
+-        Assert.Contains("Publisher=\"CN=Tianyu Zhu, O=Tianyu Zhu, L=Wuhan, S=Hubei, C=CN\"", sparseTemplate, StringComparison.Ordinal);
++        Assert.Contains("Name=\"CyberShadowX.DeskCue.Shell\"", sparseTemplate, StringComparison.Ordinal);
++        Assert.Contains("Publisher=\"CN=CyberShadowX\"", sparseTemplate, StringComparison.Ordinal);
+         Assert.Contains("<uap10:AllowExternalContent>true</uap10:AllowExternalContent>", sparseTemplate, StringComparison.Ordinal);
+         Assert.Contains("Executable=\"DeskCue.ThumbnailProxy.exe\"", sparseTemplate, StringComparison.Ordinal);
+         Assert.Contains("AppListEntry=\"none\"", sparseTemplate, StringComparison.Ordinal);
+@@ -683,7 +683,29 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+         Assert.DoesNotContain(ShellContextMenuConstants.DirectBackgroundMenuClsid, storeManifest, StringComparison.OrdinalIgnoreCase);
+         Assert.Contains("Name=\"CyberShadowX.DeskCue\"", storeManifest, StringComparison.Ordinal);
+         Assert.Contains("Publisher=\"CN=32AFF2BA-34E3-56BE-83E3-671BEBBFA32F\"", storeManifest, StringComparison.Ordinal);
+-        Assert.Contains("<PublisherDisplayName>朱天雨</PublisherDisplayName>", storeManifest, StringComparison.Ordinal);
++        Assert.Contains("<PublisherDisplayName>CyberShadowX</PublisherDisplayName>", storeManifest, StringComparison.Ordinal);
++    }
++
++    [Fact]
++    public void UnsignedDirectEdition_DisplaysUnavailableWithoutOverwritingMenuPreference()
++    {
++        var direct = new AppDistributionService(AppDistributionChannel.Direct, false, null);
++        Assert.False(direct.CanOfferExplorerMenu);
++        Assert.True(new AppDistributionService(AppDistributionChannel.MicrosoftStore, false, null).CanOfferExplorerMenu);
++        Assert.True(new AppDistributionService(AppDistributionChannel.Direct, true,
++            "CyberShadowX.DeskCue_1.0.0.0_x64__example").CanOfferExplorerMenu);
++
++        var settings = new SettingsService(Path.Combine(_tempRoot, "unsigned"));
++        var editor = new InteractionSettingsViewModel(
++            new InteractionSettingsCoordinator(settings), static key => key, direct.CanOfferExplorerMenu);
++        Assert.False(editor.ShellContextMenuAvailable);
++        Assert.Equal("Settings.ShellContextMenu.Unavailable", editor.ShellContextMenuDescription);
++        Assert.False(editor.ShellContextMenuEnabled);
++        editor.ShellContextMenuEnabled = true;
++        Assert.False(editor.ShellContextMenuEnabled);
++        editor.ShellContextMenuEnabled = false;
++        editor.SyncPresentation();
++        Assert.True(settings.Settings.Core.EnableShellContextMenu);
+     }
+ 
+     [Fact]
+@@ -771,7 +793,7 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+     [Fact]
+     public async Task CrossAdminSparseUninstall_EnumeratesFindUsersAndCleansUpPerUserWhenRemoveForAllUsersFails()
+     {
+-        const string fullName = "TianyuZhu.DeskCue.Shell_1.6.3.0_x64__abcdef";
++        const string fullName = "CyberShadowX.DeskCue.Shell_1.6.3.0_x64__abcdef";
+         const string packageName = ShellContextMenuConstants.DirectSparsePackageIdentityName;
+ 
+         var fakeUninstall = new FakeSparsePackageUninstallBackend
+@@ -827,7 +849,7 @@ public sealed class ShellContextMenuAndSparseMsixTests : IDisposable
+             $"""
+             <?xml version="1.0" encoding="utf-8"?>
+             <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+-              <Identity Name="TianyuZhu.DeskCue.Shell" Publisher="CN=Tianyu Zhu, O=Tianyu Zhu, L=Wuhan, S=Hubei, C=CN" Version="{fourPartVersion}" ProcessorArchitecture="x64" />
++              <Identity Name="CyberShadowX.DeskCue.Shell" Publisher="CN=CyberShadowX" Version="{fourPartVersion}" ProcessorArchitecture="x64" />
+             </Package>
+             """);
+     }
