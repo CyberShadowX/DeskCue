@@ -40,6 +40,7 @@ class ReplayTests(SourceCase):
         git(self.root, "checkout", "main")
         self.put(self.owned, "class Owned {}\n")
         self.put("source.txt", self.reviewed)
+        self.put(self.locale, '{"title":"Fork","new":"New","other":"unchanged"}\n')
         self.manifest = {
             "schemaVersion": 1,
             "base": {"upstreamVersion": "1.5.9", "upstreamCommit": self.upstream_sha,
@@ -63,6 +64,11 @@ class ReplayTests(SourceCase):
         self.put("deskcue/fork.json", content.decode())
         self.config["forkManifestSha256"] = digest(content)
         self.write_config()
+        git(self.root, "add", ".")
+        tree = git(self.root, "write-tree")
+        provenance = delivery.read_json(self.root / "deskcue/provenance.json")
+        provenance["replayTreeSha256"] = delivery.replay_fingerprint(self.root, tree)
+        self.put("deskcue/provenance.json", delivery.json_bytes(provenance).decode())
         git(self.root, "add", ".")
         git(self.root, "commit", "-m", "reviewed feature modules")
         self.head = git(self.root, "rev-parse", "HEAD")
@@ -94,6 +100,38 @@ class ReplayTests(SourceCase):
         self.assertEqual(cfg["forkManifestSha256"], self.config["forkManifestSha256"])
         self.assertEqual(git(self.destination, "rev-parse", "HEAD"), metadata["sourceCommit"])
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.head)
+
+    def assert_drift_blocked(self, name, content):
+        self.put(name, content)
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-m", "local fix not reflected in fork recipe")
+        self.head = git(self.root, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(delivery.DeliveryError, "recipe") as problem:
+            self.replay()
+        self.assertNotIsInstance(problem.exception, delivery.ReplayConflict)
+        self.assert_blocked()
+
+    def test_extra_committed_shared_source_fix_cannot_be_silently_lost(self):
+        self.assert_drift_blocked("source.txt", self.reviewed + "additional verified fix\n")
+
+    def test_extra_committed_translation_cannot_be_silently_lost(self):
+        self.assert_drift_blocked(self.locale, '{"title":"Local","new":"New","other":"unchanged"}\n')
+
+    def test_new_unlisted_feature_cannot_be_silently_lost(self):
+        self.assert_drift_blocked("src/DeskCue/Extra.cs", "class Extra {}\n")
+
+    def test_missing_replay_fingerprint_does_not_disable_validation(self):
+        self.assert_drift_blocked("deskcue/provenance.json", "{}\n")
+
+    def test_management_only_changes_allow_next_sync_and_refresh_source_fingerprint(self):
+        self.put("docs/HANDOFF.md", "Delivery log.\n")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-m", "record delivery evidence")
+        self.head = git(self.root, "rev-parse", "HEAD")
+        metadata = self.replay()
+        record = delivery.read_json(self.destination / "deskcue/provenance.json")
+        self.assertEqual(record["replayTreeSha256"], delivery.replay_fingerprint(self.root, metadata["sourceCommit"]))
+        self.assertNotEqual(record["replayTreeSha256"], delivery.replay_fingerprint(self.root, self.head))
 
     def test_identical_upstream_fix_is_not_duplicated(self):
         self.replay(**{"source.txt": self.original.replace("old target", "fork target")})
@@ -166,6 +204,7 @@ class RealInventoryTests(unittest.TestCase):
     def test_real_fork_inventory_is_complete_and_modular(self):
         home = Path(__file__).resolve().parents[1]
         config = delivery.read_json(home / "config.json")
+        delivery.check_replay_source(home.parent, "HEAD")
         manifest = home / "fork.json"
         self.assertEqual(config["forkManifestSha256"], digest(manifest.read_bytes()))
         data = delivery.read_json(manifest)

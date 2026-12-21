@@ -563,6 +563,21 @@ def tracked_overlay(root, ref):
     return entries
 
 
+def replay_fingerprint(root, ref):
+    """Bind every non-overlay path, file mode and Git object id to the reviewed source."""
+    managed = {name for name, _ in tracked_overlay(root, ref)} | {"deskcue/provenance.json"}
+    tree = fork_replay.tree_files(git, root, ref)
+    inputs = {name: entry for name, entry in tree.items() if name not in managed}
+    return hashlib.sha256(json_bytes(inputs)).hexdigest()
+
+
+def check_replay_source(root, ref):
+    record = json.loads(git(root, "show", f"{ref}:deskcue/provenance.json"))
+    if record.get("replayTreeSha256") != replay_fingerprint(root, ref):
+        raise DeliveryError("Product files diverged from the reviewed fork recipe. "
+                            "Reconcile local changes and verify the replay before updating provenance.")
+
+
 def patch_inventory(root, ref, config):
     validate_identity(config)
     declared = config["forkPatches"]
@@ -679,6 +694,8 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
     if plan.get("forkPatches") != config["forkPatches"]:
         raise DeliveryError("Source plan changed the reviewed fork patch inventory.")
     manifest = fork_replay.manifest_at(git, root, base, config)
+    if manifest:
+        check_replay_source(root, base)
     if plan["mode"] == "head" and any(plan.get(key) != config.get(key) for key in PROVENANCE_KEYS if key in config):
         raise DeliveryError("Current HEAD does not match the pending source plan.")
     output_dir.mkdir(parents=True)
@@ -735,6 +752,10 @@ def prepare(root, plan, destination, output_dir, *, upstream_url=None, brand_run
             tree = staged_tree(destination)
             if manifest:
                 fork_replay.check_staged(git, root, tree, edits)
+                record = destination / "deskcue/provenance.json"
+                record.write_bytes(json_bytes({**read_json(record),
+                                               "replayTreeSha256": replay_fingerprint(root, tree)}))
+                tree = staged_tree(destination)
             seconds = max(int(git_text(root, "show", "-s", "--format=%ct", base)),
                           int(git_text(root, "show", "-s", "--format=%ct", source))) + 1
             environment = {**os.environ, "GIT_AUTHOR_NAME": "DeskCue Source Builder",
@@ -811,6 +832,8 @@ def verify_candidate(metadata, bundle):
             raise DeliveryError("Candidate changed the reviewed fork recipe.")
         manifest = fork_replay.manifest_at(git, bare, ref, config)
         if manifest:
+            check_replay_source(bare, base)
+            check_replay_source(bare, ref)
             fork_replay.owned_files(git, bare, ref, manifest)
             if config["previousVersions"] != previous_versions(reviewed, config["productVersion"]):
                 raise DeliveryError("Candidate changed the published release history.")
@@ -921,6 +944,18 @@ def render_release(metadata, bundle, artifacts, release_dir):
     return {path.name: path for path in target.iterdir()}
 
 
+def authorized_origin(root):
+    # Git can expand pushInsteadOf or push to *every* remote.origin.pushurl.
+    # A trusted fetch URL alone does not constrain the write destination.
+    allowed = {f"https://github.com/{OWN_REPOSITORY}", f"https://github.com/{OWN_REPOSITORY}.git",
+               f"git@github.com:{OWN_REPOSITORY}.git"}
+    for args in (("--all",), ("--push", "--all")):
+        urls = git(root, "remote", "get-url", *args, "origin").decode("utf-8").splitlines()
+        if len(urls) != 1 or urls[0] not in allowed:
+            raise DeliveryError("Release writes are restricted to a single authorized DeskCue remote.")
+    return "origin"
+
+
 def remote_refs(root, remote):
     refs = {}
     for line in git_text(root, "ls-remote", remote, "refs/heads/main", "refs/tags/v*", "refs/tags/v*^{}").splitlines():
@@ -954,6 +989,8 @@ def push_candidate(root, remote, metadata, bundle, *, before_push=None):
         hook.chmod(0o755)
         if before_push:
             before_push()
+        if remote == "origin":
+            authorized_origin(root)
         # No force option. The hook checks advertised old OIDs; atomic receive checks
         # the same OIDs under lock, closing the inspection-to-push race.
         git(root, "-c", f"core.hooksPath={hooks}", "push", "--atomic", remote,
@@ -1125,12 +1162,8 @@ def promote(root, metadata, bundle, artifacts, release_dir, api, *, remote=None,
     # authenticates its transport; including its hash inside itself would be cyclic.
     files[archive.name] = archive
     root = Path(root).resolve()
-    if remote is None:
-        remote = git_text(root, "remote", "get-url", "origin")
-        if remote not in {f"https://github.com/{OWN_REPOSITORY}", f"https://github.com/{OWN_REPOSITORY}.git",
-                          f"git@github.com:{OWN_REPOSITORY}.git"}:
-            raise DeliveryError("Release writes are restricted to the authorized DeskCue remote.")
-        remote = "origin"
+    if remote is None or remote == "origin":
+        remote = authorized_origin(root)
     release = api.find_release("v" + metadata["version"])
     if release:
         validate_release_identity(release, metadata["version"])

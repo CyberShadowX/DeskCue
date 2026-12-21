@@ -109,6 +109,34 @@ class FakeApi:
         return self.resolved
 
 
+class RemoteTests(RepositoryCase):
+    url = "https://github.com/CyberShadowX/DeskCue.git"
+
+    def setUp(self):
+        super().setUp()
+        git(self.root, "remote", "add", "origin", self.url)
+
+    def test_single_effective_origin_is_allowed(self):
+        self.assertEqual(delivery.authorized_origin(self.root), "origin")
+
+    def test_foreign_pushurl_is_rejected_before_any_network_write(self):
+        git(self.root, "remote", "set-url", "--push", "origin", "https://example.invalid/unrelated.git")
+        self.assertEqual(git(self.root, "remote", "get-url", "origin"), self.url)
+        with self.assertRaisesRegex(delivery.DeliveryError, "authorized"):
+            delivery.authorized_origin(self.root)
+
+    def test_multiple_pushurls_are_rejected_even_with_authorized_first(self):
+        for url in (self.url, "https://example.invalid/second.git"):
+            git(self.root, "remote", "set-url", "--add", "--push", "origin", url)
+        with self.assertRaisesRegex(delivery.DeliveryError, "authorized"):
+            delivery.authorized_origin(self.root)
+
+    def test_push_url_rewrite_is_rejected(self):
+        git(self.root, "config", "url.https://example.invalid/.pushInsteadOf", "https://github.com/")
+        with self.assertRaisesRegex(delivery.DeliveryError, "authorized"):
+            delivery.authorized_origin(self.root)
+
+
 class DetectionTests(RepositoryCase):
     def test_initial_release_builds_reviewed_head_even_with_new_upstream(self):
         plan = delivery.detect(self.root, FakeApi([self.release("1.6.0")], resolved="a" * 40))
