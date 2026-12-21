@@ -368,7 +368,33 @@ def draft_resume_plan(plan, releases, api):
             "archiveAssetId": asset["id"], "archiveSha256": digest, "archiveName": asset["name"]}
 
 
-def detect(root, api):
+def _first_main_schedule(env, base):
+    return (env.get("GITHUB_REPOSITORY") == OWN_REPOSITORY and env.get("GITHUB_EVENT_NAME") == "schedule"
+            and env.get("GITHUB_REF") == "refs/heads/main" and env.get("GITHUB_RUN_ATTEMPT") == "1"
+            and base is not None and env.get("GITHUB_SHA") == base)
+
+
+def _published_while_queued(api, base, config, upstream, release, latest):
+    """Only the exact two-parent adoption of this checkout can supersede a cron run."""
+    validate_release_identity(release, latest["version"])
+    source = latest["sourceCommit"]
+    if (source == base or latest["upstreamRef"] != upstream["tag_name"]
+            or latest["brandingRevision"] != config["brandingRevision"]
+            or latest["forkPatches"] != config["forkPatches"]
+            or api.resolve_tag(OWN_REPOSITORY, release["tag_name"]) != source
+            or api.resolve_tag(UPSTREAM_REPOSITORY, latest["upstreamRef"]) != latest["upstreamCommit"]):
+        return False
+    prefix = f"repos/{OWN_REPOSITORY}/git/"
+    main = api.request(prefix + "ref/heads/main")
+    if (main["ref"] != "refs/heads/main" or main["object"]["type"] != "commit"
+            or main["object"]["sha"] != source):
+        return False
+    commit = api.request(prefix + "commits/" + source)
+    return (commit["sha"] == source
+            and [parent["sha"] for parent in commit["parents"]] == [base, latest["upstreamCommit"]])
+
+
+def detect(root, api, *, env=None):
     root = clean_repository(root)
     config = head_config(root)
     base = git_text(root, "rev-parse", "HEAD")
@@ -385,6 +411,10 @@ def detect(root, api):
         return draft_resume_plan(plan, own_all, api)
     latest = release_provenance(own[0])
     if version_parts(latest["version"], 4) > version_parts(config["productVersion"], 4):
+        if (_first_main_schedule(env or {}, base)
+                and _published_while_queued(api, base, config, upstream, own[0], latest)):
+            return {"schemaVersion": 1, "reason": "published-while-queued", "build": False, "rebuild": False,
+                    "baseCommit": base, "sourceCommit": latest["sourceCommit"], "version": latest["version"]}
         raise DeliveryError("Published version is newer than the reviewed source configuration.")
     if version_parts(config["productVersion"], 4) > version_parts(latest["version"], 4):
         plan["reason"] = "pending-delivery"
@@ -412,9 +442,7 @@ def detect(root, api):
 
 def scheduled_key(plan, env):
     """Only a fresh scheduled attempt for this exact pair of source commits."""
-    if (env.get("GITHUB_REPOSITORY") != OWN_REPOSITORY or env.get("GITHUB_EVENT_NAME") != "schedule"
-            or env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_RUN_ATTEMPT") != "1"
-            or env.get("GITHUB_SHA") != plan.get("baseCommit") or plan.get("mode") != "upstream"
+    if (not _first_main_schedule(env, plan.get("baseCommit")) or plan.get("mode") != "upstream"
             or plan.get("build") is not True or plan.get("rebuild") is not True
             or plan.get("reason") != "new-stable-upstream"):
         return None
@@ -1292,7 +1320,7 @@ def main(argv=None):
     try:
         if args.command == "detect":
             api = GitHubApi()
-            result = check_schedule(detect(args.root, api), api, os.environ)
+            result = check_schedule(detect(args.root, api, env=os.environ), api, os.environ)
             output = Path(args.output)
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(json_bytes(result))

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError, URLError
 
-from test_delivery import delivery
+from test_delivery import RepositoryCase, delivery
 
 
 class ScheduledConflictTests(unittest.TestCase):
@@ -133,6 +133,70 @@ class ScheduledConflictTests(unittest.TestCase):
         self.assertIn("deskcue-conflict-${{ steps.detect.outputs.conflict_key }}", candidate)
         self.assertIn("GITHUB_STEP_SUMMARY", candidate)
         self.assertNotIn("continue-on-error", candidate)
+
+
+class QueuedScheduleTests(RepositoryCase):
+    """Simulate an older cron checkout starting just after the preceding release."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_REPOSITORY": delivery.OWN_REPOSITORY, "GITHUB_SHA": self.head,
+                    "GITHUB_RUN_ATTEMPT": "1"}
+        self.source, self.upstream = "c" * 40, "b" * 40
+        metadata = {**self.config, "version": "1.6.0.1", "sourceCommit": self.source,
+                    "upstreamRef": "v1.6.0", "upstreamCommit": self.upstream, "upstreamVersion": "1.6.0"}
+        self.own = self.release("1.6.0.1", body=delivery.release_body(metadata))
+        self.stable = self.release("1.6.0")
+        self.refs = {(delivery.OWN_REPOSITORY, "v1.6.0.1"): self.source,
+                     (delivery.UPSTREAM_REPOSITORY, "v1.6.0"): self.upstream}
+        self.main = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.source}}
+        self.commit = {"sha": self.source, "parents": [{"sha": self.head}, {"sha": self.upstream}]}
+        prefix = "repos/" + delivery.OWN_REPOSITORY + "/git/"
+        self.api = Mock(spec=delivery.GitHubApi)
+        self.api.releases.side_effect = {delivery.OWN_REPOSITORY: [self.own],
+                                        delivery.UPSTREAM_REPOSITORY: [self.stable]}.__getitem__
+        self.api.resolve_tag.side_effect = lambda repo, tag: self.refs[repo, tag]
+        self.api.request.side_effect = {prefix + "ref/heads/main": self.main,
+                                        prefix + "commits/" + self.source: self.commit}.__getitem__
+
+    def test_cli_skips_exact_successor_without_build_or_publication(self):
+        out = self.home / "decision.json"
+        with patch.object(delivery, "os", wraps=delivery.os, environ=self.env), \
+                patch.object(delivery, "GitHubApi", return_value=self.api), \
+                patch.object(delivery.sys, "stdout"):
+            self.assertEqual(delivery.main(["detect", "--root", str(self.root), "--output", str(out)]), 0)
+        plan = delivery.read_json(out)
+        self.assertEqual((plan["reason"], plan["build"], plan["rebuild"], plan["sourceCommit"], plan["version"]),
+                         ("published-while-queued", False, False, self.source, "1.6.0.1"))
+        self.assertNotIn("conflictKey", plan)
+        self.assertEqual((self.api.resolve_tag.call_count, self.api.request.call_count), (2, 2))
+
+    def test_older_sources_still_fail_outside_the_first_matching_schedule(self):
+        for override in ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, {"GITHUB_RUN_ATTEMPT": "2"},
+                         {"GITHUB_REPOSITORY": "Elsewhere/Fork"}, {"GITHUB_SHA": self.source},
+                         {"GITHUB_REF": "refs/heads/codex/trial"}):
+            with self.subTest(override=override), self.assertRaisesRegex(delivery.DeliveryError, "newer"):
+                delivery.detect(self.root, self.api, env={**self.env, **override})
+        with self.assertRaisesRegex(delivery.DeliveryError, "newer"):
+            delivery.detect(self.root, self.api)
+        self.api.request.assert_not_called()
+        self.api.resolve_tag.assert_not_called()
+
+    def test_changed_tag_branch_or_parents_cannot_explain_an_older_checkout(self):
+        for target, key in ((self.main["object"], "sha"), (self.commit, "sha"),
+                            (self.commit["parents"][0], "sha"), (self.commit["parents"][1], "sha"),
+                            *((self.refs, tag) for tag in self.refs)):
+            with self.subTest(key=key), patch.dict(target, {key: "d" * 40}), \
+                    self.assertRaisesRegex(delivery.DeliveryError, "newer"):
+                delivery.detect(self.root, self.api, env=self.env)
+        with patch.dict(self.stable, self.release("1.6.1")), self.assertRaisesRegex(delivery.DeliveryError, "newer"):
+            delivery.detect(self.root, self.api, env=self.env)
+
+    def test_no_bypass_if_readback_fails(self):
+        self.api.request.side_effect = delivery.DeliveryError("read failed")
+        with self.assertRaisesRegex(delivery.DeliveryError, "read failed"):
+            delivery.detect(self.root, self.api, env=self.env)
 
 
 class TransientReadTests(unittest.TestCase):

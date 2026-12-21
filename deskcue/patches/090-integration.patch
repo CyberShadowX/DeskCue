@@ -606,6 +606,146 @@ index b40b8e70a50b465d330b4db478490abadf3a29bc..8d8a8ccbb4df5e2b2f3ba37202a747dc
      }
  
      [Fact]
+diff --git a/tests/DeskCue.Tests/PlatformLibraryImportZeroCopyContractTests.cs b/tests/DeskCue.Tests/PlatformLibraryImportZeroCopyContractTests.cs
+index c2ae4acd94379b9867d68cfff583d6cf6635155f..ca846622d902fff24ae2dba4984e656b2ad6e708 100644
+--- a/tests/DeskCue.Tests/PlatformLibraryImportZeroCopyContractTests.cs
++++ b/tests/DeskCue.Tests/PlatformLibraryImportZeroCopyContractTests.cs
+@@ -3,7 +3,9 @@ using System.CodeDom.Compiler;
+ using System.Linq;
+ using System.Reflection;
+ using System.Runtime.CompilerServices;
++using System.Runtime.ExceptionServices;
+ using System.Runtime.InteropServices;
++using System.Threading;
+ using DeskCue.Platform;
+ using DeskCue.Services;
+ using Xunit;
+@@ -93,6 +95,28 @@ public sealed class PlatformLibraryImportZeroCopyContractTests
+ 
+     [Fact]
+     public void HotPathPlatformOperations_AllocateZeroManagedHeapBytes()
++    {
++        // Count only work on a fresh MTA thread, without the test runner's
++        // execution context or callbacks from earlier uses of its worker.
++        ExceptionDispatchInfo? failure = null;
++        var worker = new Thread(() =>
++        {
++            try
++            {
++                VerifyHotPathAllocations();
++            }
++            catch (Exception error)
++            {
++                failure = ExceptionDispatchInfo.Capture(error);
++            }
++        }) { IsBackground = true, Name = "DeskCue zero-allocation contract" };
++        worker.SetApartmentState(ApartmentState.MTA);
++        worker.UnsafeStart();
++        Assert.True(worker.Join(TimeSpan.FromMinutes(1)), "Platform allocation probe timed out.");
++        failure?.Throw();
++    }
++
++    private static void VerifyHotPathAllocations()
+     {
+         IntPtr desktopHwnd = Win32Helper.GetDesktopWindow();
+         Assert.NotEqual(IntPtr.Zero, desktopHwnd);
+@@ -131,42 +155,21 @@ public sealed class PlatformLibraryImportZeroCopyContractTests
+                 Assert.True(warmWs > 0 && warmPriv > 0);
+             }
+ 
+-            long before = GC.GetAllocatedBytesForCurrentThread();
+-            int totalClassChars = 0;
+-            int iconIndexSum = 0;
+-            long memoryBytesSum = 0;
+-
+-            for (int i = 0; i < 200; i++)
++            // Warm the same compiled loop that we measure. Both samples
++            // must pass independently. No retries or allocation allowance.
++            _ = ExercisePlatformBatch(desktopHwnd, posPtr, 64);
++            for (int sample = 0; sample < 2; sample++)
+             {
+-                if (Win32Helper.TryReadWindowPos(posPtr, out Win32Helper.WINDOWPOS readPos))
+-                {
+-                    Win32Helper.SuppressWindowPosZOrder(posPtr, readPos);
+-                }
+-
+-                totalClassChars += Win32Helper.GetClassName(desktopHwnd, classSpan);
+-                _ = ClipboardPlatformInterop.IsEligibleExternalPasteTarget(desktopHwnd);
++                long before = GC.GetAllocatedBytesForCurrentThread();
++                var result = ExercisePlatformBatch(desktopHwnd, posPtr, 200);
++                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+ 
+-                var shInfo = new ShellIconNativeMethods.SHFILEINFO();
+-                _ = ShellIconNativeMethods.SHGetFileInfo(
+-                    ".txt",
+-                    0x80,
+-                    ref shInfo,
+-                    ShellIconNativeMethods.ShFileInfoSize,
+-                    ShellIconNativeMethods.SHGFI_SYSICONINDEX | ShellIconNativeMethods.SHGFI_USEFILEATTRIBUTES);
+-                iconIndexSum += shInfo.iIcon;
+-
+-                if (Win32Helper.TryGetCurrentProcessMemoryBytes(out long wsBytes, out long privBytes))
+-                {
+-                    memoryBytesSum += wsBytes + privBytes;
+-                }
++                Assert.True(result.ClassChars > 0);
++                Assert.NotEqual(-1, result.IconIndexSum);
++                Assert.True(result.MemoryBytes > 0);
++                Assert.Equal(0, allocated);
+             }
+ 
+-            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+-
+-            Assert.True(totalClassChars > 0);
+-            Assert.NotEqual(-1, iconIndexSum);
+-            Assert.True(memoryBytesSum > 0);
+-            Assert.Equal(0, allocated);
+             Assert.True(Win32Helper.TryReadWindowPos(posPtr, out Win32Helper.WINDOWPOS finalPos));
+             Assert.NotEqual(0u, finalPos.flags & Win32Helper.SWP_NOZORDER);
+         }
+@@ -176,6 +179,42 @@ public sealed class PlatformLibraryImportZeroCopyContractTests
+         }
+     }
+ 
++    [MethodImpl(MethodImplOptions.NoInlining)]
++    private static (int ClassChars, int IconIndexSum, long MemoryBytes) ExercisePlatformBatch(
++        IntPtr desktopHwnd, IntPtr posPtr, int count)
++    {
++        Span<char> classSpan = stackalloc char[128];
++        int totalClassChars = 0;
++        int iconIndexSum = 0;
++        long memoryBytesSum = 0;
++
++        for (int i = 0; i < count; i++)
++        {
++            if (Win32Helper.TryReadWindowPos(posPtr, out Win32Helper.WINDOWPOS readPos))
++            {
++                Win32Helper.SuppressWindowPosZOrder(posPtr, readPos);
++            }
++
++            totalClassChars += Win32Helper.GetClassName(desktopHwnd, classSpan);
++            _ = ClipboardPlatformInterop.IsEligibleExternalPasteTarget(desktopHwnd);
++
++            var shInfo = new ShellIconNativeMethods.SHFILEINFO();
++            _ = ShellIconNativeMethods.SHGetFileInfo(
++                ".txt",
++                0x80,
++                ref shInfo,
++                ShellIconNativeMethods.ShFileInfoSize,
++                ShellIconNativeMethods.SHGFI_SYSICONINDEX | ShellIconNativeMethods.SHGFI_USEFILEATTRIBUTES);
++            iconIndexSum += shInfo.iIcon;
++
++            if (Win32Helper.TryGetCurrentProcessMemoryBytes(out long wsBytes, out long privBytes))
++            {
++                memoryBytesSum += wsBytes + privBytes;
++            }
++        }
++        return (totalClassChars, iconIndexSum, memoryBytesSum);
++    }
++
+     [Fact]
+     public void StoreAndDirectPackageIdentityProbe_WorksAcrossWin10Win11AndChannels()
+     {
 diff --git a/tests/DeskCue.Tests/SearchRedesignAndEnhancementsTests.cs b/tests/DeskCue.Tests/SearchRedesignAndEnhancementsTests.cs
 index ac0a29e15e9fd7bbb0377ef61ee96222d485d17e..a366a599ab838daea10243da4f53caedf68144a0 100644
 --- a/tests/DeskCue.Tests/SearchRedesignAndEnhancementsTests.cs

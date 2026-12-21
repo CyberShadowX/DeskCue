@@ -3,7 +3,9 @@ using System.CodeDom.Compiler;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using DeskCue.Platform;
 using DeskCue.Services;
 using Xunit;
@@ -94,6 +96,28 @@ public sealed class PlatformLibraryImportZeroCopyContractTests
     [Fact]
     public void HotPathPlatformOperations_AllocateZeroManagedHeapBytes()
     {
+        // Count only work on a fresh MTA thread, without the test runner's
+        // execution context or callbacks from earlier uses of its worker.
+        ExceptionDispatchInfo? failure = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                VerifyHotPathAllocations();
+            }
+            catch (Exception error)
+            {
+                failure = ExceptionDispatchInfo.Capture(error);
+            }
+        }) { IsBackground = true, Name = "DeskCue zero-allocation contract" };
+        worker.SetApartmentState(ApartmentState.MTA);
+        worker.UnsafeStart();
+        Assert.True(worker.Join(TimeSpan.FromMinutes(1)), "Platform allocation probe timed out.");
+        failure?.Throw();
+    }
+
+    private static void VerifyHotPathAllocations()
+    {
         IntPtr desktopHwnd = Win32Helper.GetDesktopWindow();
         Assert.NotEqual(IntPtr.Zero, desktopHwnd);
 
@@ -131,42 +155,21 @@ public sealed class PlatformLibraryImportZeroCopyContractTests
                 Assert.True(warmWs > 0 && warmPriv > 0);
             }
 
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            int totalClassChars = 0;
-            int iconIndexSum = 0;
-            long memoryBytesSum = 0;
-
-            for (int i = 0; i < 200; i++)
+            // Warm the same compiled loop that we measure. Both samples
+            // must pass independently. No retries or allocation allowance.
+            _ = ExercisePlatformBatch(desktopHwnd, posPtr, 64);
+            for (int sample = 0; sample < 2; sample++)
             {
-                if (Win32Helper.TryReadWindowPos(posPtr, out Win32Helper.WINDOWPOS readPos))
-                {
-                    Win32Helper.SuppressWindowPosZOrder(posPtr, readPos);
-                }
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var result = ExercisePlatformBatch(desktopHwnd, posPtr, 200);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
-                totalClassChars += Win32Helper.GetClassName(desktopHwnd, classSpan);
-                _ = ClipboardPlatformInterop.IsEligibleExternalPasteTarget(desktopHwnd);
-
-                var shInfo = new ShellIconNativeMethods.SHFILEINFO();
-                _ = ShellIconNativeMethods.SHGetFileInfo(
-                    ".txt",
-                    0x80,
-                    ref shInfo,
-                    ShellIconNativeMethods.ShFileInfoSize,
-                    ShellIconNativeMethods.SHGFI_SYSICONINDEX | ShellIconNativeMethods.SHGFI_USEFILEATTRIBUTES);
-                iconIndexSum += shInfo.iIcon;
-
-                if (Win32Helper.TryGetCurrentProcessMemoryBytes(out long wsBytes, out long privBytes))
-                {
-                    memoryBytesSum += wsBytes + privBytes;
-                }
+                Assert.True(result.ClassChars > 0);
+                Assert.NotEqual(-1, result.IconIndexSum);
+                Assert.True(result.MemoryBytes > 0);
+                Assert.Equal(0, allocated);
             }
 
-            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
-            Assert.True(totalClassChars > 0);
-            Assert.NotEqual(-1, iconIndexSum);
-            Assert.True(memoryBytesSum > 0);
-            Assert.Equal(0, allocated);
             Assert.True(Win32Helper.TryReadWindowPos(posPtr, out Win32Helper.WINDOWPOS finalPos));
             Assert.NotEqual(0u, finalPos.flags & Win32Helper.SWP_NOZORDER);
         }
@@ -174,6 +177,42 @@ public sealed class PlatformLibraryImportZeroCopyContractTests
         {
             Marshal.FreeHGlobal(posPtr);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (int ClassChars, int IconIndexSum, long MemoryBytes) ExercisePlatformBatch(
+        IntPtr desktopHwnd, IntPtr posPtr, int count)
+    {
+        Span<char> classSpan = stackalloc char[128];
+        int totalClassChars = 0;
+        int iconIndexSum = 0;
+        long memoryBytesSum = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (Win32Helper.TryReadWindowPos(posPtr, out Win32Helper.WINDOWPOS readPos))
+            {
+                Win32Helper.SuppressWindowPosZOrder(posPtr, readPos);
+            }
+
+            totalClassChars += Win32Helper.GetClassName(desktopHwnd, classSpan);
+            _ = ClipboardPlatformInterop.IsEligibleExternalPasteTarget(desktopHwnd);
+
+            var shInfo = new ShellIconNativeMethods.SHFILEINFO();
+            _ = ShellIconNativeMethods.SHGetFileInfo(
+                ".txt",
+                0x80,
+                ref shInfo,
+                ShellIconNativeMethods.ShFileInfoSize,
+                ShellIconNativeMethods.SHGFI_SYSICONINDEX | ShellIconNativeMethods.SHGFI_USEFILEATTRIBUTES);
+            iconIndexSum += shInfo.iIcon;
+
+            if (Win32Helper.TryGetCurrentProcessMemoryBytes(out long wsBytes, out long privBytes))
+            {
+                memoryBytesSum += wsBytes + privBytes;
+            }
+        }
+        return (totalClassChars, iconIndexSum, memoryBytesSum);
     }
 
     [Fact]

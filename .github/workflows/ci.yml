@@ -58,7 +58,8 @@ jobs:
         run: dotnet build .\src\DeskCue\DeskCue.csproj --configuration Release --no-restore -p:Platform=x64 -p:RuntimeIdentifier=win-x64 -v:minimal
 
       - name: Test
-        timeout-minutes: 10
+        # This step also compiles the test host. Keep the five-minute per-test hang detector below.
+        timeout-minutes: 20
         run: dotnet test .\tests\DeskCue.Tests\DeskCue.Tests.csproj --configuration Release --no-restore -p:Platform=x64 -p:RuntimeIdentifier=win-x64 -p:WindowsAppSdkBootstrapInitialize=false --blame-hang --blame-hang-timeout 5m --logger "trx;LogFileName=test-results.trx" -v:minimal
 
       - name: Upload test results
