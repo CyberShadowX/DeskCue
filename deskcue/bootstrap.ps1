@@ -120,6 +120,36 @@ function Write-DeskCueBootstrapJson {
     }
 }
 
+function Move-DeskCueBootstrapDirectory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$From,
+          [Parameter(Mandatory)][string]$To, [Parameter(Mandatory)][scriptblock]$MoveOperation)
+
+    # Windows can retain a handle briefly after the staged tool probe exits.
+    # Retry just the rename under the bootstrap lock, never the installer.
+    $delays = @(100, 200, 400, 800, 1600, 2000, 2000)
+    for ($attempt = 0; ; $attempt++) {
+        Assert-DeskCueLocalPath -Root $Root -Path $From
+        Assert-DeskCueLocalPath -Root $Root -Path $To
+        if (-not (Test-Path -LiteralPath $From -PathType Container) -or (Test-Path -LiteralPath $To)) {
+            throw 'Bootstrap move requires an existing source directory and an absent destination.'
+        }
+        try {
+            & $MoveOperation $From $To
+            return
+        }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+            if ($attempt -ge $delays.Count -or
+                ($cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]) -or
+                $cause.HResult -notin @(0x80070005, 0x80070020, 0x80070021)) { throw }
+            Write-Verbose "Bootstrap directory move blocked; retrying in $($delays[$attempt]) ms."
+            Start-Sleep -Milliseconds $delays[$attempt]
+        }
+    }
+}
+
 function Move-DeskCueBootstrapDirectories {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Root,
@@ -147,13 +177,11 @@ function Move-DeskCueBootstrapDirectories {
             }
             $states.Add($state)
             Assert-DeskCueLocalPath -Root $Root -Path $state.Active
-            Assert-DeskCueLocalPath -Root $Root -Path $state.Previous
             if (Test-Path -LiteralPath $state.Active -PathType Container) {
-                & $MoveOperation $state.Active $state.Previous
+                Move-DeskCueBootstrapDirectory -Root $Root -From $state.Active -To $state.Previous -MoveOperation $MoveOperation
                 $state.Saved = $true
             }
-            Assert-DeskCueLocalPath -Root $Root -Path $state.Candidate
-            & $MoveOperation $state.Candidate $state.Active
+            Move-DeskCueBootstrapDirectory -Root $Root -From $state.Candidate -To $state.Active -MoveOperation $MoveOperation
             $state.Promoted = $true
         }
     }
@@ -162,14 +190,10 @@ function Move-DeskCueBootstrapDirectories {
         for ($index = $states.Count - 1; $index -ge 0; $index--) {
             $state = $states[$index]
             if ($state.Promoted) {
-                Assert-DeskCueLocalPath -Root $Root -Path $state.Active
-                Assert-DeskCueLocalPath -Root $Root -Path $state.Candidate
-                & $MoveOperation $state.Active $state.Candidate
+                Move-DeskCueBootstrapDirectory -Root $Root -From $state.Active -To $state.Candidate -MoveOperation $MoveOperation
             }
             if ($state.Saved) {
-                Assert-DeskCueLocalPath -Root $Root -Path $state.Previous
-                Assert-DeskCueLocalPath -Root $Root -Path $state.Active
-                & $MoveOperation $state.Previous $state.Active
+                Move-DeskCueBootstrapDirectory -Root $Root -From $state.Previous -To $state.Active -MoveOperation $MoveOperation
             }
         }
         throw $failure

@@ -171,6 +171,87 @@ $restored=$true; foreach($name in $names){if([Environment]::GetEnvironmentVariab
 """)
         self.assertEqual(value, {"failed": True, "download": 1, "executed": 0, "observed": True, "restored": True})
 
+    @unittest.skipUnless(ROOT.drive, "requires Windows directory sharing semantics")
+    def test_inno_promotion_recovers_after_a_real_file_handle_is_released(self):
+        value = self.invoke("""
+$root=$context.ToolRoot; $active=Join-Path $root 'inno'; $stage=Join-Path $root 'tmp/inno'
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$exe=Join-Path $stage 'ISCC.exe'; [IO.File]::WriteAllText($exe,'fixture')
+$script:moves=0
+$move={
+    param($From,$To)
+    $script:moves++
+    if($script:moves -eq 1){
+        $held=[IO.File]::Open($exe,'Open','Read','Read')
+        try { [IO.Directory]::Move($From,$To) } finally { $held.Dispose() }
+    } else { [IO.Directory]::Move($From,$To) }
+}
+Move-DeskCueBootstrapDirectories -Root $root -Directories @{ $active=$stage } -MoveOperation $move
+@{moves=$script:moves;file=[IO.File]::ReadAllText((Join-Path $active 'ISCC.exe'));stage=(Test-Path $stage)} | ConvertTo-Json -Compress
+""")
+        self.assertEqual(value, {"moves": 2, "file": "fixture", "stage": False})
+
+    def test_bounded_retry_handles_backup_promotion_and_rollback_without_losing_previous_tools(self):
+        value = self.invoke("""
+$root=$context.ToolRoot; $active=Join-Path $root 'inno'; $stage=Join-Path $root 'tmp/inno'
+New-Item -ItemType Directory -Path $active,$stage -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $active 'tool'),'old')
+[IO.File]::WriteAllText((Join-Path $stage 'tool'),'new')
+$script:backup=0; $script:promote=0; $script:restore=0; $script:waits=@()
+function Start-Sleep { param([int]$Milliseconds) $script:waits+=$Milliseconds }
+$move={
+    param($From,$To)
+    if($From -eq $active){
+        $script:backup++
+        if($script:backup -eq 1){throw [IO.IOException]::new('sharing violation',0x80070020)}
+    } elseif($From -eq $stage) {
+        $script:promote++
+        throw [UnauthorizedAccessException]::new('persistent denial')
+    } else {
+        $script:restore++
+        if($script:restore -eq 1){throw [IO.IOException]::new('lock violation',0x80070021)}
+    }
+    [IO.Directory]::Move($From,$To)
+}
+$failure=''
+try { Move-DeskCueBootstrapDirectories -Root $root -Directories @{ $active=$stage } -MoveOperation $move }
+catch { $failure=$_.Exception.GetBaseException().Message }
+@{backup=$script:backup;promote=$script:promote;restore=$script:restore;waits=$script:waits;failure=$failure
+  active=[IO.File]::ReadAllText((Join-Path $active 'tool'));stage=[IO.File]::ReadAllText((Join-Path $stage 'tool'))} | ConvertTo-Json -Compress
+""")
+        self.assertEqual(value, {"backup": 2, "promote": 8, "restore": 2, "failure": "persistent denial",
+                                 "active": "old", "stage": "new",
+                                 "waits": [100, 100, 200, 400, 800, 1600, 2000, 2000, 100]})
+
+    def test_non_lock_io_error_is_never_retried(self):
+        value = self.invoke("""
+$root=$context.ToolRoot; $active=Join-Path $root 'inno'; $stage=Join-Path $root 'tmp/inno'
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$script:moves=0; $failure=''
+$move={param($From,$To); $script:moves++; throw [IO.IOException]::new('disk full',0x80070070)}
+try { Move-DeskCueBootstrapDirectories -Root $root -Directories @{ $active=$stage } -MoveOperation $move }
+catch { $failure=$_.Exception.GetBaseException().Message }
+@{moves=$script:moves;failure=$failure;active=(Test-Path $active);stage=(Test-Path $stage)} | ConvertTo-Json -Compress
+""")
+        self.assertEqual(value, {"moves": 1, "failure": "disk full", "active": False, "stage": True})
+
+    def test_retry_rechecks_destination_before_attempting_to_move_again(self):
+        value = self.invoke("""
+$root=$context.ToolRoot; $active=Join-Path $root 'inno'; $stage=Join-Path $root 'tmp/inno'
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$script:moves=0; $failed=$false
+function Start-Sleep {
+    param([int]$Milliseconds)
+    New-Item -ItemType Directory -Path $active | Out-Null
+    [IO.File]::WriteAllText((Join-Path $active 'tool'),'unrelated')
+}
+$move={param($From,$To); $script:moves++; throw [IO.IOException]::new('access denied',0x80070005)}
+try { Move-DeskCueBootstrapDirectories -Root $root -Directories @{ $active=$stage } -MoveOperation $move }
+catch { $failed=$true }
+@{moves=$script:moves;failed=$failed;active=[IO.File]::ReadAllText((Join-Path $active 'tool'));stage=(Test-Path $stage)} | ConvertTo-Json -Compress
+""")
+        self.assertEqual(value, {"moves": 1, "failed": True, "active": "unrelated", "stage": True})
+
     def test_directory_promotion_failure_rolls_back_both_active_directories(self):
         value = self.invoke("""
 $root=$context.ToolRoot; $dirs=[ordered]@{}
