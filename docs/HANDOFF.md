@@ -1,5 +1,57 @@
 # DeskCue migration handoff
 
+## 2026-12-22 · DeskCue 1.6.4.7
+
+### Source and compatibility
+
+The [scheduled run](https://github.com/CyberShadowX/DeskCue/actions/runs/50832189471) stopped before building. The former 164-file patch conflicted with DeskBox v1.6.4 in seven files covering startup, elevation checks, drag and drop permissions, shortcuts and uninstall. The [adopted source](https://github.com/CyberShadowX/DeskCue/commit/b74c2f1075c2803439d6acdb5fd8fef2287b8cba) has tree `1cc60dee313b78c616e5d4fe0bf843f72bd41602`. Its two parents are the [reviewed fork](https://github.com/CyberShadowX/DeskCue/commit/9c12398251527c7aea8776e15fd8103d0af6a924) and [DeskBox v1.6.4](https://github.com/Tianyu199509/DeskBox/commit/e423a7fbb60fa9d6a17d4b5067e5a7699540542b).
+
+| Source record | SHA-256 |
+| --- | --- |
+| Fork manifest | `11d799c1dc2c05bfb0b6c6512829d12ddcd87d1ab40af63118008597723bba36` |
+| Replayed product tree | `dca8574c248d346682f3bd5a519710b36d5f7bdf05d6ba79caf294e4d0f55aef` |
+| Source `deskcue/provenance.json` | `80633dc2623ac3f49f7c7adcebdabf33f6a192febfcc9242ec5338e838e74e47` |
+
+DeskCue keeps its application and data identities, MyDockFinder menu, startup permission checks, long shortcut handling, adaptive Todo height and two-line note previews with click editing. The installer retires obsolete extensions and preserves shared file associations. Concurrent settings and background checks for the same version share a result. A later check refreshes the feed. Cancellation, failed reads and invalid packages leave the installed application in place.
+
+### Automated updates
+
+Nine feature patches cover 136 shared files. The fork manifest also tracks 19 fork-owned files and 225 translation overrides across 14 locales. Preparation reconstructs the recorded baseline, verifies the inputs and outputs, and merges independent changes using their common ancestor. The release job checks both build receipts, the source and the effective Git push destination.
+
+A confirmed overlap stops the first scheduled run with the module and path. Later scheduled checks report `awaiting-fork-review` and link to the failure while a verified marker covers the same fork commit, upstream commit, ref and version. An expired or unreadable marker, changed inputs, a manual run or a retry triggers fresh checks. A queued schedule can recognize an intervening release only when main, both tags, provenance and the two ordered commit parents agree. Transient API reads have bounded retries. Failed integrity checks, tools and tests still stop delivery.
+
+Local Git fixtures simulated two successive updates with adjacent edits and reordered translations. An overlapping edit to `App.xaml.cs` stopped at `030-startup.patch` without creating a candidate bundle. Simulated schedules verified conflict handling and queue behavior. A simulated API interruption after the x64 upload resumed from the original frozen delivery using the rehearsal packages, preserving all nine files without a rebuild.
+
+### Verification and release
+
+An [earlier run](https://github.com/CyberShadowX/DeskCue/actions/runs/50914153876) passed on ARM64. One x64 Win32 allocation test recorded 7,656 bytes and stopped publication. The report did not identify the allocation source. The revised probe warms the measured loop on a fresh MTA thread and requires zero bytes in each of two 200-iteration samples. It passed 1,080 invocations against the final Release test assembly. Injecting a managed allocation into either sample failed all 18 negative controls. The CI test step now allows 20 minutes and retains its five-minute hang detector.
+
+A [subsequent ARM64 rehearsal](https://github.com/CyberShadowX/DeskCue/actions/runs/50928498266) recorded 141 submissions against the expected range of 142–144 on the simulated 144 Hz display. The driver measured work in real time while the frames followed an injected clock. Adding a 12 ms stall to the first simulated commit reproduced the failure. Frame arrival, elapsed work and pacing now use the same time source. Production still uses the system stopwatch. Idle and overloaded clock tests cover both paths. The final assembly passed 720 checks across these scenarios, including 360 with the added stall. The original 60 Hz and 144 Hz acceptance ranges are unchanged.
+
+An earlier local run stopped when Windows denied a temporary widget directory rename. The same test passed 1,000 isolated invocations, including 500 in the original temporary root. A held file handle reproduced the error on a fixture. The original cause remains unconfirmed. All 42 related tests and the clean rebuild passed with no changes to staging or test selection.
+
+An [ARM64 tool setup failure](https://github.com/CyberShadowX/DeskCue/actions/runs/50950790761) occurred when Windows denied the rename of a staged Inno Setup directory. A held handle reproduced this error locally. The specific process on the hosted runner is unknown. The bootstrapper now retries only access-denied and sharing or lock violations during a directory move. It rechecks both paths before each attempt and schedules up to seven delays totaling 7.1 seconds per move. The same policy covers backup and rollback. Offline tests and an isolated installation of the verified portable Inno Setup 6.7.3 compiler confirmed recovery after a transient lock, restoration of the previous installation under a persistent source lock and immediate failure on unrelated I/O errors. The compiler passed a no-output compilation probe.
+
+Local x64 run `r-e3f9168c98f646a8` passed 10,769 application tests and 226 delivery tests. All 480 runtime files matched their hashes. The independent local installer SHA-256 was `7d15d5613dbe4069dd8acfdb3553f932918594792a3322141cf60733c4be9d8f`. All 149 Rust tests passed, including the optional Windows Shell query. The staged Native AOT executable listed 27 MCP tools. Four additional transport tests sent 154 requests through six cleanly exiting processes. They exercised 18 Todo and note tools with isolated records, attachments and restarts.
+
+An [older scheduled run](https://github.com/CyberShadowX/DeskCue/actions/runs/50936280987) was cancelled before it could publish the superseded candidate. The schedule remains enabled. The [branch rehearsal](https://github.com/CyberShadowX/DeskCue/actions/runs/50956183488) reproduced the exact source commit and tree and built both native installers. [Main CI](https://github.com/CyberShadowX/DeskCue/actions/runs/50964620935) passed 10,497 tests on the management commit and skipped three opt-in live-model benchmarks. [Main delivery](https://github.com/CyberShadowX/DeskCue/actions/runs/50966909086) published [v1.6.4.7](https://github.com/CyberShadowX/DeskCue/releases/tag/v1.6.4.7) at 2026-12-22T04:42:10Z. The preliminary source job skips one SDK-dependent check when it lacks the pinned SDK. Each native packaging job runs that check. The x64 and ARM64 package receipts each record 10,995 passed, zero skipped and zero failed.
+
+| Public file | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `DeskCue_Setup_1.6.4.7_x64.exe` | 42,207,399 | `d418a2205ba02897db18b9fbd1c433a8e57f0b300971c29f988133b96738b6a0` |
+| `DeskCue_Setup_1.6.4.7_arm64.exe` | 40,848,363 | `098194e82ad20dfe141d48e1eebe14e929607a6b7a8cb067c880186d571f81f2` |
+| `DeskCue_Source_1.6.4.7.bundle` | 180,118,856 | `4c5e41489a3b0dfa71b36499cd14373c9359a29200b6febaf3aad4c8f35e8990` |
+| `DeskCue_Delivery_1.6.4.7.zip` | 263,181,913 | `6d890adf439fcb5ee4d1d06e4d68d9c193f2ac32b7adb332b2e7da2c27278af0` |
+| `stable.json` | 3,208 | `196875fde3f94663547a2ed3360925376a94904f580d8ddde3c10331c0eee44c` |
+| `provenance.json` | 1,609 | `f807c9b05d238609a9f19402c05c6eaf09d61cc1899876d2d0ef3c77bd2f540c` |
+| `SHA256SUMS.txt` | 658 | `b8bb9f0defbae72952a7c8df697cdcbe5f6264525b563ff2098ddeca1b6b9140` |
+| `DeskCue_Setup_1.6.4.7_x64.exe.sha256` | 96 | `8889c4d8b2a0b71440e91d5c95a5ca4d8d0929e6dc50b0774386e3098bb40d25` |
+| `DeskCue_Setup_1.6.4.7_arm64.exe.sha256` | 98 | `3738d512817dd27d5d3ad4ef622a925458941afc27f7874aa872a34a548239ad` |
+
+All nine downloaded files matched GitHub sizes and digests. Restoring the original archive reproduced the other eight files byte for byte. Repacking on Windows changed only the nine ZIP fields identifying the creator operating system. The 1.6.3.7 and 1.6.4.7 update services ran in isolated x64 processes against the public feed. The older client detected and downloaded 1.6.4.7. The new client reported itself current. Both architecture selectors matched their published packages. The application and the standalone updater rejected incorrect hashes, lengths and the independently built installer. A simulated stale schedule using live GitHub metadata recognized the published version. A stale manual run still failed its rollback check. Independent reviews of the application, release scripts and pre-publication evidence passed after corrections.
+
+No DeskCue installer ran on the user's machine. These checks exclude interactive upgrades, reboots, live notifications and physical ARM64 GUI testing. Existing XAML and xUnit analyzer warnings remain. The direct installers are unsigned. Protected UIAccess shortcuts and Explorer context menu integration remain unavailable.
+
 ## 2026-12-19 · DeskCue 1.6.3.7
 
 ### Source and compatibility
