@@ -227,6 +227,36 @@ index 648678e550e3e39b299321350be58abc041afb27..a7e72bcb6419e3a5fd36bcd77638058e
  
      private static TaskbarEdge GetNearestTaskbarEdge(
          Win32Helper.RECT iconRect,
+diff --git a/src/DeskCue/Services/WidgetTrayBatchAnimationDriver.cs b/src/DeskCue/Services/WidgetTrayBatchAnimationDriver.cs
+index c83430b000d2e29b0dd26d896efea35ecabcdd61..4bde8f74eeffa58f6e9fead546908c287576f4be 100644
+--- a/src/DeskCue/Services/WidgetTrayBatchAnimationDriver.cs
++++ b/src/DeskCue/Services/WidgetTrayBatchAnimationDriver.cs
+@@ -467,9 +467,9 @@ public sealed class WidgetTrayBatchAnimationDriver
+ 
+     private bool MoveEntriesFrame(double nowMs, bool finalFrame, long timestamp)
+     {
+-        long started = Stopwatch.GetTimestamp();
++        long started = _getTimestamp();
+         bool committed = MoveEntriesFrameCore(nowMs, finalFrame, timestamp);
+-        double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
++        double elapsedMs = Stopwatch.GetElapsedTime(started, _getTimestamp()).TotalMilliseconds;
+         if (elapsedMs >= 8)
+         {
+             string details = $"count={_entries.Count} elapsedMs={elapsedMs:F1}";
+@@ -520,9 +520,11 @@ public sealed class WidgetTrayBatchAnimationDriver
+             return true;
+         }
+ 
+-        long started = Stopwatch.GetTimestamp();
++        // Measure work on the same clock as frame arrival. Mixing clocks
++        // makes host scheduling stalls look like simulated commit overload.
++        long started = _getTimestamp();
+         bool[] results = _commitPositions(moves);
+-        double workMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
++        double workMs = Stopwatch.GetElapsedTime(started, _getTimestamp()).TotalMilliseconds;
+         bool allCommitted = true;
+         for (int i = 0; i < results.Length; i++)
+         {
 diff --git a/src/DeskCue/Views/TrayContextMenuWindow.cs b/src/DeskCue/Views/TrayContextMenuWindow.cs
 index 17820077d00e289d54df66ee9ef0c9b700044859..bd7bf863c7f4b8548271289534754345d20a5cf3 100644
 --- a/src/DeskCue/Views/TrayContextMenuWindow.cs
@@ -410,3 +440,52 @@ index 973f4964e9d6f9de73d2296c525c2bb6485685ab..93faf2e3301499269626b3a4c2fd4ebf
      [Fact]
      public void DeterministicIconGuid_IsCaseInsensitivePerExecutableAndDistinctAcrossPaths()
      {
+diff --git a/tests/DeskCue.Tests/WidgetTrayAdaptiveMotionTests.cs b/tests/DeskCue.Tests/WidgetTrayAdaptiveMotionTests.cs
+index a6f1109df51fad03748889806acb2ce84bf19881..de42cb3fbbef55deb2a726966481508007079b4f 100644
+--- a/tests/DeskCue.Tests/WidgetTrayAdaptiveMotionTests.cs
++++ b/tests/DeskCue.Tests/WidgetTrayAdaptiveMotionTests.cs
+@@ -339,6 +339,28 @@ public sealed class WidgetTrayAdaptiveMotionTests
+         run.Driver.Cancel();
+     }
+ 
++    [Theory]
++    [InlineData(0, 4)]
++    [InlineData(6.5, 3)]
++    public void BatchCadence_UsesCommitCostFromTheFrameClock(double commitMilliseconds, int expectedMoves)
++    {
++        var run = new FakeAnimationRun { CommitMilliseconds = commitMilliseconds };
++        run.Budgets[new IntPtr(1)] = 1000d / 144;
++        run.Driver.Start([Entry(1, destination: 10000)],
++            2000, SettingsService.WidgetAnimationEasingNone, true, 0);
++
++        // After three expensive submissions the driver defers the fourth.
++        // Advance only the simulated clock, including time spent committing.
++        for (int tick = 0; tick <= 4; tick++)
++        {
++            run.Tick(tick * 7);
++        }
++        Assert.Equal(expectedMoves, run.CommittedPositions.Count);
++        run.Tick(35);
++        Assert.Equal(expectedMoves + 1, run.CommittedPositions.Count);
++        run.Driver.Cancel();
++    }
++
+     [Fact]
+     public void StationaryEntries_CompleteWithoutNativePositionCommits()
+     {
+@@ -430,6 +452,7 @@ public sealed class WidgetTrayAdaptiveMotionTests
+         private long _timestamp;
+         private Action? _callback;
+         public bool CommitSucceeds { get; init; } = true;
++        public double CommitMilliseconds { get; init; }
+         public bool RegistrationDisposed { get; private set; }
+         public Dictionary<IntPtr, double> Budgets { get; } = [];
+         public List<WidgetTrayWindowPosition[]> CommittedPositions { get; } = [];
+@@ -447,6 +470,7 @@ public sealed class WidgetTrayAdaptiveMotionTests
+                 positions =>
+                 {
+                     CommittedPositions.Add(positions.ToArray());
++                    _timestamp += Ticks(CommitMilliseconds);
+                     return Enumerable.Repeat(CommitSucceeds, positions.Count).ToArray();
+                 },
+                 () => _timestamp);

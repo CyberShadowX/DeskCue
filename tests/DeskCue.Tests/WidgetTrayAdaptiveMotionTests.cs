@@ -339,6 +339,28 @@ public sealed class WidgetTrayAdaptiveMotionTests
         run.Driver.Cancel();
     }
 
+    [Theory]
+    [InlineData(0, 4)]
+    [InlineData(6.5, 3)]
+    public void BatchCadence_UsesCommitCostFromTheFrameClock(double commitMilliseconds, int expectedMoves)
+    {
+        var run = new FakeAnimationRun { CommitMilliseconds = commitMilliseconds };
+        run.Budgets[new IntPtr(1)] = 1000d / 144;
+        run.Driver.Start([Entry(1, destination: 10000)],
+            2000, SettingsService.WidgetAnimationEasingNone, true, 0);
+
+        // After three expensive submissions the driver defers the fourth.
+        // Advance only the simulated clock, including time spent committing.
+        for (int tick = 0; tick <= 4; tick++)
+        {
+            run.Tick(tick * 7);
+        }
+        Assert.Equal(expectedMoves, run.CommittedPositions.Count);
+        run.Tick(35);
+        Assert.Equal(expectedMoves + 1, run.CommittedPositions.Count);
+        run.Driver.Cancel();
+    }
+
     [Fact]
     public void StationaryEntries_CompleteWithoutNativePositionCommits()
     {
@@ -430,6 +452,7 @@ public sealed class WidgetTrayAdaptiveMotionTests
         private long _timestamp;
         private Action? _callback;
         public bool CommitSucceeds { get; init; } = true;
+        public double CommitMilliseconds { get; init; }
         public bool RegistrationDisposed { get; private set; }
         public Dictionary<IntPtr, double> Budgets { get; } = [];
         public List<WidgetTrayWindowPosition[]> CommittedPositions { get; } = [];
@@ -447,6 +470,7 @@ public sealed class WidgetTrayAdaptiveMotionTests
                 positions =>
                 {
                     CommittedPositions.Add(positions.ToArray());
+                    _timestamp += Ticks(CommitMilliseconds);
                     return Enumerable.Repeat(CommitSucceeds, positions.Count).ToArray();
                 },
                 () => _timestamp);

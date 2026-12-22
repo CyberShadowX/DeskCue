@@ -467,9 +467,9 @@ public sealed class WidgetTrayBatchAnimationDriver
 
     private bool MoveEntriesFrame(double nowMs, bool finalFrame, long timestamp)
     {
-        long started = Stopwatch.GetTimestamp();
+        long started = _getTimestamp();
         bool committed = MoveEntriesFrameCore(nowMs, finalFrame, timestamp);
-        double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        double elapsedMs = Stopwatch.GetElapsedTime(started, _getTimestamp()).TotalMilliseconds;
         if (elapsedMs >= 8)
         {
             string details = $"count={_entries.Count} elapsedMs={elapsedMs:F1}";
@@ -520,9 +520,11 @@ public sealed class WidgetTrayBatchAnimationDriver
             return true;
         }
 
-        long started = Stopwatch.GetTimestamp();
+        // Measure work on the same clock as frame arrival. Mixing clocks
+        // makes host scheduling stalls look like simulated commit overload.
+        long started = _getTimestamp();
         bool[] results = _commitPositions(moves);
-        double workMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        double workMs = Stopwatch.GetElapsedTime(started, _getTimestamp()).TotalMilliseconds;
         bool allCommitted = true;
         for (int i = 0; i < results.Length; i++)
         {
