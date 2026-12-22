@@ -495,10 +495,10 @@ public static class DragDropPermissionService
     }
 
     /// <summary>
-    /// Stricter than Diagnose's NeedsRelaunch: the Explorer-parent relaunch
+    /// Stricter than Diagnose's NeedsRelaunch: the Explorer-hosted relaunch
     /// only produces an unelevated instance when Explorer itself runs
     /// unelevated (with UAC on). With UAC off — or an elevated Explorer —
-    /// the parent-process handover would spawn another elevated instance,
+    /// a shell handover would spawn another elevated instance,
     /// so the notice must explain instead of offering a restart.
     /// </summary>
     public static bool ComputeCanRelaunchUnelevated(bool isUacDisabled, bool? isExplorerElevated)
@@ -887,6 +887,7 @@ public static class DragDropPermissionService
     /// <c>shell:AppsFolder\&lt;AUMID&gt;</c> is used on Store builds).
     /// </summary>
     public static bool TryRelaunchAsExplorerUser(string additionalArguments = "") =>
+        ShellUnelevatedLaunch.CanRelaunchThroughDesktop(waitForShell: false, App.Log) &&
         TryRelaunchAsExplorerUser(AssessStartupElevation(), GetCurrentExePath(), additionalArguments,
             TryStartReplacementAtShellIntegrity);
 
@@ -915,19 +916,16 @@ public static class DragDropPermissionService
             // when Explorer is unelevated: launching the alias preserves package
             // identity AND passes command-line arguments cleanly, whereas
             // shell:AppsFolder\<AUMID> activation drops CLI arguments.
-            if (ShellUnelevatedLaunch.IsShellWindowElevated() == false)
+            foreach (string aliasCandidate in GetPackagedExecutionAliasCandidates(aumid))
             {
-                foreach (string aliasCandidate in GetPackagedExecutionAliasCandidates(aumid))
+                if (File.Exists(aliasCandidate) &&
+                    PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
+                        aliasCandidate,
+                        additionalArguments,
+                        Path.GetDirectoryName(aliasCandidate),
+                        App.Log))
                 {
-                    if (File.Exists(aliasCandidate) &&
-                        PackagedUnelevatedRelaunch.TryShellExecuteViaExplorer(
-                            aliasCandidate,
-                            additionalArguments,
-                            Path.GetDirectoryName(aliasCandidate),
-                            App.Log))
-                    {
-                        return true;
-                    }
+                    return true;
                 }
             }
 
@@ -944,6 +942,7 @@ public static class DragDropPermissionService
 
         if (!File.Exists(exePath))
         {
+            App.Log("[Elevation] Relaunch skipped: application path unavailable.");
             return false;
         }
 

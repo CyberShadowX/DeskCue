@@ -223,7 +223,7 @@ public sealed class DeskCueDataPathService
 
     internal void EnsureStoreDurableRootInitialized()
     {
-        if (IsDevelopmentRoot || !_isMicrosoftStore || IsConfiguredCustomRootUnavailable)
+        if (IsDevelopmentRoot || !_isMicrosoftStore || IsConfiguredCustomRootUnavailable || IsCustomUserDataRoot)
         {
             return;
         }

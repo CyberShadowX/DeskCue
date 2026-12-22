@@ -1579,6 +1579,7 @@
   "Tray.UpdateAvailableWithVersion": "Mise à jour {0} disponible",
   "Tray.UpdateAvailableTitle": "Mise à jour de DeskCue disponible",
   "Tray.UpdateAvailableMessage": "La version {0} est disponible.",
+  "Tray.StartupElevationMismatch.Message": "DeskCue n’a pas pu démarrer avec les droits standard. Le glisser-déposer peut être limité. Quittez puis rouvrez DeskCue depuis le menu Démarrer.",
   "Tray.FullyElevatedNotice.Title": "Le bureau s’exécute avec des privilèges d’administrateur",
   "Tray.FullyElevatedNotice.Message": "Le tri, le glisser entre widgets et vers le Bureau/l’Explorateur fonctionnent directement ; vers une application tierce, les fichiers sont copiés pour Ctrl+V. Cliquez pour les détails.",
   "Tray.UpdateOpenSettings": "Aller à la mise à jour",

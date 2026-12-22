@@ -6,8 +6,8 @@
 ; ISCC /DDeskCueNativeAot=1 /DDeskCueBundledRuntime=1 /DDeskCueAllowUnsignedOutput=1 /DMyAppReleaseDir=<publish 目录> DeskCue.iss
 
 #define MyAppName "DeskCue"
-#define MyAppVersion "1.6.3.7"
-#define MyAppVersionInfo "1.6.3.7"
+#define MyAppVersion "1.6.4.7"
+#define MyAppVersionInfo "1.6.4.7"
 #define MyAppPublisher "CyberShadowX"
 #define MyAppExeName "DeskCue.exe"
 #define MyAppOutputBaseName "DeskCue_Setup"
@@ -92,7 +92,9 @@ UsePreviousPrivileges=yes
 CloseApplications=force
 ; The short-lived thumbnail proxy batches can outlive a killed host when a
 ; shell handler hangs, so Restart Manager must cover it as well.
-CloseApplicationsFilter={#MyAppExeName},DeskCue.Settings.exe,DeskCue.ThumbnailProxy.exe,DeskCue.UIAccess.exe,deskcue_shell_ext.dll
+; Do not ask Restart Manager to terminate Explorer's COM surrogate.
+; DeskCue.CoreImages.iss handles mapped menu extensions separately.
+CloseApplicationsFilter={#MyAppExeName},DeskCue.Settings.exe,DeskCue.ThumbnailProxy.exe,DeskCue.UIAccess.exe
 RestartApplications=no
 SetupLogging=yes
 UninstallLogging=yes
@@ -315,17 +317,18 @@ Type: files; Name: "{app}\DeskCue.Settings.deps.json"
 Type: files; Name: "{app}\DeskCue.Settings.runtimeconfig.json"
 
 [Files]
+#include "DeskCue.CoreImages.iss"
 #if DeskCueBundledRuntime
 Source: "DeskCue.LegacyBundledRuntimeFiles.txt"; Flags: dontcopy
 Source: "{#MyAppReleaseDir}\DeskCue.InstallManifest.txt"; DestDir: "{tmp}"; DestName: "DeskCue.InstallManifest.current.txt"; Flags: ignoreversion deleteafterinstall
-Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,*.pdb,DeskCue.InstallManifest.txt,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MyAppReleaseDir}\*"; DestDir: "{code:VerifiedDeskCueDir}"; Excludes: "DeskCue.exe,DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,deskcue_shell_ext.dll,*.pdb,DeskCue.InstallManifest.txt,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 #if DeskCueNativeAot
 Source: "{#MyAppReleaseDir}\deskcue_native.dll"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 Source: "{#MyAppReleaseDir}\DeskCue.Updater.*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion
 Source: "{#MyAppReleaseDir}\DeskCue.InstallManifest.txt"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: CleanupDeskCueInstall
 #else
-Source: "{#MyAppReleaseDir}\*"; DestDir: "{app}"; Excludes: "DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,*.pdb,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MyAppReleaseDir}\*"; DestDir: "{code:VerifiedDeskCueDir}"; Excludes: "DeskCue.exe,DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,deskcue_shell_ext.dll,*.pdb,.mimosa\*,*\.mimosa\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 #if DeskCueNativeAot
 Source: "{#MyAppReleaseDir}\deskcue_native.dll"; DestDir: "{app}"; Flags: ignoreversion
 #endif

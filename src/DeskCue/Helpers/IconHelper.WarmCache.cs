@@ -34,9 +34,7 @@ public static partial class IconHelper
             return false;
         }
 
-        if (IsPerFileIconExtension(extension) ||
-            ShortcutHelper.IsShortcutPath(path) ||
-            ShortcutHelper.IsInternetShortcutPath(path))
+        if (RequiresInstanceIcon(path))
         {
             return false;
         }
@@ -90,14 +88,16 @@ public static partial class IconHelper
                     $"{prefix}:{normalizedCacheScope}|{path}:{stamp.FileSize:x}:{stamp.LastWriteTimeUtcTicks:x}:decode={thumbDecodeWidth}";
                 lock (s_thumbLock)
                 {
-                    if (s_thumbCache.TryGetValue(thumbKey, out Task<BitmapImage?>? thumbTask) &&
-                        thumbTask.IsCompletedSuccessfully &&
-                        thumbTask.Result is { } cachedThumb)
+                    if (s_thumbCache.TryGetValue(thumbKey, out var thumbTask) &&
+                        thumbTask.Task.IsCompletedSuccessfully &&
+                        thumbTask.Task.Result.Image is { } cachedThumb)
                     {
                         TouchThumbnailLruLocked(thumbKey);
                         s_thumbLastAccess[thumbKey] = Stopwatch.GetTimestamp();
                         icon = cachedThumb;
-                        isFinal = true;
+                        // The directory stamp lacks the file ID. Paint now;
+                        // the background lookup must validate the stronger version.
+                        isFinal = false;
                         isSharedTypeIcon = false;
                         return true;
                     }
@@ -281,13 +281,13 @@ public static partial class IconHelper
                 bool inspected = false;
                 for (LinkedListNode<string>? node = s_thumbLru.Last; node is not null; node = node.Previous)
                 {
-                    if (!s_thumbCache.TryGetValue(node.Value, out Task<BitmapImage?>? task))
+                    if (!s_thumbCache.TryGetValue(node.Value, out var entry))
                     {
                         continue;
                     }
 
                     inspected = true;
-                    if (!task.IsCompleted)
+                    if (!entry.Task.IsCompleted)
                     {
                         Consider(TimeSpan.FromSeconds(15));
                     }

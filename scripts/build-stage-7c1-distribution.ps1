@@ -182,6 +182,7 @@ $directFiles = @(
         } |
         Sort-Object
 )
+& (Join-Path $PSScriptRoot 'Assert-DeskCueRetailContent.ps1') -Paths $directFiles
 $directFiles | Set-Content -LiteralPath (Join-Path $OutputDirectory "direct-publish-files.txt") `
     -Encoding utf8
 

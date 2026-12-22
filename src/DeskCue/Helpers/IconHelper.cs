@@ -79,7 +79,11 @@ public static partial class IconHelper
     private static readonly object s_thumbLock = new();
     private static readonly LinkedList<string> s_thumbLru = new();
     private static readonly Dictionary<string, LinkedListNode<string>> s_thumbLruNodes = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly Dictionary<string, Task<BitmapImage?>> s_thumbCache = new(StringComparer.OrdinalIgnoreCase);
+    // Each waiter must see the same retry decision, even when the fallback
+    // type bitmap is already warm. Null = final, zero = ordinary short retry.
+    private readonly record struct ThumbnailResult(BitmapImage? Image, long? RetryAt = null);
+    private readonly record struct ThumbnailEntry(string Version, Task<ThumbnailResult> Task);
+    private static readonly Dictionary<string, ThumbnailEntry> s_thumbCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, long> s_thumbEstimatedBytes = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, long> s_thumbLastAccess = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, HashSet<string>> s_thumbKeysByScope = new(StringComparer.OrdinalIgnoreCase);
@@ -152,6 +156,8 @@ public static partial class IconHelper
             ? SharedCacheScope
             : cacheScope.Trim();
 
+        IconLoadStatus? thumbnailFallbackStatus = null;
+        long retryAt = 0;
         if (!showImageFilesAsIcons && IsMediaFile(path))
         {
             var thumbnail = await LoadMediaThumbnailAsync(
@@ -159,14 +165,15 @@ public static partial class IconHelper
                 path,
                 decodePixelWidth,
                 normalizedCacheScope);
-            if (thumbnail is not null)
+            if (thumbnail.Image is { } image)
+                return new ResolvedWidgetIconResult(image, IsSharedTypeIcon: false, path);
+            if (thumbnail.RetryAt is long deadline)
             {
-                return new ResolvedWidgetIconResult(thumbnail, IsSharedTypeIcon: false, path);
+                thumbnailFallbackStatus = IconLoadStatus.RetryLater;
+                retryAt = deadline;
             }
         }
 
-        IconLoadStatus? thumbnailFallbackStatus = null;
-        long retryAt = 0;
         if (!showImageFilesAsIcons &&
             !IsMediaFile(path) &&
             await ShellThumbnailProxy.HasRegisteredThumbnailProviderAsync(path))
@@ -196,7 +203,8 @@ public static partial class IconHelper
         IconSource iconSource = resolvedIconSource.Source;
         if (string.IsNullOrWhiteSpace(iconSource.Path))
         {
-            return new ResolvedWidgetIconResult(null, IsSharedTypeIcon: false, path, IconLoadStatus.NoImage);
+            return new ResolvedWidgetIconResult(null, IsSharedTypeIcon: false, path,
+                thumbnailFallbackStatus ?? IconLoadStatus.NoImage, retryAt);
         }
 
         string cacheKey = resolvedIconSource.CacheKey;
@@ -265,21 +273,20 @@ public static partial class IconHelper
 
     private static int ThumbnailWidth(int width) => width <= 0 ? 96 : Math.Clamp(width, 24, 256);
 
-    private static async Task<BitmapImage?> LoadMediaThumbnailAsync(
+    private static Task<string> ReadThumbnailVersionAsync(
+        Microsoft.UI.Dispatching.DispatcherQueue dispatcher, string path) =>
+        dispatcher.HasThreadAccess ? Task.Run(() => GetFileIconVersion(path)) : Task.FromResult(GetFileIconVersion(path));
+
+    private static async Task<ThumbnailResult> LoadMediaThumbnailAsync(
         Microsoft.UI.Dispatching.DispatcherQueue dispatcher,
         string path,
         int decodePixelWidth,
         string cacheScope)
     {
-        int normalizedDecodePixelWidth = ThumbnailWidth(decodePixelWidth);
+        int width = ThumbnailWidth(decodePixelWidth);
         return await LoadCachedThumbnailAsync(
-            $"thumb:{cacheScope}|{path}:",
-            GetFileIconVersion(path),
-            normalizedDecodePixelWidth,
-            () => CreateMediaThumbnailAsync(
-                dispatcher,
-                path,
-                normalizedDecodePixelWidth));
+            $"thumb:{cacheScope}|{path}:", await ReadThumbnailVersionAsync(dispatcher, path), width,
+            () => CreateMediaThumbnailAsync(dispatcher, path, width));
     }
 
     private static async Task<BitmapImage?> LoadShellThumbnailAsync(
@@ -295,36 +302,39 @@ public static partial class IconHelper
         }
 
         int normalizedDecodePixelWidth = ThumbnailWidth(decodePixelWidth);
-        return await LoadCachedThumbnailAsync(
+        var result = await LoadCachedThumbnailAsync(
             $"shell-thumb:{cacheScope}|{path}:",
-            GetFileIconVersion(path),
+            await ReadThumbnailVersionAsync(dispatcher, path),
             normalizedDecodePixelWidth,
-            () => CreateShellThumbnailAsync(
+            async () => new ThumbnailResult(await CreateShellThumbnailAsync(
                 dispatcher,
                 path,
-                normalizedDecodePixelWidth));
+                normalizedDecodePixelWidth)));
+        return result.Image;
     }
 
-    private static async Task<BitmapImage?> LoadCachedThumbnailAsync(
+    private static async Task<ThumbnailResult> LoadCachedThumbnailAsync(
         string pathPrefix,
         string version,
         int decodePixelWidth,
-        Func<Task<BitmapImage?>> createThumbnail)
+        Func<Task<ThumbnailResult>> createThumbnail)
     {
-        string versionPrefix = $"{pathPrefix}{version}:";
+        int separator = version.IndexOf('#');
+        string stamp = separator < 0 ? version : version[..separator];
+        string versionPrefix = $"{pathPrefix}{stamp}:";
         string cacheKey = $"{versionPrefix}decode={decodePixelWidth}";
-        Task<BitmapImage?>? cachedTask = null;
+        Task<ThumbnailResult>? cachedTask = null;
         lock (s_thumbLock)
         {
             // Update diagnostics
             PerformanceLogger.ThumbnailCacheCount = s_thumbCache.Count;
 
-            if (s_thumbCache.TryGetValue(cacheKey, out var cached))
+            if (s_thumbCache.TryGetValue(cacheKey, out var cached) && cached.Version == version)
             {
                 // Move to front of LRU
                 TouchThumbnailLruLocked(cacheKey);
                 s_thumbLastAccess[cacheKey] = Stopwatch.GetTimestamp();
-                cachedTask = cached;
+                cachedTask = cached.Task;
             }
         }
 
@@ -337,14 +347,16 @@ public static partial class IconHelper
         // Remove stale entry for the same path but different version
         RemoveStaleThumbnailEntries(pathPrefix, versionPrefix);
 
-        Task<BitmapImage?> task;
+        Task<ThumbnailResult> task;
         bool createdTask = false;
         lock (s_thumbLock)
         {
-            if (!s_thumbCache.TryGetValue(cacheKey, out task!))
+            if (!s_thumbCache.TryGetValue(cacheKey, out var current) || current.Version != version)
             {
+                // Same cheap stamp, different file ID or change time.
+                if (current.Task is not null) RemoveThumbnailCacheEntry(cacheKey);
                 task = CreateThumbnailWithDiagnosticsAsync(createThumbnail);
-                s_thumbCache[cacheKey] = task;
+                s_thumbCache[cacheKey] = new(version, task);
                 IndexThumbnailScopeKey(cacheKey);
                 createdTask = true;
                 long estimatedBytes = EstimateDecodedBitmapBytes(decodePixelWidth);
@@ -356,6 +368,7 @@ public static partial class IconHelper
             }
             else
             {
+                task = current.Task;
                 TouchThumbnailLruLocked(cacheKey);
                 s_thumbLastAccess[cacheKey] = Stopwatch.GetTimestamp();
             }
@@ -365,13 +378,15 @@ public static partial class IconHelper
 
         PerformanceLogger.RecordThumbnailCacheLookup(hit: !createdTask);
 
-        var result = await task;
-        if (result is null)
+        try
         {
-            RemoveThumbnailTaskIfCurrent(cacheKey, task);
+            return await task;
         }
-
-        return result;
+        finally
+        {
+            if (!task.IsCompletedSuccessfully || task.Result.Image is null)
+                RemoveThumbnailTaskIfCurrent(cacheKey, task);
+        }
     }
 
     /// <summary>
@@ -429,7 +444,15 @@ public static partial class IconHelper
         NotifyWarmBudgetExceededIfNeeded();
     }
 
-    private static async Task<BitmapImage?> CreateMediaThumbnailAsync(
+    internal static long? MediaRetryAt(bool nativeTransient, WicBuiltInThumbnailDecoder.DecodeResult decoded) =>
+        decoded.Status switch
+        {
+            WicBuiltInThumbnailDecoder.DecodeStatus.Transient => decoded.RetryAt,
+            WicBuiltInThumbnailDecoder.DecodeStatus.Unsupported when nativeTransient => 0,
+            _ => null
+        };
+
+    private static async Task<ThumbnailResult> CreateMediaThumbnailAsync(
         Microsoft.UI.Dispatching.DispatcherQueue dispatcher,
         string path,
         int decodePixelWidth)
@@ -437,47 +460,40 @@ public static partial class IconHelper
         await s_thumbLoadSemaphore.WaitAsync();
         try
         {
-            // Try Windows native thumbnail first — leverages the system
-            // thumbnail cache and avoids reading the full image into memory.
+            // Never ask a provider to hydrate an offline file for a preview.
+            var file = new FileInfo(path);
+            if (!file.Exists) return new(null, 0);
+            if (DriveMediaInterop.HasUnhydratedCloudFileAttributes((uint)file.Attributes)) return default;
+
             bool isVideo = IsVideoFile(path);
-            var image = await TryLoadNativeThumbnailAsync(
-                dispatcher,
-                path,
-                decodePixelWidth,
-                isVideo
+            bool webp = WebpThumbnailDecoder.IsWebp(path);
+            Task<ThumbnailResult> GetNativeAsync() => TryLoadNativeThumbnailAsync(
+                dispatcher, path, decodePixelWidth, isVideo
                     ? Windows.Storage.FileProperties.ThumbnailMode.VideosView
                     : Windows.Storage.FileProperties.ThumbnailMode.PicturesView);
-            if (image is not null)
+            var native = webp
+                ? await WebpThumbnailDecoder.TryNativeAsync(GetNativeAsync)
+                : await GetNativeAsync();
+            if (native.Image is not null) return native;
+
+            if (isVideo) return new(null, native.RetryAt);
+            var decoded = webp
+                ? await WebpThumbnailDecoder.DecodeAsync(path, decodePixelWidth)
+                : await WicBuiltInThumbnailDecoder.DecodeAsync(path, decodePixelWidth);
+            if (decoded.Bytes is { Length: > 0 } bytes)
             {
-                return image;
+                var image = await CreateBitmapImageAsync(dispatcher, bytes, decodePixelWidth);
+                return new(image, image is null ? 0 : null);
             }
 
-            // Video decoding is intentionally left to the Windows thumbnail
-            // provider. Reading an entire video as an image would waste memory
-            // and cannot produce a valid BitmapImage; the caller falls back to
-            // the normal shell icon when Windows has no preview.
-            if (isVideo)
-            {
-                return null;
-            }
-
-            // Fallback: decode to the requested display size through the
-            // pinned built-in WIC thumbnail decoder so WinUI never retains an
-            // arbitrary multi-megabyte original file stream in CBitmapImage.
-            byte[]? decodedBytes = await WicBuiltInThumbnailDecoder.DecodeAsync(
-                path,
-                decodePixelWidth);
-            return decodedBytes is { Length: > 0 }
-                ? await CreateBitmapImageAsync(
-                    dispatcher,
-                    decodedBytes,
-                    decodePixelWidth)
-                : null;
+            // The bundled WebP reader knows whether the file is incomplete,
+            // invalid or outside its limits. An earlier Shell error cannot override it.
+            return new(null, MediaRetryAt(!webp && native.RetryAt.HasValue, decoded));
         }
         catch (Exception ex)
         {
-            App.Log($"[IconHelper] Failed to load media thumbnail for {path}: {ex.Message}");
-            return null;
+            App.LogVerbose($"[IconHelper] Media thumbnail failed: {ex.GetType().Name} (0x{ex.HResult:X8})");
+            return new(null, 0);
         }
         finally
         {
@@ -514,9 +530,7 @@ public static partial class IconHelper
                 await s_thumbLoadSemaphore.WaitAsync();
                 try
                 {
-                    bytes = await WicBuiltInThumbnailDecoder.DecodeAsync(
-                        path,
-                        decodePixelWidth);
+                    bytes = (await WicBuiltInThumbnailDecoder.DecodeAsync(path, decodePixelWidth)).Bytes;
                 }
                 finally
                 {
@@ -540,11 +554,11 @@ public static partial class IconHelper
         }
     }
 
-    private static void RemoveThumbnailTaskIfCurrent(string cacheKey, Task<BitmapImage?> task)
+    private static void RemoveThumbnailTaskIfCurrent(string cacheKey, Task<ThumbnailResult> task)
     {
         lock (s_thumbLock)
         {
-            if (s_thumbCache.TryGetValue(cacheKey, out var current) && ReferenceEquals(current, task))
+            if (s_thumbCache.TryGetValue(cacheKey, out var current) && ReferenceEquals(current.Task, task))
             {
                 RemoveThumbnailCacheEntry(cacheKey);
                 PerformanceLogger.ThumbnailCacheCount = s_thumbCache.Count;
@@ -588,13 +602,10 @@ public static partial class IconHelper
         }
     }
 
-    /// <summary>
-    /// Tries to load a thumbnail using Windows' built-in thumbnail system
-    /// via StorageFile.GetThumbnailAsync().  This avoids reading the full
-    /// image into memory and benefits from the OS thumbnail cache.
-    /// Returns null if the native path fails (e.g. network paths, special files).
-    /// </summary>
-    private static async Task<BitmapImage?> TryLoadNativeThumbnailAsync(
+    internal static bool IsNativeThumbnailImage(Windows.Storage.FileProperties.ThumbnailType type) =>
+        type == Windows.Storage.FileProperties.ThumbnailType.Image;
+
+    private static async Task<ThumbnailResult> TryLoadNativeThumbnailAsync(
         Microsoft.UI.Dispatching.DispatcherQueue dispatcher,
         string path,
         int decodePixelWidth,
@@ -602,11 +613,6 @@ public static partial class IconHelper
     {
         try
         {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
             string dataRoot = Services.DeskCueDataPathService.Current.RootPath;
             if (!string.IsNullOrWhiteSpace(dataRoot))
             {
@@ -616,9 +622,8 @@ public static partial class IconHelper
                      Services.AppDistributionService.Current.IsMicrosoftStore) &&
                     fullCandidate.StartsWith(dataRootPrefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    // RuntimeBroker rejects StorageFile on hidden .appdata (0x8007016C);
-                    // return null immediately so caller uses in-process WIC stream decode.
-                    return null;
+                    // RuntimeBroker rejects StorageFile on hidden .appdata (0x8007016C).
+                    return default;
                 }
 
                 string clipboardPrefix = Path.Combine(Services.DeskCueDataPathService.Current.DataDirectory, "clipboard")
@@ -626,26 +631,33 @@ public static partial class IconHelper
                 if (fullCandidate.StartsWith(clipboardPrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     // Avoid populating Windows Explorer's persistent thumbcache with clipboard screenshots.
-                    return null;
+                    return default;
                 }
             }
 
             string resolvedPath = Platform.Win32Helper.ResolveUnvirtualizedPhysicalPath(path);
-            var storageFile = await Windows.Storage.StorageFile.GetFileFromPathAsync(
-                File.Exists(resolvedPath) ? resolvedPath : path);
+            if (!string.Equals(resolvedPath, path, StringComparison.OrdinalIgnoreCase) && File.Exists(resolvedPath))
+            {
+                if (DriveMediaInterop.HasUnhydratedCloudFileAttributes((uint)File.GetAttributes(resolvedPath)))
+                    return default;
+                path = resolvedPath;
+            }
+            var storageFile = await Windows.Storage.StorageFile.GetFileFromPathAsync(path);
             using var thumbnail = await storageFile.GetThumbnailAsync(
                 thumbnailMode,
                 (uint)decodePixelWidth,
                 Windows.Storage.FileProperties.ThumbnailOptions.UseCurrentScale);
 
-            if (thumbnail is null || thumbnail.Size == 0)
-            {
-                return null;
-            }
+            if (thumbnail is null || thumbnail.Size == 0) return default;
+
+            // A nonempty stream may contain only the associated application's icon.
+            bool isImage = IsNativeThumbnailImage(thumbnail.Type);
+            IconDeliveryDiagnostics.RecordNative(isImage);
+            if (!isImage) return default;
 
             if (dispatcher.HasThreadAccess)
             {
-                return await CreateBitmapFromStreamOnUiThread(thumbnail, decodePixelWidth);
+                return new(await CreateBitmapFromStreamOnUiThread(thumbnail, decodePixelWidth));
             }
 
             var tcs = new TaskCompletionSource<BitmapImage?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -665,14 +677,17 @@ public static partial class IconHelper
                 tcs.SetResult(null);
             }
 
-            return await tcs.Task;
+            var image = await tcs.Task;
+            return image is null ? new(null, RetryAt: 0) : new(image);
+        }
+        catch (NotSupportedException)
+        {
+            return default;
         }
         catch
         {
-            // StorageFile.GetFileFromPathAsync can fail for various reasons
-            // (network paths, special files, permission issues).  Fall back
-            // to the byte-array path.
-            return null;
+            // A failed request is different from a successful icon-only response.
+            return new(null, RetryAt: 0);
         }
     }
 
@@ -795,6 +810,7 @@ public static partial class IconHelper
             PerformanceLogger.ThumbnailEstimatedBytes = 0;
         }
 
+        s_genericShellIcons.Clear();
         ShellThumbnailProxy.ClearTransientFailures();
         ShellNoThumbnailLedger.Current.Clear();
         WicBuiltInThumbnailDecoder.ClearTransientFailures();
@@ -933,7 +949,7 @@ public static partial class IconHelper
             thumbnailCountBefore = s_thumbCache.Count;
             thumbnailBytesBefore = s_totalThumbnailEstimatedBytes;
             string[] completedKeys = s_thumbCache
-                .Where(entry => entry.Value.IsCompleted)
+                .Where(entry => entry.Value.Task.IsCompleted)
                 .Select(entry => entry.Key)
                 .ToArray();
             foreach (string key in completedKeys)
@@ -1396,6 +1412,16 @@ public static partial class IconHelper
                 bytes = fallback.Value;
             }
 
+            // A valid Shell bitmap can still be the generic document. Check
+            // the original PIDL link before compression or either success cache.
+            if (hideShortcutArrowOverlay && loadIconSource.UsesShellItemIcon &&
+                !loadIconSource.UsesExplicitIconIndex && ShortcutHelper.IsShellLinkPath(originalSourcePath) &&
+                string.Equals(loadIconSource.Path, originalSourcePath, StringComparison.OrdinalIgnoreCase))
+            {
+                (bytes, status) = await RecoverPackagedShortcutIconAsync(
+                    originalSourcePath, requestedIconSize, bytes, status);
+            }
+
             if (status == IconLoadStatus.Ready && bytes is { Length: > 0 })
             {
                 bytes = CompressBmpPayloadToPngIfPossible(bytes);
@@ -1502,12 +1528,12 @@ public static partial class IconHelper
              node is not null;
              node = node.Previous)
         {
-            if (!s_thumbCache.TryGetValue(node.Value, out Task<BitmapImage?>? task))
+            if (!s_thumbCache.TryGetValue(node.Value, out var entry))
             {
                 return node;
             }
 
-            if (!task.IsCompleted)
+            if (!entry.Task.IsCompleted)
             {
                 continue;
             }
@@ -1525,17 +1551,17 @@ public static partial class IconHelper
         return null;
     }
 
-    private static async Task<BitmapImage?> CreateThumbnailWithDiagnosticsAsync(
-        Func<Task<BitmapImage?>> createThumbnail)
+    private static async Task<ThumbnailResult> CreateThumbnailWithDiagnosticsAsync(
+        Func<Task<ThumbnailResult>> createThumbnail)
     {
         bool collectDiagnostics = PerformanceLogger.IsEnabled;
         long started = collectDiagnostics ? Stopwatch.GetTimestamp() : 0;
         bool succeeded = false;
         try
         {
-            BitmapImage? image = await createThumbnail();
-            succeeded = image is not null;
-            return image;
+            var result = await createThumbnail();
+            succeeded = result.Image is not null;
+            return result;
         }
         finally
         {
@@ -1718,6 +1744,10 @@ public static partial class IconHelper
 
         return IsPerFileIconExtension(extension);
     }
+
+    // File-only classification: callers filter folders without a filesystem probe.
+    internal static bool RequiresInstanceIcon(string path) =>
+        IsPerFileIconExtension(Path.GetExtension(path)) || ShortcutHelper.IsShortcutPath(path);
 
     private static bool IsPerFileIconExtension(string extension) =>
         extension.ToLowerInvariant() is ".exe" or ".ico" or ".scr" or ".appref-ms" or ".msc" or ".cpl";
@@ -2700,10 +2730,12 @@ public static partial class IconHelper
 
         if (IsPerFileIconExtension(extension) || ShortcutHelper.IsShortcutPath(sourcePath))
         {
-            string sourceVersion = ShortcutHelper.IsShortcutPath(sourcePath)
-                ? GetFileIconVersion(sourcePath)
-                : "source";
-            return $"{sourceCachePrefix}path:{resolvedPath}:{iconSource.IconIndex}:{iconSource.UsesExplicitIconIndex}:{iconSource.UsesShellItemIcon}:{GetFileIconVersion(resolvedPath)}:{sourceVersion}";
+            string targetVersion = GetFileIconVersion(resolvedPath);
+            string sourceVersion = !ShortcutHelper.IsShortcutPath(sourcePath)
+                ? "source"
+                : string.Equals(sourcePath, resolvedPath, StringComparison.OrdinalIgnoreCase)
+                    ? targetVersion : GetFileIconVersion(sourcePath);
+            return $"{sourceCachePrefix}path:{resolvedPath}:{iconSource.IconIndex}:{iconSource.UsesExplicitIconIndex}:{iconSource.UsesShellItemIcon}:{targetVersion}:{sourceVersion}";
         }
 
         // Warm lookup uses the same per-file exclusion list.
@@ -2730,7 +2762,7 @@ public static partial class IconHelper
         }
     }
 
-    private static string GetFileIconVersion(string filePath)
+    internal static string GetFileIconVersion(string filePath)
     {
         try
         {
@@ -2739,8 +2771,7 @@ public static partial class IconHelper
                 return "missing";
             }
 
-            var fileInfo = new FileInfo(filePath);
-            return $"{fileInfo.Length:x}:{fileInfo.LastWriteTimeUtc.Ticks:x}";
+            return FileArtworkVersion.Read(new FileInfo(filePath)).CacheKey;
         }
         catch
         {
@@ -3010,10 +3041,11 @@ public static partial class IconHelper
         Task<BitmapImage?> task,
         long estimatedBytes = 1024)
     {
+        static async Task<ThumbnailResult> WrapAsync(Task<BitmapImage?> image) => new(await image);
         lock (s_thumbLock)
         {
             RemoveThumbnailCacheEntry(cacheKey);
-            s_thumbCache[cacheKey] = task;
+            s_thumbCache[cacheKey] = new(string.Empty, WrapAsync(task));
             IndexThumbnailScopeKey(cacheKey);
             s_thumbEstimatedBytes[cacheKey] = estimatedBytes;
             s_totalThumbnailEstimatedBytes += estimatedBytes;

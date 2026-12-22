@@ -429,7 +429,7 @@ public sealed class InstallerUninstallContractTests
         const string nativeSource =
             "Source: \"{#MyAppReleaseDir}\\deskcue_native.dll\"; DestDir: \"{app}\"; Flags: ignoreversion";
         const string nativeExclusions =
-            "Excludes: \"DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,*.pdb,.mimosa\\*,*\\.mimosa\\*\"";
+            "Excludes: \"DeskCue.exe,DeskCue.Updater.*,DeskCue.ThumbnailProxy.exe,deskcue_native.dll,deskcue_shell_ext.dll,*.pdb,.mimosa\\*,*\\.mimosa\\*\"";
 
         Assert.Contains("-p:DeskCueRustNative=true", retailPublish, StringComparison.Ordinal);
         Assert.Contains(nativeExclusions, x64, StringComparison.Ordinal);
@@ -812,6 +812,9 @@ public sealed class InstallerUninstallContractTests
         foreach (string lang in InstallerLanguages)
         {
             Assert.Contains(lang + ".UpdateManualRepair=", messages, StringComparison.Ordinal);
+            Assert.Contains(lang + ".UpdateShellBusy=", messages, StringComparison.Ordinal);
+            Assert.Contains("MCP", Assert.Single(messages.Split('\n').Where(value =>
+                value.StartsWith(lang + ".UpdateImageBusy=", StringComparison.Ordinal))));
             string line = Assert.Single(messages.Split('\n').Where(value =>
                 value.StartsWith(lang + ".UpdateArm64Required=", StringComparison.Ordinal)));
             Assert.Contains("ARM64", line);
@@ -827,6 +830,190 @@ public sealed class InstallerUninstallContractTests
         Assert.Contains("not IsX64Compatible", install);
         Assert.True(install.IndexOf("not IsX64Compatible", StringComparison.Ordinal) <
                     install.IndexOf("if IsDeskCueUpdateRun then", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ShellExtension_IsStagedOnceBeforeTheMainImageForBothArchitectures()
+    {
+        foreach (string name in new[] { "DeskCue.iss", "DeskCue.arm64.iss" })
+        {
+            string source = ReadRepositoryFile($"installer/{name}");
+            Assert.Contains("#include \"DeskCue.CoreImages.iss\"", source, StringComparison.Ordinal);
+            string filter = Assert.Single(source.Split('\n').Where(l => l.StartsWith("CloseApplicationsFilter=")));
+            Assert.DoesNotContain("deskcue_shell_ext.dll", filter, StringComparison.OrdinalIgnoreCase);
+            string[] wildcards = source.Split('\n').Where(l => l.StartsWith("Source: \"{#MyAppReleaseDir}\\*\"")).ToArray();
+            Assert.Equal(2, wildcards.Length);
+            Assert.All(wildcards, l => Assert.Contains(",deskcue_shell_ext.dll,", l, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Fact]
+    public void DirectInstaller_ShellExtension_MappedUpgradeBusyRollbackAndRepair()
+    {
+        string? compiler = TryFindInnoSetupCompiler();
+        if (compiler is null)
+        {
+            Assert.False(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+                         Environment.GetEnvironmentVariable("RUNNER_ARCH") == "X64",
+                "The Windows CI job needs Inno Setup to run the shell extension upgrade probe.");
+            return;
+        }
+
+        string root = Directory.CreateTempSubdirectory("DeskCue-ShellGuard-").FullName;
+        try
+        {
+            string installer = Path.Combine(FindRepositoryRoot(), "installer");
+            string payload = Directory.CreateDirectory(Path.Combine(root, "payload")).FullName;
+            string target = Directory.CreateDirectory(Path.Combine(root, "target")).FullName;
+            string image = Path.Combine(target, "DeskCue.exe");
+            const string dll = "deskcue_shell_ext.dll";
+            string extension = Path.Combine(target, dll);
+            string stop = Path.Combine(root, "abort-before-copy");
+            string canary = Path.Combine(target, ".deskcue-shell-" + new string('0', 64) + "-0.retired");
+            File.WriteAllText(canary, "not a retired extension");
+            File.WriteAllText(image, "old app");
+            File.WriteAllText(extension, "old DLL");
+            File.WriteAllText(Path.Combine(payload, "DeskCue.exe"), "new app");
+            File.WriteAllText(Path.Combine(payload, dll), "new DLL");
+
+            string script = Path.Combine(root, "probe.iss");
+            File.WriteAllText(script, $$"""
+                #define MyAppReleaseDir "{{payload}}"
+                #define MyAppExeName "DeskCue.exe"
+                #define DeskCueInstallerPeMachineHex "$8664"
+                [Setup]
+                AppName=DeskCueShellGuardProbe
+                AppVersion=1
+                DefaultDirName={{target}}
+                UsePreviousAppDir=no
+                Uninstallable=no
+                PrivilegesRequired=lowest
+                CloseApplications=no
+                OutputDir={{root}}
+                OutputBaseFilename=probe
+                [CustomMessages]
+                UpdateImageBusy=Image busy
+                UpdateShellBusy=Extension busy
+                #include "{{installer}}\DeskCue.CoreImages.iss"
+                #include "{{installer}}\DeskCue.Installation.iss"
+                #include "{{installer}}\DeskCue.ImageGuard.iss"
+                [Code]
+                procedure CurStepChanged(CurStep: TSetupStep);
+                begin
+                  if (CurStep = ssInstall) and FileExists('{{stop}}') then Abort;
+                end;
+                """, System.Text.Encoding.UTF8);
+            RunProcessOrThrow(compiler, ["/Q", script]);
+            string exe = Path.Combine(root, "probe.exe");
+            string[] args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"];
+
+            // An exclusive lock prevents even a rename. No other image may change.
+            using (File.Open(extension, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Assert.NotEqual(0, RunProcess(exe, args).ExitCode);
+            Assert.Equal("old app", File.ReadAllText(image));
+            Assert.Equal("old DLL", File.ReadAllText(extension));
+
+            File.WriteAllText(stop, "");
+            string log = Path.Combine(root, "rollback.log");
+            Assert.NotEqual(0, RunProcess(exe, [.. args, $"/LOG={log}"]).ExitCode);
+            Assert.Contains("Restored previous DeskCue shell extension.", File.ReadAllText(log), StringComparison.Ordinal);
+            Assert.Equal("old DLL", File.ReadAllText(extension));
+            Assert.Equal("old app", File.ReadAllText(image));
+            File.Delete(stop);
+
+            // Keep an actual view of the old bytes while the installer promotes the new DLL.
+            using (var stream = File.Open(extension, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            using (var map = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(stream, null, 0,
+                       System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read, HandleInheritability.None, false))
+            using (var view = map.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read))
+            {
+                RunProcessOrThrow(exe, args);
+                Assert.Equal((byte)'o', view.ReadByte(0));
+                Assert.Equal("new DLL", File.ReadAllText(extension));
+                Assert.Equal("new app", File.ReadAllText(image));
+            }
+            // Repair should reuse a matching file even under a non-delete-sharing handle.
+            using (File.Open(extension, FileMode.Open, FileAccess.Read, FileShare.Read))
+                RunProcessOrThrow(exe, args);
+            Assert.Equal("new DLL", File.ReadAllText(extension));
+            Assert.Equal("not a retired extension", File.ReadAllText(canary));
+            Assert.Equal(canary, Assert.Single(Directory.GetFiles(target, "*.retired")));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DirectInstaller_ImageGuard_BlocksReconnectionAndSkippedExeBeforePayload()
+    {
+        string? compiler = TryFindInnoSetupCompiler();
+        if (compiler is null)
+            return;
+
+        string root = Directory.CreateTempSubdirectory("DeskCue-ImageGuard-").FullName;
+        try
+        {
+            string installer = Path.Combine(FindRepositoryRoot(), "installer");
+            string payload = Directory.CreateDirectory(Path.Combine(root, "payload")).FullName;
+            string target = Directory.CreateDirectory(Path.Combine(root, "target")).FullName;
+            string image = Path.Combine(target, "DeskCue.exe");
+            string marker = Path.Combine(target, "Assets", "other.txt");
+            File.WriteAllText(image, "old");
+            File.WriteAllText(Path.Combine(payload, "DeskCue.exe"), "new");
+            Directory.CreateDirectory(Path.Combine(payload, "Assets"));
+            File.WriteAllText(Path.Combine(payload, "Assets", "other.txt"), "payload");
+            string script = Path.Combine(root, "guard.iss");
+            File.WriteAllText(script, $$"""
+                #define MyAppReleaseDir "{{payload}}"
+                #define MyAppExeName "DeskCue.exe"
+                #define DeskCueInstallerPeMachineHex "$8664"
+                [Setup]
+                AppName=DeskCueImageGuardProbe
+                AppVersion=1
+                DefaultDirName={{target}}
+                UsePreviousAppDir=no
+                Uninstallable=no
+                PrivilegesRequired=lowest
+                CloseApplications=no
+                OutputDir={{root}}
+                OutputBaseFilename=probe
+                [CustomMessages]
+                UpdateImageBusy=Cannot replace image
+                [Files]
+                Source: "{{payload}}\DeskCue.exe"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: ReleaseDeskCueImage; Check: CopyImage
+                Source: "{{payload}}\*"; DestDir: "{code:VerifiedDeskCueDir}"; Excludes: "DeskCue.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
+                #include "{{installer}}\DeskCue.Installation.iss"
+                #include "{{installer}}\DeskCue.ImageGuard.iss"
+                [Code]
+                function CopyImage: Boolean;
+                begin
+                  Result := not FileExists('{{root}}\skip');
+                end;
+                """, System.Text.Encoding.UTF8);
+            RunProcessOrThrow(compiler, ["/Q", script]);
+            string probe = Path.Combine(root, "probe.exe");
+            string[] args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"];
+            using (File.Open(image, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.NotEqual(0, RunProcess(probe, args).ExitCode);
+                Assert.False(File.Exists(marker));
+            }
+            Assert.Equal("old", File.ReadAllText(image));
+            File.WriteAllText(Path.Combine(root, "skip"), "");
+            string skipLog = Path.Combine(root, "skip.log");
+            Assert.True(RunProcess(probe, [.. args, $"/LOG={skipLog}"]).ExitCode != 0, File.ReadAllText(skipLog));
+            Assert.False(File.Exists(marker));
+            File.Delete(Path.Combine(root, "skip"));
+            RunProcessOrThrow(probe, args);
+            Assert.Equal("new", File.ReadAllText(image));
+            Assert.Equal("payload", File.ReadAllText(marker));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     [Fact]
@@ -1047,6 +1234,7 @@ public sealed class InstallerUninstallContractTests
                 function InitializeSetup: Boolean;
                 var
                   SelfExePath: string;
+                  Image: THandle;
                 begin
                   Log('PROBE:BRACE=' + NormalizeDirPath('C:\Portable\{LiteralBrace}\DeskCue\'));
                   Log('PROBE:UNQUOTE_SPACE=' + UnquoteExecutablePath('C:\Program Files\DeskCue\DeskCue.exe'));
@@ -1073,6 +1261,12 @@ public sealed class InstallerUninstallContractTests
                   LogBool('TASK_UNRELATED', IsInstallStartupTaskName('Other Startup Task'));
                   LogBool('WIN32_SELF_PATH', TryQueryProcessExecutablePath(GetCurrentProcessId, SelfExePath) and FileExists(SelfExePath));
                   LogBool('WIN32_SELF_ACTIVE', IsProcessStillActive(GetCurrentProcessId));
+                  LogBool('IMAGE_RUNNING', not TryReserveDeskCueImage(SelfExePath, Image));
+                  LogBool('IMAGE_MISSING', TryReserveDeskCueImage('{{tempRoot}}\Missing.exe', Image) and (Image = 0));
+                  SaveStringToFile('{{tempRoot}}\Idle.exe', 'stub', False);
+                  LogBool('IMAGE_IDLE', TryReserveDeskCueImage('{{tempRoot}}\Idle.exe', Image) and (Image <> 0));
+                  CloseHandle(Image);
+                  LogBool('IMAGE_RELEASED', DeleteFile('{{tempRoot}}\Idle.exe'));
                   try
                     RegWriteStringValue(HKEY_CURRENT_USER, '{{storeProbeRegBase}}\Installed\AppModel\Repository\Packages\CyberShadowX.DeskCue_1.6.0.0_x64__abc', '', '');
                     RegWriteStringValue(HKEY_CURRENT_USER, '{{storeProbeRegBase}}\NotInstalled\AppModel\Repository\Packages\OtherVendor.OtherApp_1.0.0.0_x64__xyz', '', '');
@@ -1157,6 +1351,10 @@ public sealed class InstallerUninstallContractTests
             Assert.Contains("PROBE:TASK_UNRELATED=0", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:WIN32_SELF_PATH=1", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:WIN32_SELF_ACTIVE=1", log, StringComparison.Ordinal);
+            foreach (string state in new[] { "RUNNING", "MISSING", "IDLE", "RELEASED" })
+            {
+                Assert.Contains($"PROBE:IMAGE_{state}=1", log, StringComparison.Ordinal);
+            }
             Assert.Contains("PROBE:STORE_INSTALLED=1", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:STORE_NOT_INSTALLED=0", log, StringComparison.Ordinal);
             Assert.Contains("PROBE:STORE_FRESH_PROFILE=0", log, StringComparison.Ordinal);
@@ -1203,6 +1401,14 @@ public sealed class InstallerUninstallContractTests
 
     private static void RunProcessOrThrow(string fileName, IReadOnlyList<string> arguments)
     {
+        var (exitCode, stdout, stderr) = RunProcess(fileName, arguments);
+        Assert.True(
+            exitCode == 0,
+            $"Command failed with exit code {exitCode}: {fileName}{Environment.NewLine}{stdout}{Environment.NewLine}{stderr}");
+    }
+
+    private static (int ExitCode, string Stdout, string Stderr) RunProcess(string fileName, IReadOnlyList<string> arguments)
+    {
         var psi = new System.Diagnostics.ProcessStartInfo
         {
             FileName = fileName,
@@ -1221,9 +1427,7 @@ public sealed class InstallerUninstallContractTests
         string stdout = process.StandardOutput.ReadToEnd();
         string stderr = process.StandardError.ReadToEnd();
         Assert.True(process.WaitForExit(30000), $"Process timed out: {fileName}");
-        Assert.True(
-            process.ExitCode == 0,
-            $"Command failed with exit code {process.ExitCode}: {fileName}{Environment.NewLine}{stdout}{Environment.NewLine}{stderr}");
+        return (process.ExitCode, stdout, stderr);
     }
 
     private static string ReadRepositoryFile(string relativePath)

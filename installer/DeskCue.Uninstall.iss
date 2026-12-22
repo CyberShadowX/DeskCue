@@ -1604,6 +1604,9 @@ begin
     StopDeskCueProcess;
     RemoveOwnedWidgetPackageDefault;
     RemoveDirectShellSparsePackage;
+#ifdef DeskCueHasShellExtension
+    CleanupRetiredShellExtensions(ExpandConstant('{app}'));
+#endif
   end;
 
   if CurUninstallStep = usPostUninstall then

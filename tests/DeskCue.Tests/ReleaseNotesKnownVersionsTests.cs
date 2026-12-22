@@ -28,6 +28,7 @@ public sealed class ReleaseNotesKnownVersionsTests
     [Fact]
     public void KnownReleaseVersions_CoverCurrentAndPreviousRelease()
     {
+        Assert.Contains("1.6.4", ReleaseNotesService.KnownReleaseVersions);
         Assert.Contains("1.6.3", ReleaseNotesService.KnownReleaseVersions);
         Assert.Contains("1.6.2", ReleaseNotesService.KnownReleaseVersions);
         Assert.Contains("1.6.0", ReleaseNotesService.KnownReleaseVersions);
@@ -43,6 +44,8 @@ public sealed class ReleaseNotesKnownVersionsTests
         string current = AppUpdateService.GetCurrentAppVersion();
 
         Assert.Equal(current, versions[0]);
+        Assert.Contains("1.6.3.7", versions);
+        Assert.Contains("1.6.2.7", versions);
         Assert.Equal(
             ["1.5.9.7", "1.5.9.6", "1.5.9.5", "1.5.9.4", "1.5.9.3"],
             versions.Where(version => version is "1.5.9.7" or "1.5.9.6" or "1.5.9.5" or "1.5.9.4" or "1.5.9.3"));

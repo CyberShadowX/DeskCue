@@ -482,11 +482,22 @@ public partial class App : Application
         // _activationEvent, _singleInstanceMutex, or _startupSessionLedger.
         // Exiting here avoids stamping High-integrity DACLs/mandatory labels onto
         // the single-instance kernel objects and eliminates the blocking notice
-        // window for accidental interactive or autostart elevation. Failed
-        // handoff falls through to normal startup and the permission indicator.
+        // window for accidental interactive or autostart elevation. If relaunch
+        // fails, execution falls through to normal startup and OnLaunched still
+        // warns via a desktop notification at logon or a window on manual launch.
         _startupElevationAssessment = DragDropPermissionService.AssessStartupElevation();
         if (_startupElevationAssessment.IsCurrentProcessElevated)
         {
+            // Explorer may not have created its desktop at logon. Only probe
+            // before the mutex, never replay an activation. If still unknown,
+            // the existing asynchronous check runs before widget creation.
+            if (_processStartupLaunchDetected && !SkipAutomaticElevationRepair &&
+                !_startupElevationAssessment.ExplorerTokenKnown)
+            {
+                _ = ShellUnelevatedLaunch.CanRelaunchThroughDesktop(waitForShell: true, Log);
+                _startupElevationAssessment = DragDropPermissionService.AssessStartupElevation();
+            }
+
             LogStartupElevationAssessment();
             if (TryRelaunchForStartupElevation())
             {
@@ -1617,7 +1628,7 @@ public partial class App : Application
                         if (restored) _displayTopologyTransitionCoordinator?.Gate.ClearCompletedRemovalGrace();
                         return restored;
                     },
-                    widgetManager.RecoverWidgetBackdrops);
+                    RecoverDesktopMaterials);
                 InitializeTopologyGatePolling();
                 if (WidgetManager is not null)
                 {
@@ -2218,6 +2229,7 @@ public partial class App : Application
         widgetManager.RefreshVisibleWidgetDesktopLayers(
             "startup-explorer-desktop-ready");
         LogStartupCheckpoint("desktop-layer");
+        ScheduleMaterialVerification();
     }
 
     private void OnUIAccessRelayStateChanged()
@@ -5357,6 +5369,15 @@ public partial class App : Application
         {
             if (IsStartupMode)
             {
+                // Do not steal focus at logon. Recheck a shell that may have
+                // finished starting since the pre-mutex assessment.
+                if (!SkipAutomaticElevationRepair && ShellUnelevatedLaunch.IsShellWindowElevated() == false)
+                {
+                    bool shown = ShowSettingsNotification(
+                        "Startup.ElevationNotice.Title", "Tray.StartupElevationMismatch.Message",
+                        TrayBalloonIconKind.Warning, "CompatibilityDiagnosticsSettings");
+                    Log($"[Elevation] Startup privilege warning shown={shown}");
+                }
                 return;
             }
 

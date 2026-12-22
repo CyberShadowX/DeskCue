@@ -82,32 +82,9 @@ public sealed partial class SearchPopupWindow
         SyncScopeHeaderVisuals(SearchTextBox?.Text);
     }
 
-    private bool _searchScopeCompositionEndHooked;
-
     private bool TryLatchInlineScopeFromInput(string? rawInput)
     {
-        if (!_searchScopeCompositionEndHooked && SearchTextBox is not null)
-        {
-            _searchScopeCompositionEndHooked = true;
-            SearchTextBox.TextCompositionEnded += (_, _) =>
-            {
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    if (IsPopupVisible && !_isWindowClosed && IsQuickCreating)
-                    {
-                        UpdateQuickCreateInputState();
-                        return;
-                    }
-                    if (IsPopupVisible && !_isWindowClosed && SearchTextBox is not null &&
-                        TryLatchInlineScopeFromInput(SearchTextBox.Text))
-                    {
-                        // The final IME commit can follow the last TextChanged.
-                        ApplySearchInput();
-                    }
-                });
-            };
-        }
-
+        if (_searchComposition.Holding) return false;
         if (_suppressScopeLatchTextChange ||
             HasInputPrefix ||
             string.IsNullOrEmpty(rawInput) ||
@@ -608,7 +585,7 @@ public sealed partial class SearchPopupWindow
         _detailsUpdateCoalesceTimer.Start();
     }
 
-    private void PopulateDetailsPane(SearchResultItem? item, bool immediate = false)
+    private void PopulateDetailsPane(SearchResultItem? item, bool immediate = false, bool requestMetadata = true)
     {
         _ = immediate;
         if (item is null)
@@ -650,7 +627,7 @@ public sealed partial class SearchPopupWindow
         }
 
         // Kick off lazy shell metadata enrichment if needed for file/folder items.
-        if (item.Kind is SearchResultKind.File or SearchResultKind.Folder or SearchResultKind.PackagedApp && !item.IconResolved)
+        if (requestMetadata && item.NeedsMetadata && Services.FileMetaService.CanEnrich(item))
         {
             _ = EnsureSelectedDetailsMetadataAsync(item);
         }
@@ -763,7 +740,7 @@ public sealed partial class SearchPopupWindow
         {
             if (!_isWindowClosed && ReferenceEquals(_displayedDetailsItem, item))
             {
-                PopulateDetailsPane(item, immediate: true);
+                PopulateDetailsPane(item, immediate: true, requestMetadata: false);
             }
         });
     }

@@ -30,6 +30,20 @@ public sealed class StartupElevationGateTests
     }
 
     [Fact]
+    public void EarlyLogonWait_OnlyProbesAndReassessesBeforeTheSingleHandoff()
+    {
+        string app = File.ReadAllText(TestPaths.FromRepository("src/DeskCue/App.xaml.cs"));
+        int wait = app.IndexOf("CanRelaunchThroughDesktop(waitForShell: true", StringComparison.Ordinal);
+        Assert.True(wait > 0);
+        int refreshed = app.IndexOf("DragDropPermissionService.AssessStartupElevation()", wait, StringComparison.Ordinal);
+        int handoff = app.IndexOf("if (TryRelaunchForStartupElevation())", StringComparison.Ordinal);
+        Assert.True(wait < refreshed && refreshed < handoff);
+        Assert.Contains("_processStartupLaunchDetected && !SkipAutomaticElevationRepair", app[..wait], StringComparison.Ordinal);
+        Assert.Contains("!_startupElevationAssessment.ExplorerTokenKnown", app[..wait], StringComparison.Ordinal);
+        Assert.DoesNotContain("TryRelaunchAsExplorerUser(", app[wait..handoff], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void UnknownShell_DoesNotBecomeAnAppAboveShellMismatch()
     {
         var assessment = new StartupElevationAssessment(true, null, false, false);
@@ -71,6 +85,28 @@ public sealed class StartupElevationGateTests
         Assert.Equal(started, result);
         Assert.Equal(@"F:\fixture\DeskCue.exe", observedExecutable);
         Assert.Equal("--await-parent-exit 1234 --startup", observedArguments);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, null, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, null, true)]
+    [InlineData(true, true, false)]
+    public void OrdinaryLaunchRequiresExplorerWhenLocalWouldElevate(
+        bool caller, bool? shell, bool expected) =>
+        Assert.Equal(expected, IsolatedShellLaunch.RequiresDesktop(caller, shell));
+
+    [Fact]
+    public void TokenElevationProbe_ReadsTheFixedSizeTokenOfThisProcess()
+    {
+        // CI can run without a desktop. Exercise the same fixed-size
+        // TOKEN_ELEVATION query on the current process in that case too.
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        Assert.Equal((bool?)ShellUnelevatedLaunch.IsCurrentProcessElevated(),
+            ShellUnelevatedLaunch.ReadProcessElevation(process.Handle, out int error));
+        Assert.Equal(0, error);
     }
 
     [Theory]

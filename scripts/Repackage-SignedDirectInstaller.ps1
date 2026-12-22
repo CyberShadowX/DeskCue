@@ -47,6 +47,11 @@ if (-not $OutputDirectory.StartsWith($artifactRoot + [System.IO.Path]::Directory
     throw "OutputDirectory must reside inside '$artifactRoot': '$OutputDirectory'."
 }
 
+# Validate existing publish directories before resolving a certificate or replacing staging files.
+& (Join-Path $PSScriptRoot 'Assert-DeskCueRetailContent.ps1') -Paths @(
+    Get-ChildItem -LiteralPath $SourcePublishDirectory -Recurse -Force -File | ForEach-Object { $_.Name }
+)
+
 $signHelper = Join-Path $PSScriptRoot "Sign-DeskCueFiles.ps1"
 $signableListScript = Join-Path $PSScriptRoot "Get-DeskCueSignableFiles.ps1"
 $resolvedCert = & $signHelper -Thumbprint $SignThumbprint -AllowSelfSignedForTesting:$AllowSelfSignedForTesting -ResolveOnly

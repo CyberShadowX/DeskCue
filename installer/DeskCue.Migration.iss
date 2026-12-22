@@ -333,6 +333,8 @@ begin
   Result := DirectInstallUpgrade and (PageID = wpSelectDir);
 end;
 
+#include "DeskCue.ImageGuard.iss"
+
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
   DependencyError: string;
@@ -376,7 +378,7 @@ begin
   // per-user source install being migrated to Program Files, and any unregistered
   // DeskCue.exe holding the single-instance mutex.
   if not StopDeskCueProcessesAtPath(WizardDirValue) then
-    Log('DeskCue path-scoped process shutdown failed; Setup will continue with Restart Manager handling file locks.');
+    Log('DeskCue path-scoped shutdown incomplete; checking image availability.');
 
   if (PendingPerUserMigrationSourcePath <> '') and
      (not SameInstallPath(PendingPerUserMigrationSourcePath, WizardDirValue)) then
@@ -399,7 +401,21 @@ begin
   // Give the process time to fully exit before Restart Manager / migration uninstall runs.
   if StoppedAnyProcess then
     Sleep(2000);
-  Log('DeskCue process termination completed.');
+  if not ReserveDeskCueImage(WizardDirValue) then
+  begin
+    Result := ExpandConstant('{cm:UpdateImageBusy}');
+    Exit;
+  end;
+  ReleaseDeskCueImage;
+  if PendingPerUserMigrationSourcePath <> '' then
+  begin
+    if not ReserveDeskCueImage(PendingPerUserMigrationSourcePath) then
+    begin
+      Result := ExpandConstant('{cm:UpdateImageBusy}');
+      Exit;
+    end;
+    ReleaseDeskCueImage;
+  end;
 
   if PendingPerUserMigrationSourcePath <> '' then
   begin

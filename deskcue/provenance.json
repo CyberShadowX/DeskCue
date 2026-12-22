@@ -1,6 +1,6 @@
 {
   "brandingRevision": 7,
-  "configSha256": "de7afc0da78e21995736649bd05fc7aaea5f11c794d81a3a4eb9b0cf1867ee18",
+  "configSha256": "93f16c7a7915ce5729eca305be4277b1b8569e9a9e9d7349ef142c389cbacc4e",
   "forkManifestSha256": "11d799c1dc2c05bfb0b6c6512829d12ddcd87d1ab40af63118008597723bba36",
   "forkPatches": [
     "010-packaging.patch",
@@ -20,19 +20,21 @@
     "7bb59608-421d-4fd4-8f12-8929f87d086a": "D61F048B-B5EE-5CC8-87BC-D28E118A8CBB"
   },
   "packageIdentity": "CyberShadowX.DeskCue",
-  "previousVersions": [],
+  "previousVersions": [
+    "1.6.3.7"
+  ],
   "productName": "DeskCue",
-  "productVersion": "1.6.3.7",
+  "productVersion": "1.6.4.7",
   "productionInstanceScope": "0F10D29D",
   "recipeSha256": "38579680a26ba02ce3f9e28dd92c4e773d6b93860e09cbffe5dd5f0434d6417d",
-  "replayTreeSha256": "55660d00f9562b2c1277b5ad79ab616132ebd8d5f494009f51d0626d91c84317",
+  "replayTreeSha256": "dca8574c248d346682f3bd5a519710b36d5f7bdf05d6ba79caf294e4d0f55aef",
   "repository": "CyberShadowX/DeskCue",
   "schemaVersion": 1,
-  "sourceFileCount": 3228,
-  "sourceTreeSha256": "bd03e74e94c7b5609130c13d4f1c39bab3cf157f180d9e044afe026703b10ae9",
-  "upstreamCommit": "b5f95f664934e6c9c125b6a37d46ed9ed9116b40",
-  "upstreamRef": "v1.6.3",
-  "upstreamReleaseCommit": "b5f95f664934e6c9c125b6a37d46ed9ed9116b40",
+  "sourceFileCount": 3266,
+  "sourceTreeSha256": "a0d67263162debfb42b4658df2e9e5675c8ebb62c45944dd42420fb288766e61",
+  "upstreamCommit": "e423a7fbb60fa9d6a17d4b5067e5a7699540542b",
+  "upstreamRef": "v1.6.4",
+  "upstreamReleaseCommit": "e423a7fbb60fa9d6a17d4b5067e5a7699540542b",
   "upstreamRepository": "Tianyu199509/DeskBox",
-  "upstreamVersion": "1.6.3"
+  "upstreamVersion": "1.6.4"
 }
